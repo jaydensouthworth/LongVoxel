@@ -9,4 +9,6 @@ layout(push_constant) uniform Pass {
     vec4 volume;
     uint nodeBase;
     uint instanceBase;
+    uint meshBase;
+    uint meshCount;
 } pp;

@@ -1,4 +1,4 @@
-//! A moving voxel body in water, using the normal headless frame graph.
+//! Moving voxel bodies and skinned meshes in water, using the normal headless frame graph.
 use anyhow::Result;
 use glam::{DVec3, Quat};
 use voxel_engine::{
@@ -78,6 +78,28 @@ fn upload(s: &Scene, gpu: &mut Gpu, r: &mut HeadlessRenderer) -> Result<GpuWorld
         .bind_world(gpu, &world.nodes, &world.mats, &world.normals, built.info);
     r.inner.note_changed_box([496, 0, 416], [672, 128, 608]);
     Ok(world)
+}
+
+fn frame_setup() -> FrameSetup {
+    FrameSetup {
+        camera: Camera {
+            pos: DVec3::new(32., 3., 32.),
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 60f32.to_radians(),
+        },
+        lod_bias: 1.,
+        debug: 0.,
+        beam: false,
+        checkerboard: false,
+        quarter: true,
+        eighth: false,
+        sixteenth: false,
+        temporal_start: true,
+        eye_submerged: false,
+        clearance_vox: 0.,
+        time_s: 0.,
+    }
 }
 
 fn body(t: f32) -> BodyInstance {
@@ -178,25 +200,7 @@ fn moving_voxel_body_is_reflected_only_across_visible_water() -> Result<()> {
         }
     }
     r.set_body_models(&[(DIMS, &voxels)])?;
-    let setup = FrameSetup {
-        camera: Camera {
-            pos: DVec3::new(32., 3., 32.),
-            yaw: 0.,
-            pitch: 0.,
-            fov_y: 60f32.to_radians(),
-        },
-        lod_bias: 1.,
-        debug: 0.,
-        beam: false,
-        checkerboard: false,
-        quarter: true,
-        eighth: false,
-        sixteenth: false,
-        temporal_start: true,
-        eye_submerged: false,
-        clearance_vox: 0.,
-        time_s: 0.,
-    };
+    let setup = frame_setup();
     let off = capture(&gpu, &mut r, &setup, "off", vec![])?;
     let left = capture(&gpu, &mut r, &setup, "left", vec![body(0.)])?;
     // The L leaves one quadrant empty. Its missing upper-right corner in
@@ -283,6 +287,166 @@ fn moving_voxel_body_is_reflected_only_across_visible_water() -> Result<()> {
     }
     for m in [blocked, dry] {
         assert!(m[0].count > 180 && m[1].count < 15, "{m:?}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a Vulkan GPU"]
+fn current_skin_in_water_survives_a_full_refit_buffer_and_respects_nearer_voxels() -> Result<()> {
+    use glam::{Affine3A, Vec3};
+    use voxel_engine::{
+        local_light::PointLight,
+        mesh::{Batch, Frame, Geometry, Joint, Vertex},
+    };
+    use voxel_scene::mesh::Poses;
+
+    let scene = room()?;
+    let setup = frame_setup();
+    let mut gpu = Gpu::new(false)?;
+    let (w, h) = (640, 400);
+    let mut r = HeadlessRenderer::new(&mut gpu, w, h)?;
+    let mut env = scene.env();
+    env.sun_intensity = 0.;
+    env.haze = 0.;
+    r.inner.set_environment(env);
+    let world = upload(&scene, &mut gpu, &mut r)?;
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    r.inner.set_local_lights(
+        &mut gpu,
+        &[PointLight {
+            position: [36., 3.6, 32.],
+            color: [1., 0.015, 0.005],
+            intensity: 75.,
+            radius_m: 6.,
+        }],
+    )?;
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/scenes/courier/courier.scene.ron");
+    let mut models = Scene::read(&file, &Registry::core(), &Overrides::default())?.meshes()?;
+    let asset = models.asset("fox").unwrap().geometry();
+    // 64 invisible instances with exactly 1 MiB of scratch each.
+    // Only the last character, skinned directly from the palette, is visible.
+    let filler = Geometry {
+        vertices: vec![
+            Vertex {
+                position: [0.; 3],
+                albedo: [0.; 3],
+                joints: [0; 4],
+                weights: [1., 0., 0., 0.],
+            };
+            65534
+        ],
+        indices: vec![0, 1, 2],
+        joints: 1,
+    };
+    r.set_meshes(&mut gpu, &[asset, &filler], 64 + models.joint_count())?;
+    let dims = [4, 48, 48];
+    r.set_body_models(&[(dims, &vec![1; 4 * 48 * 48])])?;
+    let mut poses = Poses::default();
+    let mut pose = |z: f64, t: f64| -> Result<Frame> {
+        let actor = models.actors_mut().next().unwrap();
+        actor.root.at = [38., 3.25, 32. + z];
+        actor.root.rot = Quat::from_rotation_y(std::f32::consts::PI);
+        models.pose(t, setup.camera.pos, &mut poses)?;
+        Ok(Frame {
+            joints: poses.frame().joints.clone(),
+            batches: poses.frame().batches.clone(),
+            shadow: None,
+        })
+    };
+    let left = pose(-1.3, 0.)?;
+    let stride = pose(-1.3, 0.3)?;
+    let right = pose(1.3, 0.3)?;
+    let shot = |r: &mut HeadlessRenderer,
+                gpu: &Gpu,
+                tag: &str,
+                frame: &Frame,
+                n: usize|
+     -> Result<(Mask, Mask, Vec<u8>)> {
+        for _ in 0..n {
+            r.set_mesh_frame(frame)?;
+            r.render(gpu, &setup)?;
+        }
+        let pixels = r.read_pixels(gpu)?;
+        if let Some(path) = std::env::var_os("LV_MESH_IMAGES") {
+            std::fs::create_dir_all(&path)?;
+            save_png(
+                &std::path::Path::new(&path).join(format!("pool-{tag}.png")),
+                w,
+                h,
+                &pixels,
+            )?;
+        }
+        let direct = red(&pixels, w, 0..h / 2 - 6);
+        let mirrored = red(&pixels, w, h / 2 + 6..h);
+        eprintln!("pool {tag}: direct {direct:?}, reflected {mirrored:?}");
+        Ok((direct, mirrored, pixels))
+    };
+    let none = Frame::default();
+    let empty = shot(&mut r, &gpu, "empty", &none, 16)?;
+    let a = shot(&mut r, &gpu, "left", &left, 8)?;
+    let b = shot(&mut r, &gpu, "step", &stride, 8)?;
+    let c = shot(&mut r, &gpu, "right", &right, 8)?;
+    let gone = shot(&mut r, &gpu, "gone", &none, 4)?;
+    // Probe removal after four frames. Compare the ray paths at the
+    // same Halton phase (eight jitter offsets, four frames per offset).
+    for _ in 0..(8 * 4 - 4 - 8) {
+        r.render(&gpu, &setup)?;
+    }
+    let mut crowd = Frame {
+        joints: vec![Joint::from(Affine3A::from_translation(Vec3::new(-80., 0., 0.))); 64],
+        batches: vec![
+            Batch {
+                mesh: 1,
+                first_joint: 0,
+                count: 64,
+            },
+            Batch {
+                mesh: 0,
+                first_joint: 64,
+                count: 1,
+            },
+        ],
+        shadow: None,
+    };
+    crowd.joints.extend_from_slice(&right.joints);
+    let slow = shot(&mut r, &gpu, "full", &crowd, 8)?;
+    let shutter = |x| BodyInstance {
+        model: 0.,
+        pos: [x, 0.4, 1.],
+        com: [0.125, 1.5, 1.5],
+        rot: Quat::IDENTITY.to_array(),
+        ..Default::default()
+    };
+    r.set_bodies(vec![shutter(8.)]);
+    let behind = shot(&mut r, &gpu, "behind", &right, 32)?;
+    r.set_bodies(vec![shutter(3.5)]);
+    let front = shot(&mut r, &gpu, "front", &right, 8)?;
+    r.set_bodies(vec![]);
+    fill(&scene, [2.5, 2.5, -5.], [2.75, 3.875, 5.], 1)?;
+    let wall = upload(&scene, &mut gpu, &mut r)?;
+    let blocked = shot(&mut r, &gpu, "wall", &right, 8)?;
+    r.destroy(&mut gpu);
+    wall.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    let changed = |p: &[u8], q: &[u8]| {
+        p.chunks_exact(4)
+            .zip(q.chunks_exact(4))
+            .skip((w * (h / 2 + 6)) as usize)
+            .filter(|(p, q)| p[0].abs_diff(q[0]) > 55)
+            .count()
+    };
+    let moving = changed(&a.2, &b.2);
+    let fallback = changed(&slow.2, &c.2);
+    eprintln!("reflected pose changed {moving}, fallback mismatch {fallback}");
+    assert!(a.0.count > 300 && b.1.count > 300 && c.1.count > 300);
+    assert!(moving > 75, "pose did not animate in the water");
+    assert!((c.1.x - b.1.x).abs() > 85. && ((c.0.x - b.0.x) - (c.1.x - b.1.x)).abs() < 12.);
+    assert!(fallback < 60 && c.1.count.abs_diff(slow.1.count) < 60);
+    assert!(behind.1.count.abs_diff(c.1.count) < 60);
+    for m in [empty.1, gone.1, front.1, blocked.1] {
+        assert!(m.count < 30, "unexpected reflected mesh {m:?}");
     }
     Ok(())
 }

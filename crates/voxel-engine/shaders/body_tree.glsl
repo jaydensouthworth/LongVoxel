@@ -58,10 +58,21 @@ bool bodyBlocksSun(BodyInst receiver, uint self, vec3 origin) {
     return bodyBlocksRay(origin, pc.sun.xyz, 1e30, self);
 }
 
+#ifdef MESH_RAYS
+#include "mesh_query.glsl"
+#endif
+
 // Both endpoints use the current camera as their floating origin, in metres.
 // Clip at the lamp so a body behind it cannot shadow the receiver.
 bool bodyBlocksPointLight(vec3 origin, vec3 lamp, uint skipBody) {
     vec3 segment = lamp - origin;
     float distanceM = length(segment);
-    return distanceM > 0.0001 && bodyBlocksRay(origin, segment / distanceM, distanceM, skipBody);
+    if (distanceM <= 0.0001) return false;
+    vec3 dir = segment / distanceM;
+    if (bodyBlocksRay(origin, dir, distanceM, skipBody)) return true;
+#ifdef MESH_RAYS
+    return meshBlocks(origin, dir, distanceM);
+#else
+    return false;
+#endif
 }

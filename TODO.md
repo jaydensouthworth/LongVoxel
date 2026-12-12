@@ -134,7 +134,7 @@ work from the later editor design and game-specific systems.
 | Import and storage | VOX and OBJ/MTL import, [source tracking and undoable replacement](docs/editor.md#replacing-a-model), live procedural rebuilds, [repeated models in both trees](docs/editor.md#rows-of-models), named materials, averaged coarse levels, compressed models, paged regions and compact edit palettes | Reduce the spare memory a live rebuild needs. Blocks with more than 16 materials still use 4,608 bytes for masks and materials |
 | Local lights | Point lights, emissive voxels, night and interior tests. [Scene updates and renderer uploads](docs/editor.md#point-lights) are incremental. Among 99,998 lights an intensity edit plus undo took 0.067 ms p99 on the CPU. | Moving-body shadows on terrain in reflections and through transparent materials |
 | Editor UI | Text, hierarchy, inspector, pointer picking, transform handles, asset browser, voxel brush and debug HUD | Maintain a 4 ms frame through continuous editing in a populated scene |
-| Characters | Animated voxel rigs, [skinned GLB actors](docs/mesh-actors.md), posed picking, grounded controller, collision queries, voxel body reflections, sun shadows between meshes and voxel bodies | Mesh reflections, clip blending, mesh casters for point lights. Crowded water reflections exceed the GPU budget. |
+| Characters | Animated voxel rigs, [skinned GLB actors](docs/mesh-actors.md), posed picking, grounded controller, collision queries, water reflections, sun and local shadows between meshes and voxel bodies | Clip blending and crowded reflection and light performance |
 | Audio | Spatial one-shots and loops, Linux output and offline WAV mixing | Native playback on other platforms |
 | Game runtime | Fixed ticks outside the viewer, [versioned game state and pending orders](docs/game-loop.md#save-game-owned-state), voxel navigation, live graphics settings, rebindable keyboard, mouse and one Linux gamepad | Physical controller checks and support on other platforms |
 | Full-quality performance | [Private 1440p Alpine](tools/measure/native-full-rate.md#specializing-reconstruction-for-each-sparse-rate) on the RTX 2080 SUPER reached 326 FPS at the 1% low on adaptive, 262–264 at fixed eighth, 220–221 at fixed quarter and 116 at full rate | At least 250 FPS at the 1% low with the best picture, streaming, effects and simulation. The worst four seconds at eighth still take 4.02–4.12 ms p99. |
@@ -438,7 +438,7 @@ The walker scene animates a 16-part voxel worker from an authored rig and
 clip. Its 5,591 helmet and jacket pixels matched after translating the
 actor and camera to either signed 204.8 km site. The worker renders
 alongside physics bodies. Posing its parts took 1.69 µs p99 on the CPU.
-Skinned mesh characters remain open. [Voxel animation guide](docs/voxel-animation.md).
+See the [voxel animation guide](docs/voxel-animation.md) and [skinned mesh actors](docs/mesh-actors.md).
 
 **Audio.** A scene can play spatial one-shots and loops using 16-bit PCM WAV
 clips. The Linux viewer outputs stereo through PulseAudio or PipeWire, and

@@ -9,7 +9,7 @@ layout(location = 1) in vec3 albedo;
 layout(location = 2) in uvec4 joint;
 layout(location = 3) in vec4 weight;
 
-layout(std430, set = 1, binding = 6) readonly buffer Skin { vec4 rows[]; };
+#include "mesh_skin.glsl"
 #include "mesh_pass.glsl"
 #include "mesh_sun.glsl"
 
@@ -17,17 +17,8 @@ layout(location = 0) out vec3 relative;
 layout(location = 1) out vec3 colour;
 layout(location = 2) out vec2 visibility;
 
-vec3 transform(uint j) {
-    uint row = (pp.firstJoint + gl_InstanceIndex * pp.stride + j) * 3u;
-    vec4 p = vec4(position, 1.0);
-    return vec3(dot(rows[row], p), dot(rows[row+1u], p), dot(rows[row+2u], p));
-}
-
 void main() {
-    relative = transform(joint.x) * weight.x;
-    if (weight.y > 0.0) relative += transform(joint.y) * weight.y;
-    if (weight.z > 0.0) relative += transform(joint.z) * weight.z;
-    if (weight.w > 0.0) relative += transform(joint.w) * weight.w;
+    relative = meshPosition(pp.firstJoint + gl_InstanceIndex * pp.stride, position, joint, weight);
     if (pp.depthPass != 0u) {
         vec3 p = meshSunPosition(relative);
         gl_Position = vec4(p.xy * 2.0 - 1.0, p.z, 1.0);

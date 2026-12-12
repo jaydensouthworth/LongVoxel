@@ -28,6 +28,27 @@ bool bodyVisible(vec3 origin, vec3 dir, float distanceM) {
         max(near.y, 0.02) / scale, end / scale, 1., false) > 0.;
 }
 
+#ifdef MESH_RAYS
+vec3 reflectedMeshLight(MeshHit hit, vec3 relative) {
+    vec3 n = normalize(hit.normal);
+    vec3 pos = (pc.pos.xyz + relative) / VOXEL_M;
+    float height = pc.tops.x - pos.y;
+    float direct = pc.sun.y > 0. ? max(0., dot(n, pc.sun.xyz)) : 0.;
+    float sky = 1.;
+    if (height > 0.) {
+        if (direct > 0.) direct *= traceOcc(0u, pc.misc.y, pos, pc.sun.xyz,
+            max(pc.sun.w, 0.004), 0.25, min(4800., height / pc.sun.y), 0.5, true);
+        sky = traceOcc(0u, pc.misc.y, pos, vec3(0, 1, 0), 0.15, 0.5, min(160., height), 0.5, false);
+    }
+    if (direct > 0. && (bodyBlocksRay(relative, pc.sun.xyz, 1e30, ~0u)
+            || meshBlocks(relative, pc.sun.xyz, 1e30))) direct = 0.;
+    vec3 light = pc.sunColor.rgb * direct + skyAmbient(n) * sky + pc.ambDown.rgb * (0.55 * (1. - sky));
+    if (bodyPointLights && pc.localLights.x > 0u)
+        light += sampleBodyLocalLights(pos, n, false, relative, ~0u);
+    return hit.colour * light;
+}
+#endif
+
 bool bodyMirror(vec3 origin, vec3 dir, out float distanceM, out vec3 color) {
     vec3 inv = 1. / nonzero(dir);
     distanceM = 1e30;
@@ -49,8 +70,17 @@ bool bodyMirror(vec3 origin, vec3 dir, out float distanceM, out vec3 color) {
             nearest = node.body; material = mat; axis = face; cell = at; distanceM = t * VOXEL_M;
         }
     }
-    if (nearest == 0xFFFFFFFFu) return false;
     vec3 world = (pc.pos.xyz + origin) / VOXEL_M;
+#ifdef MESH_RAYS
+    MeshHit mesh;
+    if (meshTrace(origin, dir, distanceM, false, mesh)) {
+        if (!bodyVisible(world, dir, distanceM)) return false;
+        color = reflectedMeshLight(mesh, origin + dir * distanceM);
+        posedBodySample = true;
+        return true;
+    }
+#endif
+    if (nearest == 0xFFFFFFFFu) return false;
     if (!bodyVisible(world, dir, distanceM)) return false;
     BodyInst b = insts[pp.instanceBase + nearest];
     uint m = uint(b.pos.w);

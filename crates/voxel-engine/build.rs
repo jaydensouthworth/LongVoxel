@@ -68,6 +68,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("trace.comp", "trace_stats.comp.spv", "TRACE_STATS"),
         ("trace.comp", "trace_sway.comp.spv", "SWAY_PASS"),
         ("shade.comp", "shade_bodies.comp.spv", "BODY_REFLECTIONS"),
+        ("shade.comp", "shade_meshes.comp.spv", "MESH_RAYS"),
         (
             "resolve.comp",
             "resolve_bodies.comp.spv",

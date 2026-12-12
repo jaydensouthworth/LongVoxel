@@ -3,6 +3,9 @@
 // cache -> lit, fogged, tonemapped colour.
 
 #extension GL_GOOGLE_include_directive : enable
+#ifdef MESH_RAYS
+#define BODY_REFLECTIONS
+#endif
 
 #ifdef BODY_REFLECTIONS
 layout(local_size_x = 16, local_size_y = 8) in;
@@ -60,6 +63,10 @@ layout(push_constant) uniform PassParams {
     uint nodeBase;
     uint nodeCount;
     uint instanceBase;
+#ifdef MESH_RAYS
+    uint meshBase;
+    uint meshCount;
+#endif
 #endif
 } pp;
 #ifdef BODY_REFLECTIONS

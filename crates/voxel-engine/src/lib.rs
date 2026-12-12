@@ -46,6 +46,8 @@ pub mod shaders {
     pub const LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/light.comp.spv"));
     pub const RESOLVE_BODIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/resolve_bodies.comp.spv"));
     pub const SHADE_BODIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade_bodies.comp.spv"));
+    pub const SHADE_MESHES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade_meshes.comp.spv"));
+    pub const MESH_REFIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_refit.comp.spv"));
     pub const SHADE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade.comp.spv"));
     pub const GAS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.comp.spv"));
     pub const GAS_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.vert.spv"));

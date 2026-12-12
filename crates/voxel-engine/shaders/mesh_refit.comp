@@ -1,0 +1,94 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+// Refit the spatially sorted mesh in camera-relative metres. One dispatch
+// skins each vertex once, then each group reduces up to 128 leaves to a
+// subtree root. Every node carries an escape link, so a ray needs no stack.
+layout(local_size_x = 128) in;
+#include "mesh_source.glsl"
+// Keep escape links and the all-ones sentinel in integer storage.
+layout(std430, set = 1, binding = 9) buffer MeshFrame { uvec4 posed[]; };
+layout(push_constant) uniform Refit {
+    uint vertices;       // static buffer, in words
+    uint indices;
+    uint vertexCount;
+    uint triCount;
+    uint firstJoint;
+    uint jointStride;
+    uint firstPos;       // scratch, in vec4s
+    uint stride;
+    uint leafLevel;
+    uint pass;           // 0 skins vertices, n refits from leafLevel - (n-1)
+} build;
+
+shared vec3 low[128];
+shared vec3 high[128];
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint actor = gl_WorkGroupID.y;
+    uint start = build.firstPos + actor * build.stride;
+    if (build.pass == 0u) {
+        if (i < build.vertexCount) {
+            vec3 p = deformVertex(build.firstJoint + actor * build.jointStride, build.vertices + i * 12u);
+            posed[start + i] = uvec4(floatBitsToUint(p), 0u);
+        }
+        return;
+    }
+
+    uint root = start + build.vertexCount;
+    uint depth = build.leafLevel + 1u - build.pass;
+    uint last = min(depth, 7u);
+    uint k = gl_LocalInvocationIndex;
+    vec3 lo = vec3(1e35), hi = -lo;
+    for (uint j = 0u; j <= last; j++) {
+        uint level = depth - j;
+        uint index = (gl_WorkGroupID.x << (7u - j)) + k;
+        if (k < (128u >> j) && index < (1u << level)) {
+            // A complete binary subtree with L leaves has 2L-1 nodes.
+            // Each right turn in the path skips one such left sibling.
+            uint leaves = 1u << (build.leafLevel - level);
+            uint node = level + 2u * index * leaves - bitCount(index);
+            uint end = node + 2u * leaves - 1u;
+            uint addr = root + node * 2u;
+            uint data = ~0u;
+            if (level == build.leafLevel) {
+                uint per = build.triCount >> level;
+                uint rem = build.triCount & ((1u << level) - 1u);
+                uint first = per * index + min(index, rem);
+                uint count = per + uint(index < rem);
+                data = (first << 3u) | (count - 1u);
+                for (uint n = 0u; n < count; n++) {
+                    uvec3 v = meshTriangle(build.indices + (first + n) * 3u);
+                    vec3 a = uintBitsToFloat(posed[start + v.x].xyz);
+                    vec3 b = uintBitsToFloat(posed[start + v.y].xyz);
+                    vec3 c = uintBitsToFloat(posed[start + v.z].xyz);
+                    lo = min(lo, min(a, min(b, c)));
+                    hi = max(hi, max(a, max(b, c)));
+                }
+                vec3 pad = (max(abs(lo), abs(hi)) + 1.) * 1e-6;
+                lo -= pad;
+                hi += pad;
+            } else if (j == 0u) {
+                uint left = addr + 2u;
+                uint right = addr + leaves * 2u;
+                lo = min(uintBitsToFloat(posed[left].xyz), uintBitsToFloat(posed[right].xyz));
+                hi = max(uintBitsToFloat(posed[left+1u].xyz), uintBitsToFloat(posed[right+1u].xyz));
+            } else {
+                lo = min(low[2u*k], low[2u*k+1u]);
+                hi = max(high[2u*k], high[2u*k+1u]);
+            }
+            posed[addr] = uvec4(floatBitsToUint(lo), end);
+            posed[addr+1u] = uvec4(floatBitsToUint(hi), data);
+        }
+        // All readers of the old level finish before the first lane
+        // overwrites it. Shared memory is local to this subtree.
+        if (j != last) {
+            barrier();
+            if (k < (128u >> j)) {
+                low[k] = lo;
+                high[k] = hi;
+            }
+            barrier();
+        }
+    }
+}

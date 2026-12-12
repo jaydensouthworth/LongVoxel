@@ -31,6 +31,20 @@ pub(super) struct Bounds {
 }
 
 impl Bounds {
+    /// Same traversal as the voxel instances. A mesh leaf refers to an
+    /// actor's frame record rather than to a voxel model.
+    pub fn build_actors(&mut self, boxes: impl Iterator<Item = (Vec3, Vec3, u32)>) -> &[Node] {
+        self.nodes.clear();
+        self.leaves.clear();
+        self.leaves.extend(boxes.map(|(lo, hi, index)| Leaf {
+            lo, hi, index, center: (lo + hi) * 0.5,
+        }));
+        if !self.leaves.is_empty() {
+            emit(&mut self.leaves, &mut self.nodes);
+        }
+        &self.nodes
+    }
+
     pub fn nodes(&self) -> &[Node] {
         &self.nodes
     }

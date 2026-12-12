@@ -206,6 +206,20 @@ impl LightingPipelines {
 enum Program { Voxels, MeshReceiver, Mesh, MeshSun, Ground }
 
 impl BodyRenderer {
+    fn compute(gpu: &Gpu, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
+        let d = &gpu.device;
+        let module = gpu.create_shader_module(code)?;
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+        if let Some(spec) = spec { stage = stage.specialization_info(spec); }
+        let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
+        unsafe {
+            let pipelines = d.create_compute_pipelines(gpu.pipeline_cache(), &info, None);
+            d.destroy_shader_module(module, None);
+            Ok(pipelines.map_err(|(_, error)| error)?[0])
+        }
+    }
+
     fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format, program: Program) -> Result<LightingPipelines> {
         LightingPipelines::new(&gpu.device, |spec| Self::surface(gpu, layout, format, depth_format, program, Some(spec)))
     }
@@ -350,7 +364,7 @@ impl BodyRenderer {
         gpu.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, raw_light, 0, vk::WHOLE_SIZE, 0) })?;
         unsafe {
             let d = &gpu.device;
-            let bindings = [0u32, 1, 2, 3, 4, 5, 6, 7].map(|b| {
+            let bindings = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
                     .descriptor_type(if b == 7 { vk::DescriptorType::COMBINED_IMAGE_SAMPLER } else { vk::DescriptorType::STORAGE_BUFFER })
@@ -364,7 +378,7 @@ impl BodyRenderer {
             let pool = d.create_descriptor_pool(
                 &vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&[vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: 7,
+                    descriptor_count: 10,
                 }, vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
                     descriptor_count: 1,
@@ -395,24 +409,9 @@ impl BodyRenderer {
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push),
                 None,
             )?;
-            let entry = std::ffi::CStr::from_bytes_with_nul(b"main\0")?;
             let pipeline = Self::draw_pipeline(gpu, layout, format, depth.format, Program::Voxels)?;
-            let compute = |code: &[u8], spec: Option<&vk::SpecializationInfo>| -> Result<vk::Pipeline> {
-                let module = gpu.create_shader_module(code)?;
-                let mut stage = vk::PipelineShaderStageCreateInfo::default()
-                    .stage(vk::ShaderStageFlags::COMPUTE)
-                    .module(module)
-                    .name(entry);
-                if let Some(spec) = spec {
-                    stage = stage.specialization_info(spec);
-                }
-                let info = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
-                let pipelines = d.create_compute_pipelines(gpu.pipeline_cache(), &info, None);
-                d.destroy_shader_module(module, None);
-                Ok(pipelines.map_err(|(_, error)| error)?[0])
-            };
-            let light_pipeline = compute(crate::shaders::BODY_LIGHT, None)?;
-            let reflected_shade = LightingPipelines::new(d, |spec| compute(crate::shaders::SHADE_BODIES, Some(spec)))?;
+            let light_pipeline = Self::compute(gpu, layout, crate::shaders::BODY_LIGHT, None)?;
+            let reflected_shade = LightingPipelines::new(d, |spec| Self::compute(gpu, layout, crate::shaders::SHADE_BODIES, Some(spec)))?;
             Ok(Self {
                 format,
                 meshes: None,
@@ -655,7 +654,8 @@ impl BodyRenderer {
     }
 
     pub(crate) fn reaches_lamps(&self, parity: usize, camera: glam::DVec3, lights: &crate::local_light::LightTree) -> bool {
-        self.bounds_root[parity].is_some_and(|(lo, hi)| {
+        let mesh = self.meshes.as_ref().and_then(|mesh| mesh.rays.bounds(parity));
+        [self.bounds_root[parity], mesh].into_iter().flatten().any(|(lo, hi)| {
             let world = |p: [f32; 3]| (camera + glam::Vec3::from(p).as_dvec3()).to_array();
             lights.reaches(world(lo), world(hi))
         })
@@ -668,15 +668,21 @@ impl BodyRenderer {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn shade_reflections(
         &self, d: &ash::Device, cb: vk::CommandBuffer, frame: vk::DescriptorSet,
-        parity: usize, extent: [u32; 2], hole_base: u32, holes: vk::Buffer,
+        parity: usize, extent: [u32; 2], hole_base: u32, holes: vk::Buffer, mesh_rays: bool,
     ) {
+        let rays = self.meshes.as_ref().filter(|_| mesh_rays).map(|mesh| &mesh.rays);
+        let [mesh_base, mesh_count] = rays.map_or([0; 2], |r| r.params(parity));
         let params = |base, list| [
             base, list, (parity * bounds::CAPACITY) as u32, self.bounds_count[parity],
-            (parity * MAX_BODIES) as u32,
+            (parity * MAX_BODIES) as u32, mesh_base, mesh_count,
         ];
         unsafe {
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.reflected_shade.get(self.point_lights[parity]));
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[frame, self.set], &[]);
+            let pipeline = if let Some(rays) = rays {
+                rays.record(d, cb, self.layout, parity);
+                &rays.shade
+            } else { &self.reflected_shade };
+            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline.get(self.point_lights[parity]));
             d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&params(0, 0)));
             d.cmd_dispatch(cb, extent[0].div_ceil(16), extent[1].div_ceil(8), 1);
             d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::cast_slice(&params(hole_base, 1)));
@@ -765,10 +771,21 @@ impl BodyRenderer {
         area: vk::Rect2D,
         count: u32,
     ) -> bool {
-        if count == 0 {
+        if count == 0 && !self.has_meshes(parity) {
             return false;
         }
-        self.record_lighting(d, cb, frame_set, parity);
+        if count != 0 {
+            self.record_lighting(d, cb, frame_set, parity);
+        }
+        // Standalone callers skip the terrain shade pass that normally
+        // prepares the skinned triangles for the fragment shaders.
+        if self.point_lights[parity] && self.has_meshes(parity) {
+            let rays = &self.meshes.as_ref().unwrap().rays;
+            unsafe {
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.layout, 0, &[frame_set, self.set], &[]);
+            }
+            rays.record(d, cb, self.layout, parity);
+        }
         self.record_lit(d, cb, frame_set, parity, target, area, count)
     }
 
@@ -876,6 +893,7 @@ impl BodyRenderer {
                     if let Some((receiver, volume)) = draw.receiver(parity, self.point_lights[parity], self.sun_up[parity]) {
                         pipeline = receiver;
                         d.cmd_push_constants(cb, self.layout, STAGES, 32, bytemuck::bytes_of(&volume));
+                        d.cmd_push_constants(cb, self.layout, STAGES, 48, bytemuck::bytes_of(&draw.rays.params(parity)));
                     }
                 }
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pipeline);

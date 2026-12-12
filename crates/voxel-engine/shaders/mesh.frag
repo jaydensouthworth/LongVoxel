@@ -5,6 +5,7 @@
 #include "svo.glsl"
 #include "body_common.glsl"
 #include "mesh_pass.glsl"
+#define MESH_RAYS
 #include "body_walk.glsl"
 #include "body_tree.glsl"
 #define BODY_POINT_SHADOWS

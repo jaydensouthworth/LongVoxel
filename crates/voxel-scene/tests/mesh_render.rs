@@ -262,3 +262,159 @@ fn posed_meshes_move_share_depth_receive_local_lights_and_leave_no_stale_geometr
     assert!(mismatch < 100);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn a_mesh_between_a_lamp_and_terrain_body_or_mesh_casts_a_finite_shadow() -> Result<()> {
+    use glam::Affine3A;
+    use voxel_engine::mesh::{Batch, Geometry, Joint, Vertex};
+    let mut gpu = Gpu::new(false)?;
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes/courier/courier.scene.ron");
+    // Keep absolute coordinates well outside the range where f32 can
+    // represent a single voxel. Only the camera-relative palette is f32.
+    for x in [-2_000_000., 2_000_000.] {
+        let at = DVec3::new(x, 8., -x);
+        let eye = at + DVec3::new(3.75, 1., 0.);
+        let scene = Scene::read(
+            &file,
+            &Registry::core(),
+            &Overrides {
+                anchor: Some(eye.to_array()),
+                ..Default::default()
+            },
+        )?;
+        let mut r = HeadlessRenderer::new(&mut gpu, 641, 407)?;
+        let mut env = scene.env();
+        env.sun_dir = -Vec3::Y;
+        env.haze = 0.;
+        r.inner.set_environment(env);
+        let terrain = world(&scene, &mut gpu, &mut r)?;
+        r.inner.set_materials(&mut gpu, scene.materials())?;
+        r.inner.set_local_lights(
+            &mut gpu,
+            &[PointLight {
+                position: (at + DVec3::new(2.5, 3.5, 0.)).to_array(),
+                color: [1., 0.45, 0.08],
+                intensity: 75.,
+                radius_m: 10.,
+            }],
+        )?;
+        let setup = FrameSetup {
+            camera: Camera {
+                pos: eye,
+                yaw: std::f32::consts::PI,
+                pitch: 0.,
+                fov_y: 38f32.to_radians(),
+            },
+            lod_bias: 1.,
+            debug: 0.,
+            beam: false,
+            checkerboard: false,
+            quarter: true,
+            eighth: false,
+            sixteenth: false,
+            temporal_start: true,
+            eye_submerged: false,
+            clearance_vox: 12.,
+            time_s: 0.,
+        };
+        let card = Geometry {
+            vertices: [[0., -1., -1.], [0., 1., -1.], [0., 1., 1.], [0., -1., 1.]]
+                .into_iter()
+                .map(|position| Vertex {
+                    position,
+                    albedo: [0.25; 3],
+                    joints: [0; 4],
+                    weights: [1., 0., 0., 0.],
+                })
+                .collect(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            joints: 1,
+        };
+        r.set_meshes(&mut gpu, &[&card], 2)?;
+        let dims = [2, 24, 24];
+        r.set_body_models(&[(dims, &vec![1; 2 * 24 * 24])])?;
+        let panel = |x: f32, y: f32, z, h, w| {
+            Joint::from(Affine3A::from_scale_rotation_translation(
+                Vec3::new(1., h, w),
+                Quat::IDENTITY,
+                Vec3::new(x - 3.75, y - 1., z),
+            ))
+        };
+        // Count interior pixels in a narrow band of the actual receiver.
+        // The caster is above this band, even when it crosses the screen.
+        let darker = |a: &[u8], b: &[u8], rows: std::ops::Range<usize>| {
+            a.chunks_exact(4)
+                .zip(b.chunks_exact(4))
+                .enumerate()
+                .filter(|(i, (a, b))| {
+                    rows.contains(&(i / 641))
+                        && (285..356).contains(&(i % 641))
+                        && a[0] > b[0].saturating_add(50)
+                })
+                .count()
+        };
+        for receiver in ["terrain", "voxel", "mesh"] {
+            let mut f = Frame::default();
+            if receiver == "mesh" {
+                f.joints.push(panel(-0.75, 1., 0., 0.75, 0.75));
+                f.batches.push(Batch {
+                    mesh: 0,
+                    first_joint: 0,
+                    count: 1,
+                });
+            }
+            r.set_bodies(if receiver == "voxel" {
+                vec![BodyInstance {
+                    model: 0.,
+                    pos: [-4.5, 0., 0.],
+                    com: [0.0625, 0.75, 0.75],
+                    rot: Quat::IDENTITY.to_array(),
+                    ..Default::default()
+                }]
+            } else {
+                vec![]
+            });
+            let light = snap(&mut r, &gpu, &setup, Some(&f), &format!("{receiver}-clear"))?;
+            let k = f.joints.len();
+            f.joints.push(panel(1.25, 2.3, 0., 1., 0.22));
+            f.batches.push(Batch {
+                mesh: 0,
+                first_joint: k as u32,
+                count: 1,
+            });
+            let shadow = snap(
+                &mut r,
+                &gpu,
+                &setup,
+                Some(&f),
+                &format!("{receiver}-blocked"),
+            )?;
+            f.joints[k] = panel(1.25, 2.3, 1.2, 1., 0.22);
+            let aside = snap(&mut r, &gpu, &setup, Some(&f), &format!("{receiver}-moved"))?;
+            f.joints[k] = panel(3., 3.95, 0., 1., 0.22);
+            let far = snap(
+                &mut r,
+                &gpu,
+                &setup,
+                Some(&f),
+                &format!("{receiver}-past-lamp"),
+            )?;
+            let rows = if receiver == "terrain" {
+                327..378
+            } else {
+                178..229
+            };
+            let counts = [&shadow, &aside, &far].map(|image| darker(&light, image, rows.clone()));
+            eprintln!("site {x} {receiver} point shadow [in front, moved, beyond] {counts:?}");
+            assert!(
+                counts[0] > 2000 && counts[1] < 40 && counts[2] < 40,
+                "{receiver}: {counts:?}"
+            );
+        }
+        r.destroy(&mut gpu);
+        terrain.destroy(&mut gpu);
+    }
+    Ok(())
+}

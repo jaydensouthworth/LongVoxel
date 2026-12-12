@@ -1,6 +1,7 @@
 //! Meshes share the frame descriptors, viewport and depth attachment of
 //! the moving voxel pass. Only scenes using triangles allocate these resources.
 use super::{BodyRenderer, LightingPipelines, Program, STAGES};
+mod rays;
 mod sun;
 use crate::{
     gpu::{Buffer, Gpu},
@@ -34,6 +35,7 @@ struct Range {
     indices: u64,
     count: u32,
     joints: u32,
+    ray: rays::Shape,
 }
 // All colour pipelines are built together. An unsuccessful swapchain
 // change leaves the previous set intact. Only the sun map is format-free.
@@ -85,6 +87,7 @@ impl Surfaces {
 }
 
 pub(super) struct MeshDraw {
+    pub(super) rays: rays::Rays,
     pipeline: Surfaces,
     sun: SunMap,
     volumes: [[f32; 4]; 2],
@@ -131,20 +134,32 @@ impl MeshDraw {
             let indices = vertices
                 .checked_add(std::mem::size_of_val(&*mesh.vertices) as u64)
                 .context("mesh size overflow")?;
+            let size = std::mem::size_of_val(&*mesh.indices) as u64;
             end = indices
-                .checked_add(std::mem::size_of_val(&*mesh.indices) as u64)
+                .checked_add(size * 2)
                 .context("mesh size overflow")?;
+            ensure!(
+                end <= u64::from(gpu.props.limits.max_storage_buffer_range),
+                "mesh source exceeds device storage buffer range"
+            );
+            ensure!(
+                mesh.vertices.len().div_ceil(128) <= 65535,
+                "mesh exceeds device vertex dispatch range"
+            );
             ranges.push(Range {
                 vertices,
                 indices,
                 count: u32::try_from(mesh.indices.len())?,
                 joints: mesh.joints as u32,
+                ray: rays::Shape::new(mesh, vertices, indices + size)?,
             });
         }
         let mut geometry = gpu.create_buffer(
             "mesh-geometry",
             end,
-            vk::BufferUsageFlags::VERTEX_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER,
+            vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
         let result = (|| {
@@ -158,6 +173,11 @@ impl MeshDraw {
                     &mut geometry,
                     range.indices as usize,
                     bytemuck::cast_slice(&mesh.indices),
+                )?;
+                write(
+                    &mut geometry,
+                    range.indices as usize + std::mem::size_of_val(&*mesh.indices),
+                    bytemuck::cast_slice(&range.ray.sorted(mesh)),
                 )?;
             }
             gpu.create_buffer(
@@ -191,7 +211,18 @@ impl MeshDraw {
                 return Err(e);
             }
         };
+        let rays = match rays::Rays::new(gpu, bodies.layout, &ranges, capacity) {
+            Ok(rays) => rays,
+            Err(e) => {
+                sun.destroy(gpu);
+                pipeline.destroy(&gpu.device);
+                gpu.destroy_buffer(palette);
+                gpu.destroy_buffer(geometry);
+                return Err(e);
+            }
+        };
         Ok(Self {
+            rays,
             sun,
             volumes: Default::default(),
             pipeline,
@@ -224,6 +255,7 @@ impl MeshDraw {
                 "mesh draw exceeds supplied joint palette"
             );
         }
+        self.rays.upload(parity, frame, &self.ranges)?;
         let offset = parity * self.capacity * size_of::<Joint>();
         write(
             &mut self.palette,
@@ -253,7 +285,12 @@ impl MeshDraw {
         sun_up: bool,
     ) -> Option<(vk::Pipeline, [f32; 4])> {
         let volume = self.volumes[parity];
-        (sun_up && volume[3] > 0.).then(|| (self.pipeline.voxels.get(lights), volume))
+        (lights || (sun_up && volume[3] > 0.)).then(|| {
+            (
+                self.pipeline.voxels.get(lights),
+                if sun_up { volume } else { [0.; 4] },
+            )
+        })
     }
 
     fn push(&self, parity: usize, pass: [f32; 4]) -> [u32; 16] {
@@ -312,6 +349,7 @@ impl MeshDraw {
         push[7] = bodies.bounds_count[parity];
         push[12] = (parity * super::bounds::CAPACITY) as u32;
         push[13] = (parity * super::MAX_BODIES) as u32;
+        push[14..16].copy_from_slice(&self.rays.params(parity));
         self.draw(
             d,
             cb,
@@ -351,6 +389,7 @@ impl MeshDraw {
     }
 
     pub(super) fn destroy(self, gpu: &mut Gpu) {
+        self.rays.destroy(gpu);
         self.sun.destroy(gpu);
         self.pipeline.destroy(&gpu.device);
         gpu.destroy_buffer(self.palette);
@@ -376,17 +415,29 @@ impl BodyRenderer {
             return Err(e.into());
         }
         // Keep the unused binding valid after removal as well.
-        let buffer = next
-            .as_ref()
-            .map_or(self.models.raw, |draw| draw.palette.raw);
-        let info = [vk::DescriptorBufferInfo::default()
-            .buffer(buffer)
-            .range(vk::WHOLE_SIZE)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(self.set)
-            .dst_binding(6)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .buffer_info(&info);
+        let buffers = next.as_ref().map_or([self.models.raw; 4], |draw| {
+            [
+                draw.palette.raw,
+                draw.geometry.raw,
+                draw.rays.scratch.raw,
+                draw.rays.top.raw,
+            ]
+        });
+        let infos = buffers.map(|buffer| {
+            [vk::DescriptorBufferInfo::default()
+                .buffer(buffer)
+                .range(vk::WHOLE_SIZE)]
+        });
+        let writes = std::array::from_fn::<_, 4, _>(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(self.set)
+                .dst_binding([6, 8, 9, 10][i])
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&infos[i])
+        });
+        unsafe {
+            gpu.device.update_descriptor_sets(&writes, &[]);
+        }
         if let Some(draw) = &next {
             let image = [vk::DescriptorImageInfo::default()
                 .sampler(draw.sun.sampler)
@@ -398,11 +449,7 @@ impl BodyRenderer {
                 .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
                 .image_info(&image);
             unsafe {
-                gpu.device.update_descriptor_sets(&[write, depth], &[]);
-            }
-        } else {
-            unsafe {
-                gpu.device.update_descriptor_sets(&[write], &[]);
+                gpu.device.update_descriptor_sets(&[depth], &[]);
             }
         }
         if let Some(old) = std::mem::replace(&mut self.meshes, next) {

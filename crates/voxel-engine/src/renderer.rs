@@ -307,6 +307,7 @@ pub struct TraceRenderer {
     local_tree: crate::local_light::LightTree,
     local_generation: u32,
     emissive_materials: bool,
+    transparent_materials: bool,
     local_uploaded: [Option<[i64; 3]>; 2],
     // Each in-flight slot accumulates its own writes until it can be reused.
     local_pending: [crate::local_light::LightWrites; 2],
@@ -929,6 +930,7 @@ impl TraceRenderer {
                 local_tree: Default::default(),
                 local_generation: 0,
                 emissive_materials: false,
+                transparent_materials: false,
                 local_uploaded: [None; 2],
                 local_pending: Default::default(),
                 req_buf,
@@ -1066,6 +1068,7 @@ impl TraceRenderer {
             self.local_generation = self.local_generation.wrapping_add(1).max(1);
         }
         self.emissive_materials = emissive;
+        self.transparent_materials = (1..=u8::MAX).any(|i| reg.is_transparent(i));
         if let Some(old) = self.materials_buf.replace(buf) {
             gpu.destroy_buffer(old);
         }
@@ -2235,9 +2238,11 @@ impl TraceRenderer {
             }
             stamp(5);
 
-            let reflecting = bodies.filter(|b| b.has_bounds(parity) && (!setup.eye_submerged || self.has_point_lights()));
+            let mesh_rays = (self.has_point_lights() || (self.transparent_materials && !setup.eye_submerged))
+                && bodies.is_some_and(|b| b.has_meshes(parity));
+            let reflecting = bodies.filter(|b| mesh_rays || (b.has_bounds(parity) && (!setup.eye_submerged || self.has_point_lights())));
             if let Some(bodies) = reflecting {
-                bodies.shade_reflections(d, cb, self.dsets[parity], parity, [trace_w, trace_h], hole_base, self.hole_args.raw);
+                bodies.shade_reflections(d, cb, self.dsets[parity], parity, [trace_w, trace_h], hole_base, self.hole_args.raw, mesh_rays);
                 // The body layout has its own second set and push constants.
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline_layout,
                     0, &[self.dsets[parity]], &[]);

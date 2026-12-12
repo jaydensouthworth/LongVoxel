@@ -38,7 +38,10 @@ layout(push_constant) uniform Pass {
     uint nodeCount;
     uint instanceBase;
 #ifdef MESH_RECEIVER
+#define MESH_RAYS
     vec4 volume;
+    uint meshBase;
+    uint meshCount;
 #endif
 } pp;
 
