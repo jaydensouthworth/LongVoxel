@@ -1,11 +1,9 @@
 //! Named collections and saved searches. Keep static members by authoring
 //! identity and live searches by folder and query. No source files are moved.
 use super::super::{Action, Prompt};
-use super::{save_cache, Control, Id, Index, Library, Location, Scope};
+use super::{storage::Saved, Control, Library, Location, Scope};
 use anyhow::{bail, ensure, Context, Result};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::sync::Arc;
 use winit::keyboard::{KeyCode, ModifiersState as Mods};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,101 +26,6 @@ pub(in crate::viewer::editor::studio) enum SetOp {
     Subtract,
     Delete,
     CancelDelete,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-pub(super) enum Saved {
-    Items {
-        ids: BTreeSet<Id>,
-        #[serde(skip)]
-        resolved: Vec<usize>,
-    },
-    Search {
-        folder: Option<String>,
-        query: String,
-    },
-}
-
-impl Saved {
-    fn resolve(&mut self, index: &Index) {
-        if let Self::Items { ids, resolved } = self {
-            resolved.clear();
-            resolved.extend(ids.iter().filter_map(|id| index.find(id)));
-            resolved.sort_unstable();
-        }
-    }
-    pub(super) fn rows(&self) -> &[usize] {
-        match self {
-            Self::Items { resolved, .. } => resolved,
-            Self::Search { .. } => &[],
-        }
-    }
-}
-
-impl Index {
-    fn set_path(&self) -> Result<PathBuf> {
-        Ok(self
-            .preferences
-            .as_ref()
-            .context("Open a project to save collections")?
-            .with_file_name("project-collections.ron"))
-    }
-    pub(super) fn load_sets(&mut self) -> Result<()> {
-        if self.preferences.is_none() {
-            return Ok(());
-        }
-        let path = self.set_path()?;
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(v) => v,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut items: BTreeMap<String, Saved> = ron::from_str(&raw)?;
-        for saved in items.values_mut() {
-            saved.resolve(self);
-        }
-        self.saved = items;
-        Ok(())
-    }
-
-    /// Commit exactly one set edit. The preceding value remains intact on
-    /// a serialization or filesystem error.
-    fn replace_set(&mut self, old: Option<&str>, new: Option<(String, Saved)>) -> Result<()> {
-        if let Some(err) = &self.saved_error {
-            bail!("{err}");
-        }
-        let path = self.set_path()?;
-        if let Some((name, _)) = &new {
-            ensure!(
-                !name.is_empty() && name.chars().count() <= 96 && !name.contains(char::is_control),
-                "Use a name of 1 to 96 characters"
-            );
-            let lower = name.to_lowercase();
-            ensure!(
-                !self
-                    .saved
-                    .keys()
-                    .any(|n| Some(n.as_str()) != old && n.to_lowercase() == lower),
-                "That name is already used"
-            );
-        }
-        let prior = old.and_then(|name| self.saved.remove_entry(name));
-        let key = new.map(|(name, mut data)| {
-            data.resolve(self);
-            self.saved.insert(name.clone(), data);
-            name
-        });
-        if let Err(err) = save_cache(&path, &self.saved) {
-            if let Some(name) = key {
-                self.saved.remove(&name);
-            }
-            if let Some((name, data)) = prior {
-                self.saved.insert(name, data);
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -296,14 +199,17 @@ impl Library {
         Ok(())
     }
 
-    fn set_members(&self) -> BTreeSet<Id> {
+    fn set_members(&self) -> Vec<usize> {
         if self.marks.is_empty() {
-            self.selected().map(|e| e.id()).into_iter().collect()
-        } else {
-            self.marks
-                .iter()
-                .map(|i| self.index.rows[i].id())
+            self.result
+                .get(self.view.selected)
+                .copied()
+                .into_iter()
                 .collect()
+        } else {
+            let mut rows = Vec::with_capacity(self.marks.len());
+            rows.extend(self.marks.iter());
+            rows
         }
     }
 
@@ -330,11 +236,11 @@ impl Library {
         };
         let saved = match op {
             NameOp::New => {
-                let ids = self.set_members();
-                ensure!(!ids.is_empty(), "Select items to collect");
+                let rows = self.set_members();
+                ensure!(!rows.is_empty(), "Select items to collect");
                 Saved::Items {
-                    ids,
-                    resolved: Vec::new(),
+                    resolved: Arc::new(rows),
+                    missing: Arc::default(),
                 }
             }
             NameOp::Save => Saved::Search {
@@ -437,27 +343,23 @@ impl Library {
                             !self.marks.is_empty(),
                             "Mark items with v or Ctrl+A before opening collections"
                         );
-                        let Saved::Items { ids, .. } = saved else {
+                        let Saved::Items { resolved, missing } = saved else {
                             bail!("Searches follow their query automatically");
                         };
-                        let mut ids = ids.clone();
+                        let mut rows = (**resolved).clone();
                         if op == Add {
-                            ids.extend(self.set_members());
+                            rows.extend(self.marks.iter());
+                            rows.sort_unstable();
+                            rows.dedup();
                         } else {
-                            ids.retain(|id| {
-                                !self.index.find(id).is_some_and(|i| self.marks.contains(i))
-                            });
+                            rows.retain(|&i| !self.marks.contains(i));
                         }
-                        self.index.replace_set(
-                            Some(&name),
-                            Some((
-                                name.clone(),
-                                Saved::Items {
-                                    ids,
-                                    resolved: Vec::new(),
-                                },
-                            )),
-                        )?;
+                        let changed = Saved::Items {
+                            resolved: Arc::new(rows),
+                            missing: missing.clone(),
+                        };
+                        self.index
+                            .replace_set(Some(&name), Some((name.clone(), changed)))?;
                         self.populate(None);
                     }
                     self.rebuild_chooser(None);
@@ -617,20 +519,21 @@ impl Library {
             }
             let saved = &self.index.saved[name];
             let (tag, tint, text) = match saved {
-                Saved::Items { ids, resolved } => {
-                    let lost = ids.len() - resolved.len();
+                Saved::Items { missing, resolved } => {
+                    let lost = missing.len();
+                    let count = lost + resolved.len();
                     let text = if lost == 0 {
-                        let mut t = format!("{} items", ids.len());
+                        let mut t = format!("{count} items");
                         if let Some(&idx) = resolved.first() {
                             t.push_str("   ");
                             t.push_str(&self.index.rows[idx].name);
-                            if ids.len() > 1 {
+                            if count > 1 {
                                 t.push_str(" ...");
                             }
                         }
                         t
                     } else {
-                        format!("{} items / {lost} missing", ids.len())
+                        format!("{count} items / {lost} missing")
                     };
                     ("set", if lost > 0 { GOLD } else { BLUE }, text)
                 }
@@ -685,6 +588,14 @@ impl Library {
                 format!("Rename {}", page.current().unwrap_or_default())
             };
             ui.label(15., y, w - 30., Mono, 14., &text, BLUE);
+        } else if let Some(err) = self
+            .index
+            .write_error
+            .as_ref()
+            .or(self.index.saved_error.as_ref())
+            .filter(|_| !page.deleting)
+        {
+            ui.label(15., y, w - 30., Mono, 14., err, GOLD);
         } else if page.deleting {
             ui.label(
                 15.,
@@ -716,7 +627,11 @@ impl Library {
                 false,
             );
         } else {
-            let msg = format!("{} marked", self.marks.len());
+            let msg = if self.index.saving.is_some() {
+                String::from("saving...")
+            } else {
+                format!("{} marked", self.marks.len())
+            };
             ui.label(15., y, 145., Mono, 14., &msg, BLUE);
             if let Some(name) = page.current() {
                 if w > 641.

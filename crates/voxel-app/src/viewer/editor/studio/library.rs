@@ -5,6 +5,7 @@ mod index;
 mod input;
 mod marks;
 mod sets;
+mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -111,6 +112,7 @@ pub(super) enum Control {
 pub(super) struct Library {
     index: Index,
     worker: Option<Worker>,
+    refresh_pending: bool,
     revision: Option<(u64, u64)>,
     source: Option<PathBuf>,
     error: Option<String>,
@@ -163,6 +165,10 @@ impl Library {
             self.source = Some(file.into());
         }
         if force || self.revision != Some(version) {
+            if self.index.saving.is_some() {
+                self.refresh_pending = true;
+                return Ok(());
+            }
             self.worker = Some(Worker::start(scene, self.index.rows.clone())?);
             self.revision = Some(version);
             self.error = None;
@@ -171,19 +177,34 @@ impl Library {
     }
 
     pub(super) fn poll(&mut self, scene: &Scene, visible: bool) -> bool {
-        if visible
-            && self
-                .revision
-                .is_some_and(|r| r.0 != scene.definitions_revision())
+        let saved = self.index.save_ready();
+        if saved {
+            if let Err(e) = self.index.finish_save() {
+                let message = format!("Could not save collections / {e:#}");
+                self.index.write_error = Some(message.clone());
+                self.error = Some(message);
+                self.check_collection();
+                self.populate(None);
+            }
+        }
+        if self.index.saving.is_some() {
+            return saved && visible;
+        }
+        let refresh = std::mem::take(&mut self.refresh_pending);
+        if refresh
+            || visible
+                && self
+                    .revision
+                    .is_some_and(|r| r.0 != scene.definitions_revision())
         {
-            if let Err(e) = self.start(scene, false) {
+            if let Err(e) = self.start(scene, refresh) {
                 self.error = Some(e.to_string());
                 self.revision = None;
             }
             return true;
         }
         let Some(worker) = &self.worker else {
-            return false;
+            return saved && visible;
         };
         let result = match worker.rx.try_recv() {
             Ok(index) => index,
@@ -202,11 +223,7 @@ impl Library {
                 self.marks.remap(&index.remap);
                 index.remap = Vec::new();
                 self.index = index;
-                if matches!(&self.view.scope, Scope::Collection(name) if !self.index.saved.contains_key(name))
-                {
-                    self.view.scope = Scope::All;
-                }
-                self.rebuild_chooser(None);
+                self.check_collection();
                 self.sync_marks();
                 if matches!(&self.view.scope, Scope::Folder(path) if self.index.folder(path) == 0) {
                     self.view.scope = Scope::All;
@@ -216,6 +233,14 @@ impl Library {
             Err(err) => self.error = Some(format!("{err:#}")),
         }
         visible
+    }
+
+    fn check_collection(&mut self) {
+        if matches!(&self.view.scope, Scope::Collection(name) if !self.index.saved.contains_key(name))
+        {
+            self.view.scope = Scope::All;
+        }
+        self.rebuild_chooser(None);
     }
 
     fn sync_marks(&mut self) {
@@ -346,7 +371,7 @@ impl Library {
                 .index
                 .saved
                 .get(name)
-                .map_or(&[][..], sets::Saved::rows);
+                .map_or(&[][..], storage::Saved::rows);
             self.ranks
                 .collect(&mut self.result, rows.iter().copied().filter_map(match_one));
         } else if self.view.scope == Scope::Recent {

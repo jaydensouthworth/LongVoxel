@@ -45,20 +45,17 @@ impl Marks {
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.words
-            .iter()
-            .enumerate()
-            .flat_map(|(block, &mut_word)| {
-                let mut word = mut_word;
-                std::iter::from_fn(move || {
-                    if word == 0 {
-                        return None;
-                    }
-                    let bit = word.trailing_zeros();
-                    word &= word - 1;
-                    Some(block * 64 + bit as usize)
-                })
+        self.words.iter().enumerate().flat_map(|(block, &bits)| {
+            let mut word = bits;
+            std::iter::from_fn(move || {
+                if word == 0 {
+                    return None;
+                }
+                let bit = word.trailing_zeros();
+                word &= word - 1;
+                Some(block * 64 + bit as usize)
             })
+        })
     }
     pub fn remap(&mut self, mapping: &[usize]) {
         if self.is_empty() {

@@ -11,7 +11,7 @@ use winit::keyboard::{KeyCode::*, ModifiersState as Mods};
 fn finish(e: &mut Editor, scene: &Scene) -> Result<()> {
     let until = Instant::now() + Duration::from_secs(10);
     let panel = &mut e.studio.state.library;
-    while panel.worker.is_some() {
+    while panel.worker.is_some() || panel.index.saving.is_some() || panel.refresh_pending {
         panel.poll(scene, true);
         ensure!(Instant::now() < until, "Library timed out");
         std::thread::yield_now();
@@ -216,7 +216,7 @@ fn large_project_search() -> Result<()> {
     let start = Instant::now();
     panel.start(&scene, true)?;
     let mut foreground = Duration::ZERO;
-    while panel.worker.is_some() {
+    while panel.worker.is_some() || panel.index.saving.is_some() || panel.refresh_pending {
         let before = Instant::now();
         panel.poll(&scene, true);
         foreground = foreground.max(before.elapsed());
@@ -405,6 +405,88 @@ fn saved_sets_are_stable_queries_are_live_and_neither_modifies_the_scene() -> Re
     finish(e, s)?;
     assert_eq!(e.studio.state.library.index.saved.len(), 1);
     assert!(!s.has_unsaved_changes());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn new_marks_during_scan_follow_same_named_files_and_rapid_changes_reach_disk() -> Result<()> {
+    let (root, mut scene, mut editor, _, _) = starter("core:empty")?;
+    let (e, s) = (&mut editor, &mut scene);
+    for folder in ["port", "starboard", "lower"] {
+        let path = root.join("assets").join(folder);
+        std::fs::create_dir_all(&path)?;
+        std::fs::write(path.join("Ångström.vox"), [0; 8])?;
+    }
+    ex(e, s, "project Ångström")?;
+    finish(e, s)?;
+    let p = &mut e.studio.state.library;
+    assert_eq!(p.result.len(), 3);
+    // Cross the cursor with another identically named file while reindexing.
+    std::fs::create_dir_all(root.join("assets/above"))?;
+    std::fs::write(root.join("assets/above/ångström.vox"), [0; 4])?;
+    p.start(s, true)?;
+    p.mark_selection(Control::Toggle(1));
+    let id = p.selected().unwrap().id();
+    finish(e, s)?;
+    let p = &mut e.studio.state.library;
+    assert_eq!(p.result.len(), 4);
+    assert_eq!(p.selected().unwrap().id(), id);
+    assert_eq!(
+        p.marks.iter().collect::<Vec<_>>(),
+        [p.index.find(&id).unwrap()]
+    );
+    p.set_control(SetOp::Show)?;
+    p.save_name(NameOp::New, "One")?;
+    p.save_name(NameOp::Save, "All")?;
+    assert!(p.save_name(NameOp::Save, "one").is_err());
+    p.save_name(NameOp::Rename, "Live")?;
+    // Switching documents drains the newest queued revision.
+    *p = Library::default();
+    ex(e, s, "collections one")?;
+    finish(e, s)?;
+    let p = &mut e.studio.state.library;
+    assert_eq!(p.index.saved.len(), 2);
+    assert!(p.index.saved.contains_key("Live"));
+    p.set_control(SetOp::Open)?;
+    assert_eq!(p.result.len(), 1);
+    assert_eq!(p.selected().unwrap().id(), id);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn write_failure_restores_the_last_durable_collection_and_unreadable_data_is_preserved(
+) -> Result<()> {
+    let (root, mut scene, mut editor, _, _) = starter("core:empty")?;
+    let (e, s) = (&mut editor, &mut scene);
+    ex(e, s, "project t:scene")?;
+    finish(e, s)?;
+    let p = &mut e.studio.state.library;
+    p.set_control(SetOp::Show)?;
+    p.save_name(NameOp::New, "Baseline")?;
+    finish(e, s)?;
+    let p = &mut e.studio.state.library;
+    let path = p.index.set_path()?;
+    // Block the temporary file independently of the user's permissions.
+    let tmp = path.with_extension(format!("ron.{}.tmp", std::process::id()));
+    std::fs::create_dir(&tmp)?;
+    p.save_name(NameOp::Rename, "Broken")?;
+    p.set_control(SetOp::Open)?;
+    assert!(finish(e, s).is_err());
+    let p = &mut e.studio.state.library;
+    assert!(p.index.saved.contains_key("Baseline"));
+    assert!(!p.index.saved.contains_key("Broken"));
+    assert_eq!(p.view.scope, Scope::All);
+    std::fs::remove_dir(tmp)?;
+    std::fs::write(&path, "unreadable")?;
+    *p = Library::default();
+    ex(e, s, "project t:scene")?;
+    finish(e, s)?;
+    let p = &mut e.studio.state.library;
+    p.set_control(SetOp::Show)?;
+    assert!(p.save_name(NameOp::New, "Blocked").is_err());
+    assert_eq!(std::fs::read_to_string(&path)?, "unreadable");
     std::fs::remove_dir_all(root)?;
     Ok(())
 }

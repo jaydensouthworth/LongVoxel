@@ -370,7 +370,10 @@ To exercise large lists on CPU run
 `cargo test -p voxel-app --bin voxel large_project_search -- --ignored --nocapture`.
 It generates 20,000 extra model definitions and 84,000 source files in a
 temporary project, checks matches while typing and deleting query prefixes,
-and prints the scan and filter times. For definition updates and undo use
+and reports scan and filter times. It also selects everything, opens
+import review, saves a collection, reloads the project and verifies the
+membership after the write. It reports time spent by the UI separately
+from worker time. For definition updates and undo use
 `cargo test -p voxel-scene --lib large_asset_table -- --ignored --nocapture`.
 
 ## Following asset references

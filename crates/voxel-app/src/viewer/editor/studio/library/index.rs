@@ -219,7 +219,9 @@ pub(super) struct Index {
     pub folders: Vec<Folder>,
     pub preferences: Option<PathBuf>,
     pub bookmarks: Bookmarks,
-    pub saved: BTreeMap<String, super::sets::Saved>,
+    pub saved: Arc<super::storage::Collections>,
+    pub saving: Option<super::storage::Write>,
+    pub write_error: Option<String>,
     pub saved_error: Option<String>,
     pub warnings: Vec<String>,
 }
@@ -558,6 +560,11 @@ impl Index {
 // of small strings on the render thread. A failed spawn simply drops inline.
 impl Drop for Index {
     fn drop(&mut self) {
+        while self.saving.is_some() {
+            if let Err(e) = self.finish_save() {
+                eprintln!("Cannot save project collections / {e:#}");
+            }
+        }
         if self.rows.len() > 4096 {
             let buffers = (
                 std::mem::take(&mut self.catalog),
