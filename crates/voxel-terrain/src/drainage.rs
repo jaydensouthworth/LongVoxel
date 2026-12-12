@@ -54,9 +54,35 @@ impl Drainage {
     /// Priority flood uses a FIFO within each depression. The priority
     /// queue holds only the moving rim. Equal elevations use index order.
     pub fn solve(
+        dims: [u32; 2],
+        terrain: &[f32],
+        outlets: impl IntoIterator<Item = u32>,
+    ) -> Result<Self> {
+        Self::route(dims, terrain, outlets, None)
+    }
+
+    /// Find a drainage surface with a positive upstream grade through
+    /// depressions instead of filling them to a single spill elevation.
+    /// `rise` is the local minimum gain per axial step, in elevation units.
+    /// Each cell selects the path to an outlet requiring least fill.
+    pub fn graded(
+        dims: [u32; 2],
+        terrain: &[f32],
+        outlets: impl IntoIterator<Item = u32>,
+        rise: &[f32],
+    ) -> Result<Self> {
+        ensure!(
+            rise.len() == terrain.len() && rise.iter().all(|x| x.is_finite() && *x > 0.),
+            "invalid drainage rise"
+        );
+        Self::route(dims, terrain, outlets, Some(rise))
+    }
+
+    fn route(
         [width, height]: [u32; 2],
         terrain: &[f32],
         outlets: impl IntoIterator<Item = u32>,
+        rises: Option<&[f32]>,
     ) -> Result<Self> {
         let n = terrain.len();
         ensure!(
@@ -94,21 +120,48 @@ impl Drainage {
                 active.then(|| Rim(terrain[i as usize], i))
             })
             .collect();
-        let mut pit = VecDeque::new();
-        while let Some(Rim(level, i)) = pit.pop_front().or_else(|| rim.pop()) {
-            neighbours(i, width, height, |j, _| {
-                let k = j as usize;
-                if next[k] != u32::MAX {
-                    return;
+        if let Some(rises) = rises {
+            // A diagonal from the first discovered neighbour may cost
+            // more than an axial step from a later neighbour.
+            while let Some(Rim(level, i)) = rim.pop() {
+                if level != filled[i as usize] {
+                    continue;
                 }
-                next[k] = i;
-                if filled[k] <= level {
-                    filled[k] = level;
-                    pit.push_back(Rim(level, j));
-                } else {
-                    rim.push(Rim(filled[k], j));
-                }
-            });
+                neighbours(i, width, height, |j, diag| {
+                    let k = j as usize;
+                    if next[k] == j || (next[k] != u32::MAX && filled[k] <= level) {
+                        return;
+                    }
+                    let candidate = terrain[k]
+                        .max(level + rises[k] * if diag { std::f32::consts::SQRT_2 } else { 1. });
+                    if next[k] == u32::MAX || candidate < filled[k] {
+                        next[k] = i;
+                        filled[k] = candidate;
+                        rim.push(Rim(candidate, j));
+                    }
+                });
+            }
+            ensure!(
+                filled.iter().all(|v| v.is_finite()),
+                "drainage surface overflow"
+            );
+        } else {
+            let mut pit = VecDeque::new();
+            while let Some(Rim(level, i)) = pit.pop_front().or_else(|| rim.pop()) {
+                neighbours(i, width, height, |j, _| {
+                    let k = j as usize;
+                    if next[k] != u32::MAX {
+                        return;
+                    }
+                    next[k] = i;
+                    if filled[k] <= level {
+                        filled[k] = level;
+                        pit.push_back(Rim(level, j));
+                    } else {
+                        rim.push(Rim(filled[k], j));
+                    }
+                });
+            }
         }
         let mut incoming = vec![0u8; n];
         for i in 0..n {
@@ -289,6 +342,26 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn graded_surface_tilts_a_flat_basin_toward_the_cheapest_outlet() -> Result<()> {
+        let d = Drainage::graded(
+            [3, 2],
+            &[0., 0., 1., 0., 0., 0.],
+            [0, 2],
+            &[1., 3., 1., 1., 1., 1.],
+        )?;
+        assert_eq!(d.level(3), 1.);
+        assert!((d.level(4) - std::f32::consts::SQRT_2).abs() < 1e-5);
+        assert_eq!(d.level(5), 2.);
+        assert_eq!(d.next(5), Some(2));
+        for i in 0..6 {
+            if let Some(j) = d.next(i) {
+                assert!(d.level(i) > d.level(j));
+            }
+        }
+        assert!(Drainage::graded([1, 2], &[1., 2.], [0], &[0.01, -0.01]).is_err());
+        Ok(())
+    }
     #[test]
     fn validate_before_build() {
         assert!(Drainage::solve([4, 1], &[0.; 4], []).is_err());
