@@ -83,3 +83,18 @@ with the previous run.
 | Flight | 0.0469 | 0.0393% |
 | Yard | 0.2310 | 0.0093% |
 | Yard with bodies | 0.1874 | 0.0082% |
+
+## Repeat after templates, viewport, pipeline and packaging changes
+
+Build `664e154` completed all nine sections with 558 passing tests and
+58 opt-in tests skipped. The reference was `02fa8b5`. Removing only the
+test counts left identical text, including the tree hashes and both
+streaming comparisons. The binary matched all 34 shader modules.
+
+| View | Mean maximum channel difference, out of 255 | Pixels beyond 8 |
+| --- | ---: | ---: |
+| Alpine, effects off | 0.0372 | 0.0302% |
+| Alpine, all effects | 0.0233 | 0.0019% |
+| Flight | 0.0464 | 0.0412% |
+| Yard | 0.2324 | 0.0073% |
+| Yard with bodies | 0.1899 | 0.0087% |
