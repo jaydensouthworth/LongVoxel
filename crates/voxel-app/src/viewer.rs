@@ -56,6 +56,7 @@ pub struct ViewerConfig {
     pub temporal_start: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
     pub bench_sun: Option<(voxel_scene::Id, voxel_scene::kinds::Sun)>,
+    pub bench_lamp: Option<voxel_scene::Id>,
     /// See [`AfterSettle`].
     pub after_settle: Option<AfterSettle>,
     /// > 0: the viewer closes after this many seconds.
@@ -981,6 +982,10 @@ impl App {
             let want = g + self.cfg.flight.over_ground_m as f64;
             self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
             self.cam.pitch = self.cfg.start_camera.pitch + 0.05 * (t * 0.23).sin();
+            if let Some(id) = self.cfg.bench_lamp {
+                let at = self.cam.pos + 6. * heading.as_dvec3();
+                self.scene.set(id, &voxel_scene::kinds::Transform { at: at.to_array(), ..Default::default() })?;
+            }
             if t > BENCH_WARMUP_S + self.cfg.bench_secs {
                 self.exit_requested = true;
             }

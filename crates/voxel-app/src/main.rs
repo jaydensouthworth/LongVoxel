@@ -196,6 +196,8 @@ struct Args {
     bench_speed: Option<f32>,
     /// Rotate the authored sun during a viewer benchmark.
     bench_sun: bool,
+    /// Carry a point light during the benchmark flight.
+    bench_lamp: bool,
     /// Height the benchmark flight holds over the ground ahead, metres.
     bench_agl: Option<f32>,
     /// Start from the long view: high over the spawn point, looking out.
@@ -318,6 +320,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         exact_stream: false,
         bench_speed: None,
         bench_sun: false,
+        bench_lamp: false,
         bench_agl: None,
         vista: false,
         stream_test: None,
@@ -450,6 +453,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--exact-stream" => a.exact_stream = true,
             "--bench-speed" => a.bench_speed = Some(val().parse().unwrap()),
             "--bench-sun" => a.bench_sun = true,
+            "--bench-lamp" => a.bench_lamp = true,
             "--bench-agl" => a.bench_agl = Some(val().parse().unwrap()),
             "--vista" => {
                 // (a --yaw, --pitch or --bench-agl after it still applies)
@@ -3258,7 +3262,20 @@ fn main() -> Result<()> {
     }
     let variant = |args: &Args| alpine::Variant { seed: args.seed, depth: args.depth, no_placed: args.no_placed,
         no_forest: args.no_forest, scene_forest: args.scene_forest };
-    let scene = alpine::open(&scene_file, &code, overrides(&args)?, variant(&args))?;
+    let mut scene = alpine::open(&scene_file, &code, overrides(&args)?, variant(&args))?;
+    let bench_lamp = if args.bench_lamp {
+        use voxel_scene::{effects::Light, kinds::Transform, Change, Record};
+        anyhow::ensure!(args.view && args.bench_secs > 0., "--bench-lamp requires --view --bench SECONDS");
+        let lamp = Record::new("bench.carried-light", "Benchmark lamp")
+            .with(&Transform { at: scene.start().at, ..Default::default() })?
+            .with(&Light { color: [1., 0.6, 0.25], intensity: 160., radius_m: 18. })?;
+        let id = lamp.id.id()?;
+        scene.apply(Change::Add(lamp))?;
+        log::info!("BENCH carrying a point light (radius 18 m) 6 m ahead of the eye");
+        Some(id)
+    } else {
+        None
+    };
     for note in scene.notes() {
         log::warn!("{}: {note}", scene_file.display());
     }
@@ -3726,6 +3743,7 @@ fn main() -> Result<()> {
                 temporal_start: !args.no_ts,
                 bench_secs: args.bench_secs,
                 bench_sun,
+                bench_lamp,
                 after_settle,
                 exit_after_s: args.exit_after_s,
                 world: world_info,
