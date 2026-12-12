@@ -52,6 +52,53 @@ Run `cargo test --release -p voxel-scene --test mesh measure_crowd_blending -- -
 to repeat. The Vulkan check also interrupts a blend at both signed
 2,000 km sites. The palette and visible pose stay unchanged at that instant.
 
+## Root motion
+
+A game can take its movement from a clip and still let a controller
+decide how far to move. Put `RootMotion` beside `Animated` or
+`MeshActor`. This example uses the [courier](../assets/scenes/courier/courier.scene.ron).
+Its `travel` clip advances along local +X at 1.5 m/s.
+
+```ron
+"MeshActor": (mesh: "fox", clip: "travel"),
+"RootMotion": (joint: "Pelvis", channels: Horizontal),
+```
+
+Choose a named rig part or a uniquely named active GLB node. Its parents
+contribute to the motion. `Horizontal` extracts X and Z displacement.
+`Planar` also extracts yaw about +Y. `Translation` takes the vertical
+displacement as well as X and Z, and `Rigid` takes all translation and
+rotation. Scale changes remain in the skeleton. On a looping travel
+track, put explicit keys at zero and the clip duration so the distance
+per stride is unambiguous. Use an ordinary in-place clip for an actor
+that only sways from side to side.
+
+For a freely moving actor the fixed-tick update is short.
+
+```rust
+let id = couriers.actors[i].id;
+let step = couriers.root_delta(id, previous_s, now_s)?;
+let proposed = step.apply(couriers.actors[i].root)?;
+couriers.actors[i].root = proposed;
+```
+
+A controller can sweep from the current position to `proposed.at` and
+keep just the accepted displacement. Store the result in the game's
+state. Interpolate between accepted transforms at render time. The
+binding removes the extracted motion from the pose before picking,
+grounding and drawing, even when a wall blocks the entire step. In a
+preview without gameplay movement the actor will walk in place.
+
+Both `Animations` and `Meshes` accept the same calls. Use
+`root_deltas(previous_s, now_s, &mut moves)` to visit all enabled
+bindings in one pass. `set_root_motion(id, None)` restores the full
+authored pose. Sampling is independent of frame count, supports reverse
+playback, and composes turning strides across loop seams. During a fade,
+the blend uses cumulative travel since the transition and the average
+weight of the ramp. This gives exact distances for constant straight
+speeds and interpolates travel on curved tracks. Interrupting a fade
+freezes the outgoing pose and its motion.
+
 ## Animation events
 
 Give a clip named markers for game code to read on its fixed clock.

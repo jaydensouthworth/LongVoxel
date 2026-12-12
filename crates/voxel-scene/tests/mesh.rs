@@ -27,7 +27,7 @@ fn weighted_vertices_stay_in_bounds_and_selection_follows_the_skin_at_signed_200
     let asset = actors.asset("fox").unwrap();
     assert_eq!(
         asset.clips().map(|c| c.0).collect::<Vec<_>>(),
-        ["look", "stride"]
+        ["look", "stride", "travel"]
     );
     assert_eq!(actors.joint_count(), 15);
     assert!(asset.geometry().vertices.iter().any(|v| v.weights[1] > 0.));

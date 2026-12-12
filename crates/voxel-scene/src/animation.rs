@@ -1,6 +1,8 @@
 //! Rigid voxel parts animated about authored attachment points.
 pub(crate) mod events;
 pub(crate) mod playback;
+pub(crate) mod root_motion;
+pub use root_motion::{MotionChannels, RootDelta, RootMotion};
 use crate::{kinds::Rot, Id, Part, Registry, Scene, WorldTransform};
 use anyhow::{ensure, Context, Result};
 pub use events::{ActorKind, Event, Events, Marker};
@@ -88,6 +90,7 @@ pub(crate) fn register(reg: &mut Registry) {
             });
         }
     });
+    reg.part::<RootMotion>().cost = crate::Cost::Reupload;
 }
 
 struct BoneData {
@@ -119,6 +122,7 @@ pub struct Actor {
     pub grounded: bool,
     pub enabled: bool,
     rig: usize,
+    motion: Option<Box<root_motion::Binding>>,
     started_s: Option<f64>,
     fade: Option<Box<Fade<Local>>>,
 }
@@ -357,7 +361,7 @@ impl Scene {
                 out.rig_ids.insert(a.rig.clone(), idx);
                 idx
             };
-            let actor = out.actor(stage.id(row), stage.placed(row), a, rig)?;
+            let actor = out.actor(stage.id(row), stage.placed(row), a, rig, stage.part(entity)?)?;
             ensure!(preview || actor.enabled, "animated voxel characters require unit scale");
             out.actors.push(actor);
         }
@@ -471,7 +475,14 @@ impl Compiled {
 }
 
 impl Animations {
-    fn actor(&self, id: Id, root: WorldTransform, a: Animated, rig: usize) -> Result<Actor> {
+    fn actor(
+        &self,
+        id: Id,
+        root: WorldTransform,
+        a: Animated,
+        rig: usize,
+        motion: Option<RootMotion>,
+    ) -> Result<Actor> {
         ensure!(
             a.speed.is_finite() && a.phase_s.is_finite(),
             "invalid animation playback for {id:?}"
@@ -491,6 +502,7 @@ impl Animations {
             grounded: a.grounded,
             enabled: (root.scale - 1.).abs() < 1e-6,
             rig,
+            motion: motion.map(|m| self.rigs[rig].bind_motion(m)).transpose()?,
             looping: None,
             started_s: None,
             fade: None,
@@ -592,12 +604,14 @@ impl Animations {
         };
         let mut actors = Vec::with_capacity(animated.len());
         let ids = world.read::<Id>();
+        let motions = world.try_read::<RootMotion>();
         for (entity, a) in animated.iter() {
             let id = *ids.get(entity).context("animated entity has no ID")?;
             let row = scene.row_of(id).context("animated entity has no scene row")?;
             if scene.stage().in_use(row) {
                 let Some(&rig) = self.rig_ids.get(&a.rig) else { return Ok(false); };
-                actors.push(self.actor(id, scene.stage().placed(row), a.clone(), rig)?);
+                let motion = motions.as_ref().and_then(|all| all.get(entity)).cloned();
+                actors.push(self.actor(id, scene.stage().placed(row), a.clone(), rig, motion)?);
             }
         }
         self.actors = actors;
@@ -629,11 +643,19 @@ impl Animations {
             );
             let base = pieces.len();
             let root = DVec3::from(a.root.at);
+            let mut origin = RootDelta {
+                translation: root,
+                rotation: a.root.rot.as_dquat().normalize(),
+            };
+            if let Some(binding) = &a.motion {
+                let joint = rig.joint_at(&binding.path, |i| locals.part(i));
+                origin = origin.then(binding.motion(joint)?.inverse());
+            }
             let mut floor = f64::INFINITY;
             for (idx, b) in rig.bones.iter().enumerate() {
                 let (joint, turn) =
                     b.parent
-                        .map_or((root, a.root.rot.as_dquat().normalize()), |p| {
+                        .map_or((origin.translation, origin.rotation), |p| {
                             let p = &pieces[base + p];
                             (p.joint, p.rotation)
                         });

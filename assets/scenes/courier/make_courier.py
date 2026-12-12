@@ -181,7 +181,7 @@ skin = dict(skeleton=hip, joints=list(range(len(nodes))), inverseBindMatrices=ac
 nodes.append(dict(name="Courier", skin=0, mesh=0))
 
 
-def animate(name, duration, stride):
+def animate(name, duration, stride, speed=0):
     channels, samplers = [], []
     times = accessor([(i*duration/8,) for i in range(9)],5126,"SCALAR",True)
 
@@ -203,9 +203,9 @@ def animate(name, duration, stride):
     # Cubic interpolation with derivatives per second.
     samples = []
     bounce = .024 if stride else .009
-    for t in cycle:
-        d = (0, -bounce * 2*math.pi*2/duration * math.sin(2*t), 0)
-        samples.extend([d, (0,.79 + bounce*(math.cos(2*t)-1),0), d])
+    for i, t in enumerate(cycle):
+        d = (speed, -bounce * 2*math.pi*2/duration * math.sin(2*t), 0)
+        samples.extend([d, (i*duration*speed/8,.79 + bounce*(math.cos(2*t)-1),0), d])
     track(hip,"translation",samples,"CUBICSPLINE")
     rotate(head,1,[(-7 if stride else -28)*math.sin(t) for t in cycle])
     rotate(spine,1,[(7 if stride else -9)*math.sin(t) for t in cycle])
@@ -223,6 +223,7 @@ def animate(name, duration, stride):
 
 animate("stride", 1.2, True)
 animate("look", 3.2, False)
+animate("travel", 1.2, True, speed=1.5)
 document = dict(asset=dict(version="2.0",generator="LongVoxel courier"),scene=0,
                 scenes=[dict(nodes=[hip,len(nodes)-1])],nodes=nodes,
                 meshes=[dict(primitives=[primitive])],skins=[skin],animations=animations,

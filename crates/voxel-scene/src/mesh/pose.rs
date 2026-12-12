@@ -46,7 +46,7 @@ impl Local {
         }
     }
 
-    fn affine(self) -> Affine3A {
+    pub(super) fn affine(self) -> Affine3A {
         match self {
             Local::Matrix(a) => a,
             Local::Trs {
@@ -116,13 +116,13 @@ impl Channel {
         }
     }
 
-    fn apply(&self, time: f32, locals: &mut [Local]) -> Result<()> {
+    pub(super) fn apply(&self, time: f32, local: &mut Local) -> Result<()> {
         let v = self.sample(time);
         let Local::Trs {
             translation,
             rotation,
             scale,
-        } = &mut locals[self.node]
+        } = local
         else {
             anyhow::bail!("cannot animate a matrix node");
         };
@@ -190,7 +190,7 @@ impl Asset {
                 t.clamp(0., clip.seconds)
             };
             for channel in &clip.channels {
-                channel.apply(t as f32, locals)?;
+                channel.apply(t as f32, &mut locals[channel.node])?;
             }
         }
         Ok(())
@@ -228,12 +228,20 @@ impl Asset {
             delta.is_finite() && transform.scale.is_finite() && transform.rot.is_normalized(),
             "invalid mesh actor transform"
         );
-        let root = Affine3A::from_scale_rotation_translation(
+        let mut root = Affine3A::from_scale_rotation_translation(
             Vec3::splat(transform.scale),
             transform.rot,
             delta,
         );
         self.locals(actor, seconds, &mut poses.locals, &mut poses.outgoing)?;
+        if let Some(binding) = &actor.motion {
+            let posed = self.joint_at(&binding.path, |i| Ok(poses.locals[i]))?;
+            let remove = binding.motion(posed)?.inverse();
+            root *= Affine3A::from_rotation_translation(
+                remove.rotation.as_quat(),
+                remove.translation.as_vec3(),
+            );
+        }
         poses.world.resize(self.rest.len(), Affine3A::IDENTITY);
         for &(node, parent) in &self.order {
             let base = parent.map_or(root, |i| poses.world[i]);

@@ -18,7 +18,9 @@ The [sample scene](../assets/scenes/courier/courier.scene.ron) includes
 a floor, camera and sun. Its [generator](../assets/scenes/courier/make_courier.py)
 uses only the Python standard library and rebuilds the supplied
 `courier.glb`. The model has 898 vertices, 1,540 triangles, 15 joints,
-a tail with blended weights and two clips, `stride` and `look`.
+a tail with blended weights and three clips, `stride`, `look` and `travel`.
+Use [root motion](voxel-animation.md#root-motion) to drive a controller
+from the moving clip while retaining vertical bob and limb motion.
 
 ## Authoring
 

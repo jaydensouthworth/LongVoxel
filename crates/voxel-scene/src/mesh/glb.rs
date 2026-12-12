@@ -145,6 +145,10 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Asset> {
     let mut asset = Asset {
         geometry: Geometry::default(),
         rest: doc.nodes().map(local).collect::<Result<_>>()?,
+        node_names: doc
+            .nodes()
+            .map(|node| node.name().map(Box::<str>::from))
+            .collect(),
         order: Vec::new(),
         bindings: Vec::new(),
         clips: BTreeMap::new(),
@@ -470,6 +474,9 @@ fn animations(doc: &Document, blob: &[u8], asset: &mut Asset) -> Result<()> {
             });
         }
         ensure!(!clip.channels.is_empty(), "empty clip {name:?}");
+        // Root extraction can seek to just the chosen node and its
+        // ancestors. Preserve file order within a node.
+        clip.channels.sort_by_key(|channel| channel.node);
         ensure!(
             asset.clips.insert(name.clone(), clip).is_none(),
             "duplicate clip {name:?}"

@@ -6,6 +6,7 @@
         "layer": {"floor": (is: Generator(kind: "core:flat", with: (top_m: 8.0, surface: "floor")))},
         "mesh": {"fox": (file: "courier.glb", markers: {
             "stride": [(t: 0.30, name: "foot.left"), (t: 0.90, name: "foot.right")],
+            "travel": [(t: 0.30, name: "foot.left"), (t: 0.90, name: "foot.right")],
         })},
     },
     entities: [

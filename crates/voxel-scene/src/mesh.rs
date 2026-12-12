@@ -3,6 +3,7 @@
 mod glb;
 mod pick;
 mod pose;
+mod root_motion;
 use crate::animation::{events, ActorKind, Marker};
 use crate::{Cost, Id, Part, RefTo, Registry, Scene, Stage, WorldTransform};
 use anyhow::{ensure, Context, Result};
@@ -124,6 +125,7 @@ struct Binding {
 pub struct Asset {
     geometry: Geometry,
     rest: Vec<Local>,
+    node_names: Vec<Option<Box<str>>>,
     /// Parent before child even when the source file numbers children first.
     order: Vec<(usize, Option<usize>)>,
     bindings: Vec<Binding>,
@@ -152,6 +154,7 @@ pub struct Actor {
     pub looping: bool,
     pub enabled: bool,
     mesh: usize,
+    motion: Option<Box<crate::animation::root_motion::Binding>>,
     started_s: Option<f64>,
     fade: Option<Box<crate::animation::playback::Fade<Local>>>,
 }
@@ -240,10 +243,12 @@ impl Meshes {
             a.mesh
         );
         let row = scene.row_of(id).context("mesh actor has no row")?;
+        let motion = scene.stage().part(&scene.stage().entities()[row])?;
         Ok(Actor {
             id,
             root: scene.stage().placed(row),
             mesh,
+            motion: motion.map(|m| self.assets[mesh].bind_motion(m)).transpose()?,
             clip: a.clip,
             speed: a.speed,
             phase_s: a.phase_s,
