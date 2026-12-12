@@ -146,3 +146,24 @@ found 44,775 of 2,999,610 terrain hits at or beyond 50 km. The most
 distant measured terrain was 258.6 km away. See the
 [formation test](../../docs/formations.md) for checks on individual
 trips, surface support and close passes.
+
+### Retest after background mesh compilation
+
+The release build of `b92b35b` matched 52/52 shader modules. I repeated
+the same Ridgeline64 routes above at 2560×1440, using the same 2080 SUPER.
+Time is the wall interval between frames. The round trip ran for 135 s.
+Each other route ran for 40 s.
+
+| View | Rate | Submitted | Peak detailed | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Round trip | Auto | 65,536 | 0 | 48,899 | 362.21 | 2.512 | 2.9124 | 343.36 | 3.0132 | 0.434% |
+| Slope | Auto | 5,505–46,683 | 2,037 | 16,680 | 416.97 | 2.387 | 2.7464 | 364.11 | 2.7895 | 0.228% |
+| Lighting | Auto | 41,624–65,536 | 0 | 13,288 | 332.18 | 2.963 | 3.4605 | 288.98 | 3.5389 | 0.549% |
+| Wide | Full | 65,453–65,536 | 0 | 8,343 | 208.54 | 4.573 | 5.0061 | 199.76 | 5.4791 | 99.976% |
+
+The round trip used quarter/eighth/sixteenth tracing in 94/6/0 percent
+of frames, the slope 32/47/21 and lighting 0/62/38. No run skipped
+ahead in the simulation. The viewers exited 0 and Gamescope exited 139
+during teardown. Periodic logs in this build display the manual camera
+speed of 40 m/s. The flight path uses the configured benchmark speed.
+The speed report now follows that setting as well.

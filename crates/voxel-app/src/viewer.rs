@@ -1827,7 +1827,7 @@ impl App {
             self.report_begin = self.dts.len();
             self.low_fps = Some(p99.recip());
             log::info!(
-                "{} frames: avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps | pos {:.0},{:.0},{:.0} speed {:.0} m/s",
+                "{} frames: avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps | pos {:.0},{:.0},{:.0} speed {:.2} m/s",
                 span.len(),
                 1.0 / avg,
                 avg * 1e3,
@@ -1837,7 +1837,9 @@ impl App {
                 self.cam.pos.x,
                 self.cam.pos.y,
                 self.cam.pos.z,
-                self.speed,
+                if self.cfg.bench_secs > 0. {
+                    if self.cfg.bench_tripod { 0. } else { self.cfg.flight.speed_m_s }
+                } else { self.speed },
             );
             {
                 use std::sync::atomic::Ordering::Relaxed;
