@@ -27,7 +27,7 @@ struct Entry {
 
 pub(super) struct Picker {
     mode: Control,
-    input: Input,
+    pub(super) input: Input,
     entries: Vec<Entry>,
     filtered: Vec<usize>,
     index: usize,
@@ -111,7 +111,7 @@ impl Picker {
     }
     fn filter(&mut self) {
         let term = if self.mode == Control::Open {
-            self.input.text.trim().to_lowercase()
+            self.input.line.text.trim().to_lowercase()
         } else {
             String::new()
         };
@@ -139,7 +139,7 @@ impl Picker {
                 .map(|&i| self.entries[i].value.clone())
                 .context("Select a scene or template")
         };
-        let name = self.input.text.trim().to_string();
+        let name = self.input.line.text.trim().to_string();
         if self.mode != Control::Open {
             ensure!(!name.is_empty(), "Enter a scene name");
         }
@@ -290,7 +290,7 @@ impl Editor {
                     KeyJ if ctrl => f.step(1),
                     KeyK if ctrl => f.step(-1),
                     _ => {
-                        f.input.edit(key, text, mods);
+                        f.input.line.edit(key, text, mods)?;
                         if f.mode == Control::Open {
                             f.filter();
                         }
@@ -439,8 +439,8 @@ impl Picker {
         ui.box_at(10., 48., end - 16., 27., BASE);
         ui.box_at(10., 74., end - 16., 1., ACCENT);
         ui.label(17., 61., x - 18., Bold, 15., prompt, ACCENT);
-        ui.input_text(x, 61., end - x - 15., &self.input, 15.);
-        if self.input.text.is_empty() && end - x > 178. {
+        ui.input_text(x, 61., end - x - 15., &self.input.line, 15.);
+        if self.input.line.text.is_empty() && end - x > 178. {
             ui.label(
                 x + 16.,
                 61.,
@@ -471,7 +471,7 @@ impl Picker {
             return;
         }
         if self.mode == Control::SaveAs {
-            let path = format!("~/scenes/{0}/{0}.scene.ron", self.input.text);
+            let path = format!("~/scenes/{0}/{0}.scene.ron", self.input.line.text);
             ui.label(15., 98., w - 28., Mono, 15., &path, BLUE);
             ui.label(
                 15.,

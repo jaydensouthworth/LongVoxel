@@ -243,16 +243,22 @@ fn command_history_contextual_completion_and_nested_creation() -> Result<()> {
     send(&mut e, &mut s, KeyP, None, Mods::CONTROL)?;
     send(&mut e, &mut s, KeyA, Some("add Li"), Mods::empty())?;
     keys(&mut e, &mut s, &[Tab])?;
-    assert_eq!(e.studio.state.input.as_ref().unwrap().text, "add Light");
+    assert_eq!(
+        e.studio.state.input.as_ref().unwrap().line.text,
+        "add Light"
+    );
     keys(&mut e, &mut s, &[Enter])?;
     assert!(s.typed::<voxel_scene::effects::Light>(root).is_some());
     // History restores the draft when returning past the newest item.
     send(&mut e, &mut s, Semicolon, Some(":"), Mods::SHIFT)?;
     send(&mut e, &mut s, KeyA, Some("parent "), Mods::empty())?;
     keys(&mut e, &mut s, &[ArrowUp])?;
-    assert_eq!(e.studio.state.input.as_ref().unwrap().text, "add Light");
+    assert_eq!(
+        e.studio.state.input.as_ref().unwrap().line.text,
+        "add Light"
+    );
     keys(&mut e, &mut s, &[ArrowDown])?;
-    assert_eq!(e.studio.state.input.as_ref().unwrap().text, "parent ");
+    assert_eq!(e.studio.state.input.as_ref().unwrap().line.text, "parent ");
     keys(&mut e, &mut s, &[Escape])?;
     ex(&mut e, &mut s, "remove Light")?;
     assert!(s.typed::<voxel_scene::effects::Light>(root).is_none());
@@ -1165,5 +1171,55 @@ fn counts_target_visible_rows_survive_shift_and_do_one_selection() -> Result<()>
     keys(e, s, &[Slash])?;
     send(e, s, Digit3, Some("3"), Mods::empty())?;
     assert_eq!(e.studio.state.gallery.query, "3");
+    Ok(())
+}
+
+#[test]
+fn click_drag_and_replace_text_do_not_reopen_the_field_or_commit_until_enter() -> Result<()> {
+    let (dir, mut s, mut e, _, cam) = starter("core:flat")?;
+    let (e, s) = (&mut e, &mut s);
+    e.paint_docks(s, &cam);
+    ex(e, s, "new empty Velvet")?;
+    let id = e.selected_id().unwrap();
+    keys(e, s, &[Home, KeyI])?;
+    e.paint_docks(s, &cam);
+    let mut points = [None, None];
+    let r = e.studio.state.layout.inspector;
+    'find: for y in r.y..r.y + (r.h.min(350) as i32) {
+        for x in r.x..r.x + r.w as i32 {
+            let p = [x as f64, y as f64];
+            match e.studio.action(p) {
+                Some(Action::Caret(1)) => points[0] = Some(p),
+                Some(Action::Caret(5)) => {
+                    points[1] = Some(p);
+                    break 'find;
+                }
+                _ => {}
+            }
+        }
+    }
+    e.cursor = Some(points[0].context("caret 1 missing")?);
+    assert_eq!(
+        e.dock_pointer(s, None, Mods::empty())?,
+        Some(Request::Handled)
+    );
+    e.dock_motion(points[1].context("caret 5 missing")?);
+    e.dock_release();
+    assert_eq!(
+        e.studio.state.input.as_ref().unwrap().line.selection(),
+        1..5
+    );
+    send(e, s, KeyO, Some("aul"), Mods::empty())?;
+    let name = |scene: &Scene| {
+        scene.stage().entities()[scene.row_of(id).unwrap()]
+            .name
+            .clone()
+    };
+    assert_eq!(name(s), "Velvet");
+    keys(e, s, &[Enter])?;
+    assert_eq!(name(s), "Vault");
+    keys(e, s, &[KeyU])?;
+    assert_eq!(name(s), "Velvet");
+    std::fs::remove_dir_all(dir)?;
     Ok(())
 }

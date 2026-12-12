@@ -25,6 +25,7 @@ mod world;
 use super::{
     brush::{Form, ToolAction},
     handles::Tool,
+    text::Line as EditLine,
     Editor, Live, Rect,
 };
 use anyhow::Result;
@@ -58,6 +59,7 @@ enum Prompt {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
+    Caret(usize),
     Menu(menu::Tab),
     MenuRow(usize),
     MenuInside,
@@ -108,12 +110,10 @@ enum Action {
 
 struct Input {
     prompt: Prompt,
-    text: String,
+    line: EditLine,
     original: String,
     target: Option<(Id, u64, usize)>,
     generation: Option<u64>,
-    replace: bool,
-    cursor: usize,
 }
 
 const STATUS: u8 = 1 << 5;
@@ -143,6 +143,7 @@ struct State {
     grid: bool,
     plane: voxel_engine::grid::Plane,
     input: Option<Input>,
+    selecting_text: bool,
     line: command::Line,
     chord: Option<KeyCode>,
     count: Option<usize>,

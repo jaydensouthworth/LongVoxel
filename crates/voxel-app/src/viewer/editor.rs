@@ -11,6 +11,7 @@ pub(super) use graphics::GraphicsAction;
 mod hierarchy;
 mod selection;
 mod studio;
+mod text;
 pub(super) use studio::Request;
 
 use crate::live::Live;

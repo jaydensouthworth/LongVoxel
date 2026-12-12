@@ -107,24 +107,25 @@ impl Line {
         self.begin();
     }
     fn assign(input: &mut Input, text: &str) {
-        input.text.clear();
-        input.text.push_str(text);
-        input.cursor = input.text.len();
-        input.replace = false;
+        input.line = super::EditLine::new(text.to_owned(), false);
     }
 
     pub fn update(&mut self, scene: &Scene, selected: Option<Id>, input: &Input, h: f32) {
         self.page = (((h - 46.) / 26.).floor() as usize).max(1);
         if self.key.as_ref().is_some_and(|(last, id, rev)| {
-            *last == input.text && *id == selected && *rev == scene.inspection_revision()
+            *last == input.line.text && *id == selected && *rev == scene.inspection_revision()
         }) {
             return;
         }
-        self.key = Some((input.text.clone(), selected, scene.inspection_revision()));
+        self.key = Some((
+            input.line.text.clone(),
+            selected,
+            scene.inspection_revision(),
+        ));
         self.highlighted = None;
         self.offset = 0;
         self.results.clear();
-        let text = input.text.trim_start();
+        let text = input.line.text.trim_start();
         let Some((head, rest)) = text.split_once(char::is_whitespace) else {
             for &(cmd, detail, hint) in COMMANDS {
                 if cmd.starts_with(text) {
@@ -286,7 +287,7 @@ impl Line {
         };
         Self::assign(input, &choice.text);
         if let Some((key, _, _)) = &mut self.key {
-            key.clone_from(&input.text);
+            key.clone_from(&input.line.text);
         }
         self.highlighted = Some(index);
         self.offset = self
@@ -313,7 +314,9 @@ impl Line {
             }
             ArrowUp | ArrowDown => {
                 let n = self.history.len();
-                let (index, draft) = self.walking.get_or_insert_with(|| (n, input.text.clone()));
+                let (index, draft) = self
+                    .walking
+                    .get_or_insert_with(|| (n, input.line.text.clone()));
                 *index = if key == ArrowUp {
                     index.saturating_sub(1)
                 } else {

@@ -1,5 +1,6 @@
 //! Source-file entry, background conversion, and scene-relative asset registration.
 use super::{Editor, Panel, Scene, ACCENT, WIDTH};
+use super::super::text::Line;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -7,8 +8,7 @@ use voxel_scene::{import::PreparedImport, Project};
 use winit::keyboard::{KeyCode, ModifiersState};
 
 pub(in crate::viewer::editor) struct Import {
-    path: String,
-    replace_path: bool,
+    pub(in crate::viewer::editor) path: Line,
     materials: Vec<String>,
     material: usize,
     replace: Option<String>,
@@ -16,7 +16,6 @@ pub(in crate::viewer::editor) struct Import {
 }
 
 impl Import {
-    pub(in crate::viewer::editor) fn source(&self) -> (&str, bool) { (&self.path, self.replace_path) }
     pub(in crate::viewer::editor) fn busy(&self) -> bool { self.worker.is_some() }
     pub(in crate::viewer::editor) fn replacing(&self) -> Option<&str> { self.replace.as_deref() }
     pub(in crate::viewer::editor) fn fallback(&self) -> &str { self.materials.get(self.material).map_or("None", String::as_str) }
@@ -29,8 +28,7 @@ impl Import {
             .collect();
         let material = materials.iter().position(|s| s == "stone").unwrap_or(0);
         Self {
-            path: String::new(),
-            replace_path: false,
+            path: Line::default(),
             materials,
             material,
             replace: None,
@@ -45,7 +43,7 @@ impl Import {
             "generated models have no source file"
         );
         if let Some(link) = scene.model_source(name)? {
-            ui.path = link
+            ui.path.text = link
                 .source
                 .to_str()
                 .context("source path contains invalid Unicode")?
@@ -59,7 +57,7 @@ impl Import {
             }
         }
         ui.replace = Some(name.into());
-        ui.replace_path = true;
+        ui.path.select_all();
         Ok(ui)
     }
 
@@ -70,7 +68,7 @@ impl Import {
         );
         ensure!(self.worker.is_none(), "an import is already in progress");
         let layer = scene.stack().layers()[scene.stack().target()].path.clone();
-        let text = self.path.trim();
+        let text = self.path.text.trim();
         ensure!(!text.is_empty(), "enter or drop a source file");
         let source = match text.strip_prefix("project://") {
             Some(local) => {
@@ -136,7 +134,7 @@ impl Import {
             [190, 205, 211],
         );
         let tail: String = self
-            .path
+            .path.text
             .chars()
             .rev()
             .take(44)
@@ -210,11 +208,11 @@ impl Editor {
         palette.clear_query();
         let ui = palette.import.get_or_insert_with(|| Import::new(scene));
         ensure!(ui.worker.is_none(), "wait for the current import");
-        ui.path = path
+        ui.path.text = path
             .to_str()
             .context("source path contains invalid Unicode")?
             .to_owned();
-        ui.replace_path = true;
+        ui.path.select_all();
         self.status(None);
         Ok(true)
     }
@@ -243,7 +241,7 @@ impl Editor {
                     return Some(Err(e));
                 }
             }
-            KeyCode::ArrowLeft | KeyCode::ArrowRight if !ui.materials.is_empty() => {
+            KeyCode::ArrowLeft | KeyCode::ArrowRight if mods.is_empty() && !ui.materials.is_empty() => {
                 let len = ui.materials.len();
                 ui.material = (ui.material
                     + if code == KeyCode::ArrowLeft {
@@ -253,25 +251,9 @@ impl Editor {
                     })
                     % len;
             }
-            KeyCode::Backspace => {
-                if std::mem::take(&mut ui.replace_path) {
-                    ui.path.clear();
-                } else {
-                    ui.path.pop();
-                }
-            }
-            KeyCode::KeyA if mods.control_key() => ui.replace_path = true,
-            _ if !mods.control_key() && !mods.super_key() => {
-                if let Some(text) = text {
-                    if !text.is_empty() && text.chars().all(|c| !c.is_control()) {
-                        if std::mem::take(&mut ui.replace_path) {
-                            ui.path.clear();
-                        }
-                        ui.path.push_str(text);
-                    }
-                }
-            }
-            _ => {}
+            _ => if let Err(error) = ui.path.edit(code, text, mods) {
+                return Some(Err(error));
+            },
         }
         self.status(None);
         Some(Ok(false))
@@ -490,7 +472,7 @@ mod tests {
             e.key(s, KeyCode::KeyR, ModifiersState::empty())?;
             let form = e.palette.as_ref().unwrap().import.as_ref().unwrap();
             assert_eq!(form.replace.as_deref(), Some("sign"));
-            assert_eq!(Path::new(&form.path), source);
+            assert_eq!(Path::new(&form.path.text), source);
             assert_eq!(form.materials[form.material], "stone");
             Ok(())
         };

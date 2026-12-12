@@ -32,77 +32,12 @@ impl From<bool> for Request {
 
 impl Input {
     pub(super) fn new(prompt: Prompt, text: String, replace: bool) -> Self {
-        let cursor = text.len();
         Self {
             prompt,
             original: text.clone(),
             target: None,
             generation: None,
-            text,
-            replace,
-            cursor,
-        }
-    }
-    pub(super) fn edit(&mut self, key: KeyCode, text: Option<&str>, mods: Mods) {
-        use KeyCode::*;
-        let previous = self.text[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i);
-        let next = self.text[self.cursor..]
-            .chars()
-            .next()
-            .map_or(self.cursor, |c| self.cursor + c.len_utf8());
-        let replace = std::mem::take(&mut self.replace);
-        match key {
-            KeyA if mods.control_key() => {
-                self.cursor = self.text.len();
-                self.replace = true;
-            }
-            ArrowLeft => self.cursor = if replace { 0 } else { previous },
-            ArrowRight => self.cursor = if replace { self.text.len() } else { next },
-            Home => self.cursor = 0,
-            End => self.cursor = self.text.len(),
-            Backspace | Delete if replace => {
-                self.text.clear();
-                self.cursor = 0;
-            }
-            Backspace => {
-                self.text.drain(previous..self.cursor);
-                self.cursor = previous;
-            }
-            Delete => {
-                self.text.drain(self.cursor..next);
-            }
-            KeyU if mods.control_key() => {
-                self.text.drain(..self.cursor);
-                self.cursor = 0;
-            }
-            KeyW if mods.control_key() => {
-                let before = &self.text[..self.cursor];
-                let i = before
-                    .trim_end()
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |i| i + before[i..].chars().next().unwrap().len_utf8());
-                self.text.drain(i..self.cursor);
-                self.cursor = i;
-            }
-            _ => {
-                if let Some(t) = text.filter(|s| {
-                    !s.is_empty()
-                        && !s.chars().any(char::is_control)
-                        && !mods.intersects(Mods::CONTROL | Mods::SUPER | Mods::ALT)
-                }) {
-                    if replace {
-                        self.text.clear();
-                        self.cursor = 0;
-                    }
-                    self.text.insert_str(self.cursor, t);
-                    self.cursor += t.len();
-                } else {
-                    self.replace = replace;
-                }
-            }
+            line: EditLine::new(text, replace),
         }
     }
 }
@@ -175,16 +110,17 @@ impl Editor {
         Ok(())
     }
 
-    fn filter_dock(&mut self, p: Prompt, value: String) {
+    fn filter_dock(&mut self, p: Prompt, value: &str) {
         let state = &mut self.studio.state;
         match p {
-            Prompt::Tree => {
-                state.tree.query = value;
+            Prompt::Tree if state.tree.query != value => {
+                state.tree.query.clear();
+                state.tree.query.push_str(value);
                 state.tree.offset = 0;
                 state.tree.rebuild();
             }
-            Prompt::Assets => {
-                state.gallery.search(value);
+            Prompt::Assets if state.gallery.query != value => {
+                state.gallery.search(value.to_owned());
             }
             _ => return,
         }
@@ -202,7 +138,7 @@ impl Editor {
         let mut input = self.studio.state.input.take().unwrap();
         self.studio.state.dirty = true;
         if key == KeyCode::Escape {
-            self.filter_dock(input.prompt, input.original);
+            self.filter_dock(input.prompt, &input.original);
             self.status(None);
             return Ok(Request::Handled);
         }
@@ -239,8 +175,8 @@ impl Editor {
                         self.studio.state.gallery.choose(0);
                     }
                     Prompt::Command => {
-                        let request = self.ex(scene, live, &input.text)?;
-                        self.studio.state.line.remember(&input.text);
+                        let request = self.ex(scene, live, &input.line.text)?;
+                        self.studio.state.line.remember(&input.line.text);
                         return Ok(request);
                     }
                     Prompt::Material(f) => {
@@ -249,7 +185,7 @@ impl Editor {
                             .material
                             .as_mut()
                             .context("Material was closed")?
-                            .enter(f, &input.text)?;
+                            .enter(f, &input.line.text)?;
                         if mods.control_key() {
                             return self.material_control(scene, material::Control::Apply(false));
                         }
@@ -262,7 +198,10 @@ impl Editor {
                             "Scene or selection changed during edit. Esc to discard"
                         );
                         if let Some(change) =
-                            self.studio.state.inspector.change(scene, i, &input.text)?
+                            self.studio
+                                .state
+                                .inspector
+                                .change(scene, i, &input.line.text)?
                         {
                             self.apply_edit(scene, change)?;
                             return Ok(Request::Changed);
@@ -277,11 +216,14 @@ impl Editor {
             }
             return result;
         }
-        input.edit(key, text, mods);
+        if let Err(error) = input.line.edit(key, text, mods) {
+            self.studio.state.input = Some(input);
+            return Err(error);
+        }
         if input.prompt == Prompt::Command {
             self.studio.state.line.begin();
         }
-        self.filter_dock(input.prompt, input.text.clone());
+        self.filter_dock(input.prompt, &input.line.text);
         self.studio.state.input = Some(input);
         self.notice = None;
         Ok(Request::Handled)
@@ -397,7 +339,7 @@ impl Editor {
             Action::Menu(t) => self.show_menu(t, None),
             Action::MenuRow(i) => return self.choose_menu(scene, live, i),
             Action::MenuDismiss => self.dismiss_menu(),
-            Action::MenuInside => {}
+            Action::Caret(_) | Action::MenuInside => {}
             Action::Material(op) => return self.material_control(scene, op),
             Action::Property(op) => return self.control(scene, op),
             Action::Grid => self.set_grid("")?,
@@ -438,7 +380,7 @@ impl Editor {
                 self.status(None);
             }
             Action::Prompt(p) => self.prompt(p, "")?,
-            Action::Clear(p) => self.filter_dock(p, String::new()),
+            Action::Clear(p) => self.filter_dock(p, ""),
             Action::Solo => {
                 self.focus_dock(Focus::Viewport);
                 self.studio.state.sizes.solo ^= true;
@@ -1260,6 +1202,28 @@ impl Editor {
 }
 
 impl Editor {
+    fn point_text(&mut self, pos: usize, extend: bool) -> bool {
+        let state = &mut self.studio.state;
+        let line = if let Some(input) = state.input.as_mut() {
+            &mut input.line
+        } else if let Some(files) = state.files.as_mut().filter(|f| !f.confirming()) {
+            &mut files.input.line
+        } else if let Some(import) = self
+            .palette
+            .as_mut()
+            .and_then(|p| p.import.as_mut())
+            .filter(|i| !i.busy())
+        {
+            &mut import.path
+        } else {
+            return false;
+        };
+        line.point(pos, extend);
+        state.selecting_text = true;
+        state.dirty = true;
+        true
+    }
+
     pub fn dock_pointer(
         &mut self,
         scene: &mut Scene,
@@ -1281,6 +1245,11 @@ impl Editor {
                 _ if self.pointer_over_viewport() => None,
                 _ => Some(Request::Handled),
             });
+        }
+        if let Some(Action::Caret(pos)) = self.studio.action(p).cloned() {
+            if self.point_text(pos, mods.shift_key()) {
+                return Ok(Some(Request::Handled));
+            }
         }
         if self.studio.state.menu.is_some() {
             let action = match self.studio.action(p) {
@@ -1361,7 +1330,7 @@ impl Editor {
         }
         let state = &mut self.studio.state;
         if let Some(input) = state.input.take() {
-            self.filter_dock(input.prompt, input.original);
+            self.filter_dock(input.prompt, &input.original);
         }
         self.studio.state.dirty = true;
         if self.studio.state.layout.viewport.holds(p) {
@@ -1410,6 +1379,12 @@ impl Editor {
         }
         let (region, action) = self.studio.hit(p);
         let action = action.cloned();
+        if self.studio.state.selecting_text {
+            if let Some(Action::Caret(pos)) = action {
+                self.point_text(pos, true);
+            }
+            return;
+        }
         if self.studio.state.menu.is_some() {
             self.menu_motion(region, action.as_ref());
             return;
@@ -1449,6 +1424,7 @@ impl Editor {
         }
     }
     pub fn dock_release(&mut self) {
+        self.studio.state.selecting_text = false;
         if self.studio.state.scrub.take().is_some() {
             self.studio.state.dirty = true;
         }

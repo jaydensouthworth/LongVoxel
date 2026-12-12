@@ -348,14 +348,11 @@ impl Editor {
                 .material
                 .as_ref()
                 .is_some_and(Draft::changed)
-                && !self
-                    .studio
-                    .state
-                    .input
-                    .as_ref()
-                    .is_some_and(
-                        |i| matches!(i.prompt, Prompt::Material(_)) && i.text != i.original
-                    ),
+                && !self.studio.state.input.as_ref().is_some_and(|i| matches!(
+                    i.prompt,
+                    Prompt::Material(_)
+                ) && i.line.text
+                    != i.original),
             "Finish the material first    Ctrl+Enter apply    Esc discard"
         );
         if self.studio.state.material.is_some() {

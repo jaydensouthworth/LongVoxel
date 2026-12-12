@@ -7,6 +7,14 @@ to make your own scene copy. The picker opens the copy after saving it.
 
 ## Controls
 
+All docked text fields support selection with the mouse or **Shift+arrows**,
+**Ctrl+A** to select all and **Ctrl+C/X/V** for copy, cut and paste.
+**Ctrl+Left/Right** move between words and path segments. In the import
+field, plain Left and Right still cycle the fallback material.
+**Home/End** move to the ends of the field. **Ctrl+U/K** delete before or
+after the cursor (file pickers reserve **Ctrl+K** for the preceding row).
+Pasting multiple lines inserts spaces at line breaks and waits for Enter.
+
 | Work | Keys and pointer |
 |---|---|
 | Switch panels | **Ctrl+1** hierarchy, **Ctrl+2** viewport, **Ctrl+3** inspector, **Ctrl+4** assets. **Ctrl+W** then **h k l j** goes left, up, right or down. **Shift+Space** maximizes the scene. Drag a divider to resize. `:layout` restores the default. |

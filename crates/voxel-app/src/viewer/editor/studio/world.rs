@@ -227,11 +227,11 @@ impl Editor {
             "The world changed. Esc to discard"
         );
         let f = panel.fields.get(i).context("Field removed")?;
-        if input.text.trim() == f.value {
+        if input.line.text.trim() == f.value {
             self.status(None);
             return Ok(Request::Handled);
         }
-        let edit = change(scene, &f.layer, &f.name, &input.text)?;
+        let edit = change(scene, &f.layer, &f.name, &input.line.text)?;
         self.rebuild_world(scene.plan_world_change(edit)?)?;
         Ok(Request::Handled)
     }

@@ -458,35 +458,24 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
     );
 
     let y = if ui.h >= 145. { 61. } else { 52. };
-    let (path, select) = input.source();
     let path_w = (w - 32.).max(1.);
-    let end = path
-        .chars()
-        .rev()
-        .take((path_w / 8.).max(1.) as usize)
-        .collect::<String>();
-    let shown = end.chars().rev().collect::<String>();
-    let content = ui.width(Mono, 15., &shown).min(w - 50.);
     ui.box_at(14., y - 14., path_w, 29., BASE);
     ui.border(14., y - 14., path_w, 29., if busy { EDGE } else { ACCENT });
-    if select {
-        ui.box_at(21., y - 10., content + 3., 20., ACTIVE);
-    }
-    if path.is_empty() {
-        ui.label(
-            25.,
-            y,
-            path_w - 17.,
-            Mono,
-            14.,
-            "Drop .vox, .obj or .import.ron here, or enter a path",
-            DIM,
-        );
+    if busy {
+        ui.label(22., y, path_w - 12., Mono, 15., &input.path.text, MUTED);
     } else {
-        ui.label(22., y, path_w - 12., Mono, 15., &shown, WHITE);
-    }
-    if !busy {
-        ui.box_at(22. + content, y - 9., 1.5, 19., ACCENT);
+        ui.input_text(22., y, path_w - 12., &input.path, 15.);
+        if input.path.text.is_empty() {
+            ui.label(
+                36.,
+                y,
+                path_w - 28.,
+                Mono,
+                14.,
+                "Drop .vox, .obj or .import.ron here, or paste a path",
+                DIM,
+            );
+        }
     }
     let line = y + if ui.h > 159. { 42. } else { 34. };
     if !busy {

@@ -58,30 +58,59 @@ impl Ui<'_> {
         let Some(i) = state.input.as_ref() else {
             return;
         };
-        self.input_text(x, cy, width, i, px);
+        self.input_text(x, cy, width, &i.line, px);
     }
 
-    pub(super) fn input_text(&mut self, x: f32, cy: f32, width: f32, i: &super::Input, px: f32) {
-        let mut first = 0;
-        let mut cursor = self.width(Mono, px, &i.text[..i.cursor]);
-        if cursor > width - 10. {
-            for (byte, c) in i.text[..i.cursor].char_indices() {
-                first = byte + c.len_utf8();
-                cursor -= self.width(Mono, px, &i.text[byte..first]);
-                if cursor <= width - 10. {
-                    break;
-                }
+    pub(super) fn input_text(
+        &mut self,
+        x: f32,
+        cy: f32,
+        width: f32,
+        line: &super::EditLine,
+        px: f32,
+    ) {
+        use unicode_segmentation::UnicodeSegmentation;
+        let cell = self.width(Mono, px, " ");
+        if width < cell {
+            return;
+        }
+        // Walk back only as far as the field can show. Long import paths can
+        // be thousands of characters and only the visible glyphs need targets.
+        let mut start = line.cursor;
+        let mut before = 0.;
+        for (byte, g) in line.text[..line.cursor].grapheme_indices(true).rev() {
+            let w = self.width(Mono, px, g);
+            if before + w + cell > width {
+                break;
+            }
+            start = byte;
+            before += w;
+        }
+        let selection = line.selection();
+        let mut end = start;
+        let mut dx = 0.;
+        let mut prev = 0.;
+        for (index, g) in line.text[start..].grapheme_indices(true) {
+            let w = self.width(Mono, px, g);
+            let pos = start + index;
+            let mid = (dx + w * 0.5).min(width);
+            self.target(x + prev, cy - 11., mid - prev, 22., Action::Caret(pos));
+            prev = mid;
+            end = pos + g.len();
+            if selection.contains(&pos) {
+                self.box_at(x + dx, cy - 9., w.min(width - dx), 18., ACTIVE);
+            }
+            dx += w;
+            if dx >= width {
+                break;
             }
         }
-        if i.replace {
-            self.box_at(x - 1., cy - 9., (cursor + 2.).min(width), 18., ACTIVE);
-        }
-        self.label(x, cy, width, Mono, px, &i.text[first..], WHITE);
-        let caret = x + cursor;
-        let cell = self.width(Mono, px, " ");
+        self.target(x + prev, cy - 11., width - prev, 22., Action::Caret(end));
+        self.label(x, cy, width, Mono, px, &line.text[start..end], WHITE);
+        let caret = x + before;
         self.box_at(caret, cy - 9., cell, 18., ACCENT);
-        if let Some(ch) = i.text[i.cursor..].chars().next() {
-            self.label(caret, cy, cell, Mono, px, &ch.to_string(), BASE);
+        if let Some(g) = line.text[line.cursor..].graphemes(true).next() {
+            self.label(caret, cy, cell, Mono, px, g, BASE);
         }
     }
 }
