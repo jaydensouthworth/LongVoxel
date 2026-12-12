@@ -106,3 +106,43 @@ Alpine without the formations measured 309.38 FPS 1% low on adaptive
 at full and 310.23 on adaptive with a moving sun (88% eighth). Runs
 lasted 40 s except quarter (12 s) and full (20 s). An interrupted eighth
 run lacked a result and was repeated from the start.
+
+## Ridgeline with 65,536 moving units
+
+The release built for `f038615` matched all 52 shader modules. Use the
+same fullscreen setup as above and `--scene ridgeline64 --full-start`.
+These are measured frames after warmup on the same RTX 2080 SUPER.
+The simulation advances every unit, including those outside the view.
+Submission counts include units behind trees and hills. The depth test
+controls which of those units contribute pixels.
+
+| Path | Trace | Submitted | Peak detailed | Frames | Average FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Slowest 4 s p99 ms | Over 4 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Wide | Auto | 65,452–65,536 | 0 | 14,578 | 364.45 | 2.564 | 2.9713 | 336.55 | 3.0466 | 0.398% |
+| Wide | 1/8 | 65,454–65,536 | 0 | 17,590 | 439.74 | 2.175 | 2.4046 | 415.87 | 2.4351 | 0.205% |
+| Wide | 1/4 | 65,453–65,536 | 0 | 14,034 | 350.81 | 2.582 | 2.9882 | 334.65 | 3.3647 | 0.477% |
+| Wide | Full | 65,453–65,536 | 0 | 8,341 | 208.50 | 4.570 | 4.9894 | 200.42 | 5.5212 | 99.976% |
+| Round trip | Auto | 65,536 | 0 | 50,677 | 375.38 | 2.523 | 2.9232 | 342.09 | 3.0408 | 0.383% |
+| Slope | Auto | 5,510–46,677 | 2,038 | 16,975 | 424.35 | 2.388 | 2.7832 | 359.30 | 2.8968 | 0.224% |
+| Slope | 1/8 | 5,509–46,680 | 2,035 | 17,103 | 427.54 | 2.351 | 2.7671 | 361.39 | 2.8156 | 0.222% |
+| Lighting | Auto | 41,649–65,536 | 0 | 12,875 | 321.85 | 2.884 | 3.3798 | 295.88 | 3.4772 | 0.544% |
+
+| Path | Extra arguments | Adaptive frames at 1/4, 1/8, 1/16 |
+|---|---|---|
+| Wide | `--bench-speed 2.75 --bench 40` | 81%, 19%, 0% |
+| Round trip | `--bench-speed 0.4 --bench 135` | 79%, 13%, 8% |
+| Slope | `--view-pos 45250,1765,11960 --bench-speed 8 --bench-agl 21 --pitch -20 --bench 40` | 21%, 58%, 21% |
+| Lighting | `--view-pos 45088,1850,12184 --bench-speed 8 --bench-agl 60 --pitch -12 --bench-sun --bench-lamp --bench 40` | 0%, 77%, 23% |
+
+There were no simulation seeks. The round trip exchanged 8,282 ticks
+through warmup and measurement, with ten waits above 100 µs. The 40 s
+runs each exchanged 2,582 or 2,583 ticks with 2–15 waits above 100 µs.
+One interrupted wide quarter run was restarted in full. All eight
+measured viewers exited successfully before Gamescope teardown (139).
+
+A separate settled depth capture with
+`python3 tools/measure/crowd_terrain.py <output-dir> --double`
+found 44,775 of 2,999,610 terrain hits at or beyond 50 km. The most
+distant measured terrain was 258.6 km away. See the
+[formation test](../../docs/formations.md) for checks on individual
+trips, surface support and close passes.
