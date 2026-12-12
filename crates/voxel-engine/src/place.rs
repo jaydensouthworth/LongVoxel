@@ -53,11 +53,33 @@ pub struct Stand {
     pub ground: [f64; 2],
 }
 
+/// Copies of one model on a horizontal lattice. The two corners are
+/// inclusive origins, and counts run along X and Z respectively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Repetitions {
+    pub first: [i64; 3],
+    pub last: [i64; 3],
+    pub count: [u32; 2],
+}
+
+/// A regular placement rule can describe arbitrarily large regions
+/// without allocating individual placements, including in a second tree.
+pub trait RepeatedPlacements {
+    /// Origins for this model in the half-open query, or None if absent.
+    fn copies(&self, model: u32, min: [i64; 3], max: [i64; 3]) -> Option<Repetitions>;
+}
+
 /// Where models stand.
 pub trait Placements: Send + Sync {
     /// Every placement whose corner lies in the box from `min` up to (not
     /// including) `max`.
     fn within(&self, min: [i64; 3], max: [i64; 3], out: &mut Vec<Placement>);
+
+    /// Opt into bounded queries and projection onto the far terrain.
+    /// Other rules can have their own representation in that generator.
+    fn repeated(&self) -> Option<&dyn RepeatedPlacements> {
+        None
+    }
 
     /// For a stretch of ground too wide to list what stands on it (x and
     /// z from `min` up to `max`): how thickly models stand there. `None`:
@@ -126,7 +148,7 @@ impl Placements for PlacementList {
 mod list;
 mod lvm;
 mod transform;
-pub use list::{FarListLayer, ListLayer, VoxelBox};
+pub use list::{FarLayer, FarListLayer, ListLayer, VoxelBox};
 
 #[cfg(test)]
 mod model_tests;
@@ -424,6 +446,9 @@ impl AxisRotation {
 }
 
 impl Prefab for VoxelModel {
+    fn shared_model(self: Arc<Self>) -> Option<Arc<VoxelModel>> {
+        Some(self)
+    }
     fn dense_voxels(&self) -> Option<&[u8]> {
         Some(self.voxels())
     }
@@ -1466,7 +1491,7 @@ impl Composed {
     /// For each layer that goes by how thickly its models stand over the
     /// cube at `origin`: the stand (its models numbered among all the
     /// world's), and whether any of them can reach into the cube.
-    fn stands(&self, origin: [i64; 3], size: i64, mut f: impl FnMut(&Stand, bool)) {
+    fn stands(&self, origin: [i64; 3], size: i64, mut f: impl FnMut(&Layer, &Stand, bool)) {
         for layer in &self.layers {
             let Some(mut st) = self.stand_of(layer, origin, size) else { continue };
             for m in &mut st.models {
@@ -1475,14 +1500,14 @@ impl Composed {
             let reaches = st.per_area > 0.0
                 && (origin[1] as f64) < st.ground[1] + layer.reach[1] as f64
                 && (origin[1] + size) as f64 > st.ground[0] - self.block as f64;
-            f(&st, reaches);
+            f(layer, &st, reaches);
         }
     }
 
     /// One of a layer's models whose box is in the block at `origin` (of
     /// cells `cell` wide), if there is one: the cell its low corner is in,
     /// and what it is made of.
-    fn one_in(&self, layer: &Layer, origin: [i64; 3], cell: i64) -> Option<(usize, u8)> {
+    fn one_in(&self, layer: &Layer, stand: &Stand, origin: [i64; 3], cell: i64) -> Option<(usize, u8)> {
         thread_local! {
             static LIST: std::cell::RefCell<Vec<Placement>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -1490,11 +1515,23 @@ impl Composed {
         LIST.with(|list| {
             let mut list = list.borrow_mut();
             list.clear();
-            layer.placed.within(
-                [origin[0] - layer.reach[0] + 1, i64::MIN / 4, origin[2] - layer.reach[2] + 1],
-                [origin[0] + size, i64::MAX / 4, origin[2] + size],
-                &mut list,
-            );
+            if let Some(rule) = layer.placed.repeated() {
+                // Only one witness per model can be needed. A coarse
+                // block could span billions of identical instances.
+                for &(model, _) in &stand.models {
+                    let dims = self.sizes[(layer.first + model) as usize];
+                    let lo = [0, 1, 2].map(|a| origin[a].saturating_sub(dims[a] - 1));
+                    if let Some(group) = rule.copies(model, lo, origin.map(|v| v + size)) {
+                        list.push(Placement { origin: group.last, model });
+                    }
+                }
+            } else {
+                layer.placed.within(
+                    [origin[0] - layer.reach[0] + 1, i64::MIN / 4, origin[2] - layer.reach[2] + 1],
+                    [origin[0] + size, i64::MAX / 4, origin[2] + size],
+                    &mut list,
+                );
+            }
             list.iter().find_map(|p| {
                 let model = p.model + layer.first;
                 let d = &self.sizes[model as usize];
@@ -1507,6 +1544,33 @@ impl Composed {
                 (of != 0).then_some((k[0] + 4 * k[1] + 16 * k[2], of))
             })
         })
+    }
+
+    /// Dense horizontal rows have an absolute height. At landscape scale
+    /// use the covered area in each cell, even above a void or cliff.
+    /// Counting copies per cell keeps the outside of an array empty.
+    fn strew_rows(&self, rule: &dyn RepeatedPlacements, first: u32, st: &Stand, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], mask: &mut u64) {
+        let area = cell as f64 * cell as f64;
+        for (bit, material) in mats.iter_mut().enumerate() {
+            let at = [0, 1, 2].map(|a| origin[a] + (((bit >> (2 * a)) & 3) as i64) * cell);
+            for &(model, _) in &st.models {
+                let dims = self.sizes[model as usize];
+                let lo = [0, 1, 2].map(|a| at[a].saturating_sub(dims[a] - 1));
+                let Some(group) = rule.copies(model - first, lo, at.map(|v| v + cell)) else { continue };
+                let slice = self.lod(model).band((at[1] - group.first[1]).max(0), cell);
+                let [nx, nz] = group.count;
+                let cover = f64::from(slice.area) * f64::from(nx) * f64::from(nz) / area;
+                let h = hash3(at, self.seed ^ cell as u64 ^ mix(u64::from(model)));
+                if f64::from(unit(h)) < cover {
+                    let palette = LodCell { cover: [0; 3], mats: slice.mats, share: slice.share };
+                    let mat = palette.pick(unit(mix(h)));
+                    if mat != 0 {
+                        *mask |= 1u64 << bit;
+                        *material = mat;
+                    }
+                }
+            }
+        }
     }
 
     /// A coarse block by how thickly models stand. Where the models are
@@ -1625,7 +1689,7 @@ impl VoxelSource for Composed {
             return base;
         }
         let mut reached = false;
-        self.stands(origin, size, |_, reaches| reached |= reaches);
+        self.stands(origin, size, |_, _, reaches| reached |= reaches);
         if reached || self.over(origin, size, |list| list.iter().any(|p| self.reaches(p, origin, size))) {
             return RegionClass::Mixed;
         }
@@ -1667,7 +1731,7 @@ impl VoxelSource for Composed {
                 && (origin[1] + size) as f64 > st.ground[0] - self.block as f64
                 && (size > 256
                     || st.per_area as f64 * (size as f64) * (size as f64) >= 0.5
-                    || self.one_in(layer, origin, cell).is_some())
+                    || self.one_in(layer, &st, origin, cell).is_some())
         })
     }
 
@@ -1750,7 +1814,7 @@ impl VoxelSource for Composed {
             return mask;
         }
         let cs = size / 4;
-        self.stands(origin, size, |st, reaches| {
+        self.stands(origin, size, |_, st, reaches| {
             if reaches {
                 // every child at a height its models may stand at
                 let tallest = st.models.iter().map(|&(m, _)| self.lod(m).height()).max().unwrap_or(0);
@@ -1787,9 +1851,13 @@ impl VoxelSource for Composed {
     fn sample_block(&self, origin: [i64; 3], cell: i64, mats: &mut [u8; 64], normal: &mut [f32; 3]) -> u64 {
         let mut mask = self.base.sample_block(origin, cell, mats, normal);
         let ground = mask;
-        self.stands(origin, 4 * cell, |st, reaches| {
+        self.stands(origin, 4 * cell, |layer, st, reaches| {
             if reaches {
-                self.strew(st, ground, origin, cell, mats, &mut mask);
+                if let Some(rows) = layer.placed.repeated() {
+                    self.strew_rows(rows, layer.first, st, origin, cell, mats, &mut mask);
+                } else {
+                    self.strew(st, ground, origin, cell, mats, &mut mask);
+                }
             }
         });
         if mask == 0 && !left_empty(cell) {
@@ -1809,7 +1877,7 @@ impl VoxelSource for Composed {
                 if !may {
                     continue;
                 }
-                if let Some((bit, of)) = self.one_in(layer, origin, cell) {
+                if let Some((bit, of)) = self.one_in(layer, &st, origin, cell) {
                     mask = 1u64 << bit;
                     mats[bit] = of;
                     break;

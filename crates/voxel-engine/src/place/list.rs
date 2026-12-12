@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::RwLock;
 
 mod far;
-pub use far::FarListLayer;
+pub use far::{FarLayer, FarListLayer};
 
 /// Inclusive world-voxel bounds accepted by the streamer's changed-box API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

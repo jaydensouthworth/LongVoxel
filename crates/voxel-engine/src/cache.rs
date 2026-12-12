@@ -30,9 +30,13 @@ const PIECE: usize = 1 << 19;
 
 /// Engine code that decides the bytes in a built voxel tree.
 pub fn engine_fingerprint() -> u64 {
-    const SOURCES: [&str; 5] = [
+    const SOURCES: &[&str] = &[
         include_str!("place.rs"),
         include_str!("place/dense_lod.rs"),
+        include_str!("place/list.rs"),
+        include_str!("place/list/far.rs"),
+        include_str!("place/list/far/faces.rs"),
+        include_str!("place/list/far/rows.rs"),
         include_str!("world.rs"),
         include_str!("material.rs"),
         include_str!("source.rs"),

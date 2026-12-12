@@ -48,6 +48,12 @@ pub struct PrefabGrid {
 /// [`VoxelSource::instance_block`]) in its own voxel coordinates, origin at
 /// its corner.
 pub trait Prefab: Send + Sync {
+    /// Share an existing concrete voxel grid with a second sampler.
+    /// Procedural models without a grid can be baked once on demand.
+    fn shared_model(self: std::sync::Arc<Self>) -> Option<std::sync::Arc<crate::place::VoxelModel>> {
+        None
+    }
+
     /// Size in instance blocks.
     fn dims(&self) -> [u32; 3];
 

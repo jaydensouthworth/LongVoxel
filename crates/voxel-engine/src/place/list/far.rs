@@ -1,14 +1,17 @@
-//! Editable models in a second voxel grid, over that grid's own terrain.
+//! Editable and repeated models in a second voxel grid, over its own terrain.
 use super::*;
 use crate::edit::EditGrid;
 mod faces;
 use faces::Footprint;
+mod rows;
+pub use rows::FarLayer;
+use rows::Source;
 
 /// Projects just the model rows of each list. The lists retain ownership
 /// of their assets and mutations. Later lists cover earlier ones.
 pub struct FarListLayer {
     base: Arc<dyn VoxelSource + Send + Sync>,
-    lists: Vec<Arc<ListLayer>>,
+    layers: Vec<FarLayer>,
     grid: EditGrid,
 }
 
@@ -18,40 +21,63 @@ impl FarListLayer {
         lists: Vec<Arc<ListLayer>>,
         grid: EditGrid,
     ) -> Self {
-        Self { base, lists, grid }
+        Self::with_layers(base, lists.into_iter().map(FarLayer::list).collect(), grid)
+    }
+
+    /// Project procedural and editable layers in their authored order.
+    pub fn with_layers(
+        base: Arc<dyn VoxelSource + Send + Sync>,
+        layers: Vec<FarLayer>,
+        grid: EditGrid,
+    ) -> Self {
+        Self { base, layers, grid }
     }
 
     /// Take one stable snapshot of a list for a whole source query. The
     /// same sparse index and stable entity order are used by the near view.
     fn placements(
         &self,
-        layer: &ListLayer,
+        layer: &FarLayer,
         o: [i64; 3],
         size: i64,
-        mut visit: impl FnMut(&Composed, Placement, VoxelBox),
+        sample: bool,
+        mut visit: impl FnMut(&Composed, Placement, VoxelBox, u64),
     ) {
-        if layer.count.load(Ordering::Acquire) == 0 {
+        if layer.empty() {
             return;
         }
         let (lo, hi) = self.grid.fine_box(o, size);
         let side = (0..3).map(|a| hi[a] - lo[a] + 1).max().unwrap();
-        let sampler = layer.sampler.read().unwrap();
+        let guard;
+        let sampler: &Composed = match &layer.0 {
+            Source::List(list) => {
+                guard = list.sampler.read().unwrap();
+                &guard
+            }
+            Source::Repeated(rule) => {
+                if rule.stand_of(&rule.layers[0], lo, side).is_some() {
+                    self.rows(rule, o, size, sample, visit);
+                    return;
+                }
+                rule
+            }
+        };
         sampler.over(lo, side, |rows| {
             for &p in rows {
                 let dims = sampler.sizes[p.model as usize];
                 let last = [0, 1, 2].map(|a| p.origin[a] + dims[a] - 1);
                 if (0..3).all(|a| p.origin[a] <= hi[a] && lo[a] <= last[a]) {
                     let (lo, hi) = self.grid.tree_box(p.origin, last);
-                    visit(&sampler, p, VoxelBox { lo, hi });
+                    visit(sampler, p, VoxelBox { lo, hi }, 1);
                 }
             }
         });
     }
 
     fn overlaps(&self, o: [i64; 3], size: i64) -> bool {
-        self.lists.iter().any(|layer| {
+        self.layers.iter().any(|layer| {
             let mut found = false;
-            self.placements(layer, o, size, |_, _, _| found = true);
+            self.placements(layer, o, size, false, |_, _, _, _| found = true);
             found
         })
     }
@@ -92,11 +118,11 @@ impl VoxelSource for FarListLayer {
 
     fn child_mask(&self, o: [i64; 3], size: i64) -> u64 {
         let mut mask = self.base.child_mask(o, size);
-        for layer in &self.lists {
+        for layer in &self.layers {
             if mask == u64::MAX {
                 break;
             }
-            self.placements(layer, o, size, |_, _, bounds| {
+            self.placements(layer, o, size, false, |_, _, bounds, _| {
                 Self::block_cells(o, size / 4, bounds, |bit, _| mask |= 1u64 << bit);
             });
         }
@@ -112,19 +138,15 @@ impl VoxelSource for FarListLayer {
     ) -> u64 {
         let mut mask = self.base.sample_block(o, cell, mats, normal);
         let width = self.grid.fine_per_cell * cell as f64;
-        if self
-            .lists
-            .iter()
-            .all(|l| l.count.load(Ordering::Acquire) == 0)
-        {
+        if self.layers.iter().all(FarLayer::empty) {
             return mask;
         }
         faces::SCRATCH.with_borrow_mut(|scratch| {
             let mut fallback = None;
-            for layer in &self.lists {
+            for layer in &self.layers {
                 let mut likeliest = (0f32, 0, 0);
                 let mut landed = 0u64;
-                self.placements(layer, o, 4 * cell, |sampler, p, bounds| {
+                self.placements(layer, o, 4 * cell, true, |sampler, p, bounds, count| {
                     let model = &sampler.hand_models[p.model as usize];
                     let salt = sampler.seed ^ mix(hash3(p.origin, 0x51AB));
                     Self::block_cells(o, cell, bounds, |bit, at| {
@@ -156,6 +178,14 @@ impl VoxelSource for FarListLayer {
                         if chance == 0. || palette.mats[0] == 0 {
                             return;
                         }
+                        // Probability of at least one hit among equivalent
+                        // copies. Use log1p so a single tiny coverage does
+                        // not round to zero before multiplying by the count.
+                        let chance = if count == 1 || chance >= 1. {
+                            chance
+                        } else {
+                            -((-chance).ln_1p() * count as f32).exp_m1()
+                        };
                         let scale = if whole { size as u64 } else { width.to_bits() };
                         let roll = hash3(key, salt ^ scale);
                         let mat = palette.pick(unit(mix(roll)));
