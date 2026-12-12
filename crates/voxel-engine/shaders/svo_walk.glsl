@@ -162,7 +162,9 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #endif
         int cell = 1 << ae;
         ivec3 cminI = ip & -cell;
-        float cV = float(cell);
+        // The side is exactly 2^ae. Form its IEEE 754 exponent in
+        // parallel with the integer mask used for the cell origin.
+        float cV = uintBitsToFloat(uint(ae + 127) << 23);
         // From the cell's low corner to the eye. Everything about the
         // cell is worked out from this, not from positions in the world:
         // those are good to a millimetre or two this far from the

@@ -511,3 +511,28 @@ The five 250 trials returned 269.08, 265.80, 272.03, 299.60 and 286.07 FPS.
 The moving scene and the governor's retry delay make the time spent at a
 particular rate variable. Use the fixed-rate runs for comparisons of
 rendering work at a given quality.
+
+## Independent cell extent in the traversal loop
+
+The side of a traversal cell is an exact power of two. Building the
+floating-point side directly from its exponent removes the dependency
+on the integer mask. An isolated trial changed the primary trace alone.
+A second trial changed all walk callers, including reflected rays, and
+used the previous build's camera path, with effects, streaming and
+simulation disabled. Full rate covered 1,600 frames and quarter rate
+covered 2,000, discarding the first 320 on each path.
+
+| All callers, in run order | Trace median ms | Trace p99 ms | Total GPU median ms | Total GPU p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Quarter control | 1.370 | 2.112 | 2.232 | 3.391 |
+| Quarter new | 1.367 | 1.941 | 2.230 | 3.383 |
+| Quarter new | 1.367 | 2.070 | 2.229 | 3.383 |
+| Quarter control | 1.372 | 2.123 | 2.233 | 3.413 |
+| Full new | 3.834 | 5.494 | 5.010 | 7.053 |
+| Full control | 3.865 | 5.531 | 5.042 | 7.094 |
+| Full control | 3.869 | 5.554 | 5.046 | 7.076 |
+| Full new | 3.836 | 5.514 | 5.014 | 7.043 |
+
+Both trials matched all 19 [image checks](#image-checks) byte for byte.
+The full-rate median gain of about 0.03 ms is small. The quarter-rate
+median gain is only a few microseconds. These are offscreen GPU timings.
