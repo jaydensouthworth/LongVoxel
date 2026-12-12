@@ -10,6 +10,7 @@ use rayon::prelude::*;
 pub(super) struct Pipelines {
     pub pyr: vk::Pipeline,
     pub beam: vk::Pipeline,
+    pub cloud: vk::Pipeline,
     pub schedule: vk::Pipeline,
     pub holes: vk::Pipeline,
     pub hold: vk::Pipeline,
@@ -33,6 +34,7 @@ impl Pipelines {
         let mut jobs: Vec<Job<'_>> = vec![
             (&mut self.pyr, shaders::DEPTHPYR, (8, 8), -1),
             (&mut self.beam, shaders::BEAM, (64, 1), -1),
+            (&mut self.cloud, shaders::CLOUD, (8, 8), -1),
             (&mut self.schedule, shaders::SCHEDULE, (128, 1), -1),
             (&mut self.holes, shaders::HOLES, (64, 1), -1),
             (&mut self.hold, shaders::HOLD, (16, 8), -1),

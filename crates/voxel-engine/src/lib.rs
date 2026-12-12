@@ -29,6 +29,7 @@ pub mod shaders {
     pub const OVERLAY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/overlay.frag.spv"));
     pub const TRACE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/trace.comp.spv"));
     pub const BEAM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/beam.comp.spv"));
+    pub const CLOUD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cloud.comp.spv"));
     pub const DEPTHPYR: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/depthpyr.comp.spv"));
     pub const SCHEDULE: &[u8] =

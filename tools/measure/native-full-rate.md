@@ -547,3 +547,37 @@ the same isolated settings reduced full-rate trace median from
 5.422–5.448 ms. At quarter rate the median fell from 1.379–1.380 to
 1.373–1.375 ms. The quarter-rate p99 ranges overlap. There is no change
 to the exit tests on sway and secondary rays.
+
+## Moving the sun
+
+Add `--bench-sun` to the 2560×1440 native Alpine benchmark to rotate the
+authored Sun at 12 degrees per second. This exercises the same scene and
+renderer revisions as a continuous edit. The two 12-second tests below
+kept streaming, effects, simulation and full starting trees enabled.
+
+| Cloud bake | Eighth wall p99 | Eighth 1% low | Adaptive wall p99 | Adaptive 1% low |
+| --- | ---: | ---: | ---: | ---: |
+| CPU, new image and device wait | 18.8381 ms | 53.08 | 18.0911 ms | 55.28 |
+| GPU, relight existing density | 4.2314 ms | 236.33 | 3.6351 ms | 275.10 |
+
+These are diagnostic results. Both builds exhibit a terrain shadow defect.
+Each sun change produces new lighting keys. Old slots stay unavailable
+for up to 768 frames, so the renderer can run out and use generic light
+levels. During one run the light pass dropped from 0.63 ms to 0.009 ms for
+hundreds of frames. The numbers above include intervals with missing shadows.
+
+The GPU cloud bake uses a persistent sampled image and about 7.1 MiB of
+work space. Each slot can change independently. A shape edit computes
+density and three separable minimum-distance passes, then sunlight and a
+blurred shadow. An isolated sun edit does only the last two. A cloud
+move or tint only changes uniforms. The ordinary frame has no cloud work
+to record unless the resulting parameters differ from the last bake.
+
+The ignored `voxel-engine` test `cloud_bakes_and_relights` compares the
+packed RGBA8 upload against the CPU calculation. With Vulkan synchronization
+validation the Alpine volume matched exactly at all three sampled angles.
+One density byte differed by 1/255 in the finer second cloud. All skip
+distances and ground shadows matched. Across 48-frame full-rate stills at
+the lake, in low sun and above the lake, 0.0466%, 0.0122% and 0.0023% of
+pixels respectively differed by more than 8/255 from the CPU build. These
+stills include stochastic terrain lighting.

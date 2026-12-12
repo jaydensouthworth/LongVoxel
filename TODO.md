@@ -78,10 +78,11 @@ Step 7 moved Alpine’s authored content to files.
 
 Put aside by step 6:
 - The viewer follows live environment and effects revisions, preserving emitter
-  state by scene ID. Dragging an emitter reuses the existing cloud volume.
-  Changing the sun direction or cloud definition still bakes that volume
-  synchronously. Frame times while dragging the sun in a clouded scene
-  remain to be measured.
+  state by scene ID. Cloud density, skip distances and shadows now bake on
+  the GPU with no wait for earlier frames. Moving a cloud, tinting it or
+  dragging an emitter reuses all three. A new sun direction recomputes
+  lighting only. The [moving sun flight](tools/measure/native-full-rate.md#moving-the-sun)
+  also exercises the terrain lighting cache under continuous edits.
 - Structural changes can copy and recompose their authored layer. Updates
   to a Transform and its descendants now use the indexed pose path for both
   previews and committed drags. Other high-frequency changes still need

@@ -16,7 +16,8 @@ impl Budget {
 
     pub fn new(free: u64, width: u32, height: u32) -> Self {
         // Light cache (256 MiB), requests (24 MiB), sheet atlas (32 MiB),
-        // queues, and body/particle buffers are present even at low resolution.
+        // queues, cloud baking (10 MiB) and body/particle buffers are
+        // present even at low resolution.
         // The 144 bytes per tile-rounded pixel include 86 image bytes, 32 ray
         // bytes, 12 mirror bytes, the depth pyramid, body depth and presentation.
         // Keep the existing 192 MiB margin for allocator blocks and other users.
@@ -24,7 +25,7 @@ impl Budget {
             (u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))).saturating_mul(1024);
         Self {
             free,
-            renderer: ((384 + 192) * (1u64 << 20)).saturating_add(pixels.saturating_mul(144)),
+            renderer: ((384 + 10 + 192) * (1u64 << 20)).saturating_add(pixels.saturating_mul(144)),
         }
     }
 

@@ -14,7 +14,9 @@
 //! 24 when each pixel was last traced, and what it mirrors (r16f)
 //! 27 depth of each pattern ray (r32f)
 //! 39 local-light BVH, 40 emissive irradiance in scenes with point lights
+//! 41 cloud density, distance and lighting workspace
 
+mod cloud;
 mod pipelines;
 use crate::atmosphere::{sky_terms, Environment};
 use crate::corner;
@@ -328,7 +330,8 @@ pub struct TraceRenderer {
     /// said from the detailed tree's corner each frame.)
     clouds: crate::types::CloudParams,
     cloud_bases: [[f64; 3]; 2],
-    baked_clouds: Option<(Vec<crate::effects::Cloud>, [f32; 3])>,
+    cloud_bake: cloud::State,
+    cloud_work: Buffer,
     cloud_volume: Image,
     /// The cells of the puffs of gas, side by side (gas.rs), the sampler
     /// that reads them smoothly, and this frame's puffs.
@@ -635,7 +638,7 @@ impl TraceRenderer {
                 | vk::ShaderStageFlags::VERTEX
                 | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37, 38];
-            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35, 39, 40];
+            let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35, 39, 40, 41];
             // Counts and one entry per tile for the current pass, previous
             // pass and most recent encounter with swaying content.
             let tile_lists = gpu.create_buffer(
@@ -685,8 +688,7 @@ impl TraceRenderer {
                     .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE),
                 None,
             )?;
-            // (no clouds until a scene gives some: one empty cell)
-            let cloud_volume = gpu.create_volume_rgba8("clouds", [1, 1, 1], &[0, 0, 0, 0])?;
+            let (cloud_volume, cloud_work) = cloud::resources(gpu)?;
             // (the puffs of gas: their cells, none in any yet)
             let gas_dims = [
                 crate::gas::GAS_GRID[0] * crate::gas::GAS_SLOTS as u32,
@@ -797,6 +799,7 @@ impl TraceRenderer {
                     (3u32, buf(&beam_buf)),
                     (10, buf(&lc_buf)),
                     (40, buf(&lc_buf)), // valid unused descriptor until both emission and lamps exist
+                    (41, buf(&cloud_work)),
                     (39, [vk::DescriptorBufferInfo::default().buffer(local_buffer.raw).offset(s as u64 * UBO_SLOT).range(UBO_SLOT)]),
                     (13, buf(&req_buf)),
                     (15, buf(&pyr_buf)),
@@ -947,7 +950,8 @@ impl TraceRenderer {
                 cloud_volume,
                 clouds: Default::default(),
                 cloud_bases: [[0.0; 3]; 2],
-                baked_clouds: None,
+                cloud_bake: Default::default(),
+                cloud_work,
                 gas_volume,
                 gas_smooth,
                 gases: Default::default(),
@@ -1181,39 +1185,16 @@ impl TraceRenderer {
         self.env
     }
 
-    /// The image holding the most recently recorded frame (GENERAL layout,
-    /// display-referred rgba16f).
     /// What the scene has besides voxels: of it, the passes here draw
     /// the clouds (particles are drawn over the frame: `particles.rs`).
     ///
-    /// The clouds are worked out here, once, for the sun as it stands: to
-    /// be called after `set_environment`, and when nothing is being drawn.
-    pub fn set_effects(&mut self, gpu: &mut Gpu, effects: &crate::effects::Effects) -> Result<()> {
-        let active = &effects.clouds[..effects.clouds.len().min(crate::effects::MAX_CLOUDS)];
-        let sun = self.env.sun_dir.to_array();
-        if !active.is_empty() && self.baked_clouds.as_ref().is_none_or(|(clouds, direction)| clouds != active || *direction != sun) {
-            let volume = effects.cloud_volume(sun);
-            unsafe { gpu.device.device_wait_idle()?; }
-            let image = gpu.create_volume_rgba8("clouds", volume.dims, &volume.rgba)?;
-            let info = [vk::DescriptorImageInfo::default()
-                .sampler(self.volume_sampler)
-                .image_view(image.view)
-                .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
-            let writes = self.dsets.map(|set| {
-                vk::WriteDescriptorSet::default()
-                    .dst_set(set)
-                    .dst_binding(31)
-                    .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                    .image_info(&info)
-            });
-            unsafe { gpu.device.update_descriptor_sets(&writes, &[]); }
-            gpu.destroy_image(std::mem::replace(&mut self.cloud_volume, image));
-            self.baked_clouds = Some((active.to_vec(), sun));
+    /// The next frame bakes only changed shapes and relights them with
+    /// its own sun. Changes before that frame coalesce without a GPU wait.
+    pub fn set_effects(&mut self, _gpu: &mut Gpu, effects: &crate::effects::Effects) -> Result<()> {
+        if self.cloud_bake.set(&effects.clouds) {
             self.note_world_changed();
         }
-        let had_clouds = self.clouds.n[0] > 0.;
         self.clouds = effects.cloud_params();
-        if had_clouds != (self.clouds.n[0] > 0.) { self.note_world_changed(); }
         self.cloud_bases = [[0.0; 3]; 2];
         for (kept, c) in self.cloud_bases.iter_mut().zip(&effects.clouds) {
             *kept = c.base;
@@ -1859,6 +1840,9 @@ impl TraceRenderer {
                 }
             };
             stamp(8);
+            if self.clouds.n[0] > 0. {
+                self.record_clouds(d, cb, parity);
+            }
             let transfer_to_compute = || {
                 let mem = vk::MemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
@@ -2430,6 +2414,7 @@ impl TraceRenderer {
         }
         for buf in [
             self.beam_buf,
+            self.cloud_work,
             self.frame_ubo,
             self.lc_buf,
             self.local_buffer,
@@ -2454,46 +2439,5 @@ impl TraceRenderer {
         if let Some(b) = self.materials_buf {
             gpu.destroy_buffer(b);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::effects::{Cloud, Effects, Emitter};
-
-    #[test]
-    #[ignore = "requires Vulkan and the shared GPU measurement slot"]
-    fn moving_an_emitter_reuses_the_cloud_volume_and_a_new_sun_rebakes_it() -> Result<()> {
-        let mut gpu = Gpu::new(false)?;
-        let mut view = TraceRenderer::new(&mut gpu, 64, 64)?;
-        let mut effects = Effects::default();
-        let empty = view.cloud_volume.raw;
-        view.set_effects(&mut gpu, &effects)?;
-        assert_eq!(view.cloud_volume.raw, empty);
-        effects.clouds.push(Cloud {
-            base: [0., 30., 10.], radius_m: 8., height_m: 5., color: [1.; 3],
-            cell_m: 1., sun_through: 0.35, veil_per_m: 0.01, seed: 19,
-        });
-        view.set_effects(&mut gpu, &effects)?;
-        let first_sun = view.cloud_volume.raw;
-        assert_ne!(first_sun, empty);
-        effects.emitters.push(Emitter::at(0, [0.; 3]));
-        for x in 1..16 {
-            effects.emitters[0].pos[0] = x as f64;
-            view.set_effects(&mut gpu, &effects)?;
-            assert_eq!(view.cloud_volume.raw, first_sun);
-        }
-        view.set_environment(Environment::with_sun_angles(5., 12.));
-        view.set_effects(&mut gpu, &effects)?;
-        assert_ne!(view.cloud_volume.raw, first_sun);
-        let rebaked = view.cloud_volume.raw;
-        view.set_effects(&mut gpu, &Effects::default())?;
-        assert_eq!(view.clouds.n[0], 0.);
-        view.set_effects(&mut gpu, &effects)?;
-        assert_eq!(view.clouds.n[0], 1.);
-        assert_eq!(view.cloud_volume.raw, rebaked);
-        view.destroy(&mut gpu);
-        Ok(())
     }
 }

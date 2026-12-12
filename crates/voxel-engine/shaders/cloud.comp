@@ -1,0 +1,176 @@
+#version 460
+// One pass per dependency, only when a cloud changes. The CPU reference
+// in Effects::cloud_volume defines the grid, density and lighting.
+layout(local_size_x_id = 0, local_size_y_id = 1) in;
+layout(push_constant) uniform Step { uint cloud; uint pass; };
+
+const uint X = 96u, Y = 40u, Z = 96u;
+const uint CELLS = X * Y * Z;
+const uint COLUMNS = X * Z;
+struct Weather {
+    vec4 centerRadius[8];
+    vec4 vertical[2];
+    vec4 shape; // radius, cell, bump, breadth
+    uvec4 cells;
+    vec4 toSun;
+    vec4 overhead;
+};
+
+// Shared temporary work is used by one cloud at a time. Each retains its
+// unquantized thickness, skip distances and final RGBA8 cells between edits.
+layout(std430, binding = 41) buffer Clouds {
+    Weather inputClouds[2];
+    float thick[2 * CELLS];
+    uint intermediate[CELLS];
+    float shadow[2 * COLUMNS];
+    uint rgba[2 * CELLS];
+};
+
+#define C inputClouds[cloud]
+uint indexOf(uvec3 p) { return (p.z * Y + p.y) * X + p.x; }
+uint offsetOf(uvec3 p) { return cloud * CELLS + indexOf(p); }
+
+float hash3(ivec3 p) {
+    uint v = uint(p.x) * 73856093u ^ uint(p.y) * 19349663u ^ uint(p.z) * 83492791u;
+    v = v * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return float(((v >> 22u) ^ v) & 1023u) / 1023.;
+}
+
+float blend(float a, float b, float t) {
+    precise float f = a + (b - a) * t;
+    return f;
+}
+
+float lump(vec3 q) {
+    precise vec3 p = q / C.shape.w;
+    ivec3 i = ivec3(floor(p));
+    precise vec3 t = p - floor(p);
+    precise vec3 f = t * t * (3. - 2. * t);
+    return blend(
+        blend(blend(hash3(i), hash3(i + ivec3(1,0,0)), f.x),
+              blend(hash3(i + ivec3(0,1,0)), hash3(i + ivec3(1,1,0)), f.x), f.y),
+        blend(blend(hash3(i + ivec3(0,0,1)), hash3(i + ivec3(1,0,1)), f.x),
+              blend(hash3(i + ivec3(0,1,1)), hash3(i + ivec3(1,1,1)), f.x), f.y), f.z);
+}
+
+vec3 center(uvec3 p) {
+    precise vec3 q = (vec3(p) + 0.5) * C.shape.y - vec3(C.shape.x, 0., C.shape.x);
+    return q;
+}
+
+float density(vec3 q) {
+    precise float d = 3.402823e38;
+    for (int i = 0; i < 8; ++i) {
+        vec4 sphere = C.centerRadius[i];
+        float rh = sphere.w;
+        float rv = C.vertical[i >> 2][i & 3];
+        precise vec3 v = q - sphere.xyz;
+        v.y = v.y * rh / rv;
+        precise float len = sqrt(v.x*v.x + v.y*v.y + v.z*v.z);
+        d = min(d, (len - rh) * min(rv / rh, 1.));
+    }
+    d = max(d, -q.y);
+    if (d >= C.shape.z) return 0.;
+    precise float inside = -(d + C.shape.z * (1. - 2. * lump(q)));
+    return inside > 0. ? clamp(0.3 + inside / (2. * C.shape.y), 0.3, 1.) : 0.;
+}
+
+// The old 24 iterations of 26-neighbour dilation compute a capped
+// Chebyshev distance. Minimize along one axis at a time. At offset d,
+// no candidate can improve a result already <= d.
+uint nearestX(uint i, uint x) {
+    if (thick[i] > 0.) return 0u;
+    for (uint d = 1u; d < 25u; ++d) {
+        if (x >= d && thick[i - d] > 0.) return d;
+        if (x + d < C.cells.x && thick[i + d] > 0.) return d;
+    }
+    return 25u;
+}
+
+uint nearestY(uint i, uint y) {
+    uint best = rgba[i];
+    for (uint d = 1u; d < best; ++d) {
+        if (y >= d) best = min(best, max(rgba[i - d * X], d));
+        if (y + d < C.cells.y) best = min(best, max(rgba[i + d * X], d));
+    }
+    return best;
+}
+
+uint nearestZ(uint i, uint z) {
+    uint best = intermediate[i];
+    for (uint d = 1u; d < best; ++d) {
+        if (z >= d) best = min(best, max(intermediate[i - d * X * Y], d));
+        if (z + d < C.cells.z) best = min(best, max(intermediate[i + d * X * Y], d));
+    }
+    return best;
+}
+
+float along(vec3 start, vec3 delta) {
+    precise vec3 p = start;
+    precise float sum = 0.;
+    for (uint i = 0u; i < C.cells.x + C.cells.y + C.cells.z; ++i) {
+        p += delta;
+        precise vec3 g = (p + vec3(C.shape.x, 0., C.shape.x)) / C.shape.y;
+        // Starts are inside, or half a cell below the first layer with
+        // an overhead step that enters it. A straight walk cannot re-enter.
+        if (any(lessThan(g, vec3(0.))) || any(greaterThanEqual(g, vec3(C.cells.xyz)))) break;
+        sum += thick[offsetOf(uvec3(g))];
+    }
+    return sum;
+}
+
+uint unorm(float v) {
+    precise float scaled = v * 255.;
+    return uint(floor(scaled + 0.5));
+}
+
+void spread(uvec2 column) {
+    if (any(greaterThanEqual(column, C.cells.xz))) return;
+    uint src = (pass == 6u) ? COLUMNS : 0u;
+    precise float sum = 0.;
+    for (int dz = -1; dz <= 1; ++dz) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            uvec2 q = uvec2(ivec2(column) + ivec2(dx,dz));
+            sum += any(greaterThanEqual(q, C.cells.xz)) ? 1. : shadow[src + q.y * X + q.x];
+        }
+    }
+    if (pass == 7u) {
+        rgba[offsetOf(uvec3(column.x, Y-1u, column.y))] = unorm(sum / 9.) << 24;
+    } else {
+        shadow[(COLUMNS - src) + column.y * X + column.x] = sum / 9.;
+    }
+}
+
+void main() {
+    uvec3 p = gl_GlobalInvocationID;
+    if (pass >= 5u) {
+        spread(p.xy);
+        return;
+    }
+    uint i = offsetOf(p);
+    if (any(greaterThanEqual(p, C.cells.xyz))) {
+        if (pass == 0u) rgba[i] = 0u;
+        return;
+    }
+    if (pass == 0u) {
+        thick[i] = density(center(p));
+    } else if (pass == 1u) {
+        rgba[i] = nearestX(i, p.x);
+    } else if (pass == 2u) {
+        intermediate[indexOf(p)] = nearestY(i, p.y);
+    } else {
+        // Pass 3 completes the distance field. Pass 4 only relights the
+        // existing shape when the sun has moved.
+        vec3 q = center(p);
+        if (p.y == 0u) {
+            vec3 foot = vec3(q.x, -0.5 * C.shape.y, q.z);
+            shadow[p.z * X + p.x] = exp(-0.45 * along(foot, C.overhead.xyz));
+        }
+        float t = thick[i];
+        if (pass == 4u && t == 0.) return;
+        uint skip = pass == 3u ? nearestZ(indexOf(p), p.z) : 0u;
+        uint sun = t > 0. ? unorm(exp(-0.42 * along(q, C.toSun.xyz))) : 0u;
+        rgba[i] = unorm(t) | (sun << 8) | (skip << 16);
+    }
+}

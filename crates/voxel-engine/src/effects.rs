@@ -419,7 +419,7 @@ pub struct CloudVolume {
 }
 
 /// Heaps to a cloud.
-const PUFFS: usize = 8;
+pub(crate) const PUFFS: usize = 8;
 
 /// A heap: its centre from the middle of the cloud's base (m), its radius
 /// and its height above its centre.
@@ -428,7 +428,7 @@ type Puff = ([f32; 3], f32, f32);
 /// A cloud's heaps (ellipsoids standing on or over its base), set out from
 /// its seed: one in the middle as high as the cloud, four around it
 /// filling out its radius, three smaller ones riding on top.
-fn cloud_puffs(c: &Cloud) -> [Puff; PUFFS] {
+pub(crate) fn cloud_puffs(c: &Cloud) -> [Puff; PUFFS] {
     let (r, h) = (c.radius_m, c.height_m);
     let mut state = c.seed.wrapping_mul(747796405).wrapping_add(2891336453);
     let mut rnd = move || {
@@ -479,11 +479,22 @@ fn lump(q: [f32; 3], breadth: f32) -> f32 {
 }
 
 /// How many cells cloud `c` is in each direction.
-fn cloud_cells(c: &Cloud) -> [usize; 3] {
+pub(crate) fn cloud_cells(c: &Cloud) -> [usize; 3] {
     let across = ((2.0 * c.radius_m / c.cell_m).ceil() as usize).clamp(1, CLOUD_GRID[0] as usize);
     // (the top layer of the image is kept for its shadow)
     let up = ((c.height_m / c.cell_m).ceil() as usize).clamp(1, CLOUD_GRID[1] as usize - 1);
     [across, up, across]
+}
+
+/// Keep the normalized light directions identical for the CPU reference
+/// and the GPU bake. The steeper second direction places rain shadows
+/// closer to the foot of the cloud.
+pub(crate) fn cloud_directions(sun: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+    let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt().max(1e-6);
+    let to_sun = sun.map(|v| v / len);
+    let steep = [to_sun[0], to_sun[1] + 2.0, to_sun[2]];
+    let sl = (steep[0] * steep[0] + steep[1] * steep[1] + steep[2] * steep[2]).sqrt();
+    (to_sun, steep.map(|v| v / sl))
 }
 
 impl Effects {
@@ -571,8 +582,7 @@ impl Effects {
                 }
                 sum
             };
-            let len = (sun[0] * sun[0] + sun[1] * sun[1] + sun[2] * sun[2]).sqrt().max(1e-6);
-            let to_sun = [sun[0] / len, sun[1] / len, sun[2] / len];
+            let (to_sun, light) = cloud_directions(sun);
             // how far to the nearest cell with mist, in cells (each pass
             // lets a distance reach one cell further)
             let mut far = vec![255u8; thick.len()];
@@ -628,9 +638,6 @@ impl Effects {
             // cloud that rains is the foot of something tall, and it is
             // dark where the rain falls, not a field away from it. The
             // shaders look the shadow up along the same direction.)
-            let steep = [to_sun[0], to_sun[1] + 2.0, to_sun[2]];
-            let sl = (steep[0] * steep[0] + steep[1] * steep[1] + steep[2] * steep[2]).sqrt();
-            let light = steep.map(|v| v / sl);
             let (nx, nz) = (cells[0], cells[2]);
             let mut shade = vec![1.0f32; nx * nz];
             for z in 0..nz {
