@@ -62,6 +62,19 @@ impl AnimatedDraw {
         (self.time_override.unwrap_or(self.played_seconds).to_bits(), self.pieces.len() + self.poses.frame().joints.len())
     }
 
+    /// Walk the current pose once for a box selection, including actors
+    /// whose origin is outside the box but whose limbs cross it.
+    pub(crate) fn visit_parts(&self, mut visit: impl FnMut(Id, Bounds)) {
+        for p in &self.pieces {
+            visit(p.entity, p.bounds);
+        }
+        for (id, b) in self.poses.actor_bounds() {
+            visit(id, b);
+        }
+        let f = &self.formations;
+        f.units.visit_envelopes(f.alpha, visit);
+    }
+
     pub fn bounds(&self, id: Id) -> Option<Bounds> {
         match (Animations::bounds(&self.pieces, id), self.poses.bounds(id)) {
             (Some(rig), Some(mesh)) => Some(rig.with(mesh)),

@@ -378,14 +378,24 @@ fn value(
     }
 }
 
-pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<Id>) {
+pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<Id>, count: usize) {
     let inspection = &state.inspector;
     let w = ui.w;
     let focus = state.focus == Focus::Inspector;
     ui.target(0., 0., w, ui.h, Action::Focus(Focus::Inspector));
     ui.bar(focus);
     ui.box_at(0., 0., 1., ui.h, EDGE);
-    ui.pane(focus, "^3", Icon::Tune, "inspector", w - 10.);
+    if count > 1 {
+        ui.pane(
+            focus,
+            "^3",
+            Icon::Tune,
+            &format!("active / {count} selected"),
+            w - 10.,
+        );
+    } else {
+        ui.pane(focus, "^3", Icon::Tune, "inspector", w - 10.);
+    }
     let Some(row) = selected.and_then(|id| scene.row_of(id)) else {
         ui.icon(Icon::Frame, w * 0.5, 154., 35., DIM);
         ui.center(8., 204., w - 16., Mono, 19., "No selection", TEXT);

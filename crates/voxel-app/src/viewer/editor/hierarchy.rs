@@ -580,6 +580,7 @@ impl Editor {
         let component_view = selected.bounds.is_none() && !awaiting_pose;
         self.close_world();
         self.selected = Some(selected);
+        self.group = Default::default();
         self.close_browser();
         if component_view && !self.docked() {
             self.show_browser(scene, Browser::parts(scene, row));

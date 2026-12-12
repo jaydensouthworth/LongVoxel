@@ -9,6 +9,7 @@ mod handles;
 mod graphics;
 pub(super) use graphics::GraphicsAction;
 mod hierarchy;
+mod selection;
 mod studio;
 pub(super) use studio::Request;
 
@@ -71,6 +72,8 @@ pub(super) struct Editor {
     pub cursor: Option<[f64; 2]>,
     pub was_locked: bool,
     selected: Option<Selected>,
+    group: selection::Group,
+    marquee: Option<selection::Marquee>,
     branch: framing::Branch,
     body_row: Option<usize>,
     tool: handles::Tool,
@@ -439,6 +442,7 @@ impl Editor {
         self.notice = None;
         self.active = active;
         self.selected = None;
+        self.group = Default::default();
         self.picture = None;
     }
 
@@ -468,6 +472,7 @@ impl Editor {
     pub fn refresh(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
         self.refresh_browser(scene);
         self.refresh_brush(scene);
+        self.update_group(scene, live)?;
         let Some(id) = self.selected_id() else {
             return Ok(());
         };
@@ -481,6 +486,7 @@ impl Editor {
         });
         let Some(row) = row else {
             self.selected = None;
+            self.group = Default::default();
             self.cancel_drag();
             self.invalidate_handles();
             self.picture = None;
@@ -581,11 +587,23 @@ impl Editor {
         {
             return Ok(());
         }
-        if self.start_drag(scene, live, camera, shown, pos)? {
+        if !view.holds(pos) || self.start_drag(scene, live, camera, shown, pos)? {
             return Ok(());
         }
+        let selected = self.picked(scene, live, camera, view, pos)?;
+        self.close_world();
+        self.group = Default::default();
+        if self.selected != selected {
+            log::debug!("viewport selection: {:?}", selected.as_ref().map(|s| s.text.as_str()));
+            self.selected = selected;
+            self.picture = None;
+        }
+        Ok(())
+    }
+
+    fn picked(&self, scene: &Scene, live: Option<&Live>, camera: &Camera, view: Rect, pos: [f64; 2]) -> Result<Option<Selected>> {
         let Some(dir) = ray(camera, view, pos) else {
-            return Ok(());
+            return Ok(None);
         };
         let body = live.and_then(|l| l.pick_editor_body(camera.pos, dir, SELECT_M));
         let body_distance = body.as_ref().map_or(SELECT_M, |(h, _, _)| h.distance);
@@ -630,13 +648,7 @@ impl Editor {
                 transform: pose.unwrap_or_else(|| stage.placed(row)),
             })
         });
-        self.close_world();
-        if self.selected != selected {
-            log::debug!("viewport selection: {:?}", selected.as_ref().map(|s| s.text.as_str()));
-            self.selected = selected;
-            self.picture = None;
-        }
-        Ok(())
+        Ok(selected)
     }
 
     /// Record all marks as disjoint transfer rectangles. The text image stays

@@ -132,10 +132,9 @@ pub(super) fn pose_change(scene: &Scene, id: Id, tool: Tool, world: voxel_scene:
     })
 }
 
-#[derive(Clone, Copy)]
 struct SelectionChange {
-    before: Option<Id>,
-    after: Option<Id>,
+    before: Vec<Id>,
+    after: Vec<Id>,
 }
 
 struct Entry {
@@ -234,21 +233,23 @@ impl Editor {
         self.status(None);
     }
 
-    fn restore_selection(&mut self, scene: &Scene, id: Option<Id>) -> Result<()> {
-        self.close_browser();
-        self.selected = None;
-        self.picture = None;
-        self.invalidate_handles();
-        if let Some(row) = id.and_then(|id| scene.id_text(id)).and_then(|id| scene.stage().row(&id.0)) {
-            self.select_row(scene, None, row)?;
-        }
-        Ok(())
+    pub(super) fn apply_group(&mut self, scene: &mut Scene, change: Change, after: Vec<Id>) -> Result<()> {
+        let before = self.selection_ids();
+        self.apply_entry(scene, change, Some(SelectionChange { before, after: after.clone() }))?;
+        self.select_ids(scene, None, after)
     }
 
     pub(super) fn apply_and_select(&mut self, scene: &mut Scene, change: Change, after: Option<Id>) -> Result<()> {
-        let before = self.selected_id();
-        self.apply_entry(scene, change, Some(SelectionChange { before, after }))?;
-        self.restore_selection(scene, after)
+        self.apply_group(scene, change, after.into_iter().collect())
+    }
+
+    pub(super) fn apply_transform(&mut self, scene: &mut Scene, delta: voxel_scene::SelectionTransform) -> Result<()> {
+        let ids = self.selection_ids();
+        let change = scene.transform_selection(&ids, delta)?;
+        if !matches!(&change, Change::Group(items) if items.is_empty()) {
+            self.apply_group(scene, change, ids)?;
+        }
+        Ok(())
     }
 
     fn command(&mut self, scene: &mut Scene, command: Command) -> Result<bool> {
@@ -260,19 +261,26 @@ impl Editor {
                 let Some(id) = self.selected_id() else {
                     return Ok(false);
                 };
-                self.apply_edit(scene, translate(scene, id, delta)?)?;
+                if self.group.multiple() {
+                    self.apply_transform(scene, voxel_scene::SelectionTransform {
+                        translation: delta, ..Default::default()
+                    })?;
+                } else {
+                    self.apply_edit(scene, translate(scene, id, delta)?)?;
+                }
             }
             Command::Duplicate | Command::Delete => {
                 let Some(id) = self.selected_id() else { return Ok(false) };
                 let (change, after) = if command == Command::Duplicate {
-                    let (change, copy) = scene.duplicate_branch(id)?;
-                    (change, Some(copy))
+                    scene.duplicate_selection(&self.selection_ids())?
+                } else if self.group.multiple() {
+                    (scene.delete_selection(&self.selection_ids())?, Vec::new())
                 } else {
                     let parent = scene.id_text(id).and_then(|s| scene.stage().entity(&s.0))
                         .and_then(|record| record.parent.as_ref()).and_then(|s| scene.id(&s.0));
-                    (scene.delete_branch(id)?, parent)
+                    (scene.delete_branch(id)?, parent.into_iter().collect())
                 };
-                self.apply_and_select(scene, change, after)?;
+                self.apply_group(scene, change, after)?;
             }
             Command::Undo | Command::Redo => {
                 let (pending, other) = if command == Command::Undo {
@@ -295,12 +303,16 @@ impl Editor {
                     }
                     None => (scene.apply(next.change.clone())?, None),
                 };
-                let selection = next.selection;
-                pending.pop();
+                let selection = pending.pop().unwrap().selection;
+                let restore = selection.as_ref().map(|focus| if command == Command::Undo {
+                    focus.before.clone()
+                } else {
+                    focus.after.clone()
+                });
                 if let Some(previous) = other.last_mut() { previous.pose = None; }
                 other.push(Entry { change: inverse, selection, pose, rebuild: false });
-                if let Some(focus) = selection {
-                    self.restore_selection(scene, if command == Command::Undo { focus.before } else { focus.after })?;
+                if let Some(ids) = restore {
+                    self.select_ids(scene, None, ids)?;
                 }
                 self.refresh_asset_layers(scene)?;
                 self.status(None);

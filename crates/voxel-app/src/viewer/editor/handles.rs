@@ -301,6 +301,18 @@ pub(super) struct PendingPose {
 }
 
 impl Drag {
+    fn group_transform(self) -> voxel_scene::SelectionTransform {
+        let mut transform = voxel_scene::SelectionTransform {
+            pivot: self.initial.at.into(), ..Default::default()
+        };
+        match self.tool {
+            Tool::Move => transform.translation = self.delta,
+            Tool::Rotate => transform.rotation = glam::DQuat::from_axis_angle(DVec3::AXES[self.grip.axis], self.amount),
+            Tool::Scale => transform.scale = self.amount.exp2(),
+        }
+        transform
+    }
+
     pub(super) fn pose(self) -> WorldTransform {
         let mut pose = self.initial;
         match self.tool {
@@ -448,7 +460,12 @@ impl Editor {
             return Ok(false);
         };
         let selection = self.selected.as_ref().unwrap();
-        let initial_bounds = selection.bounds.unwrap_or(Bounds { lo: selection.transform.at, hi: selection.transform.at });
+        let initial_bounds = self.group.bounds.or(selection.bounds).unwrap_or(Bounds { lo: selection.transform.at, hi: selection.transform.at });
+        let initial = if self.group.multiple() {
+            WorldTransform { at: self.focus_point().unwrap().into(), ..Default::default() }
+        } else {
+            selection.transform
+        };
         self.drag_serial = self.drag_serial.wrapping_add(1);
         self.drag = Some(Drag {
             view: View::new(cam, area(shown)),
@@ -457,9 +474,9 @@ impl Editor {
             id,
             delta: DVec3::ZERO,
             tool: self.tool(),
-            initial: self.selected.as_ref().unwrap().transform,
+            initial,
             initial_bounds,
-            source: if self.tool() == Tool::Move {
+            source: if self.group.multiple() || self.tool() == Tool::Move {
                 None
             } else {
                 scene.placed_model_grid(id)?
@@ -529,6 +546,7 @@ impl Editor {
 
     pub fn cancel_drag(&mut self) -> bool {
         self.releasing_drag = false;
+        if self.marquee.take().is_some() || self.cancel_row_drag() { return true; }
         if self.brush.as_mut().is_some_and(|b| b.cancel_slab()) {
             self.status(None);
             return true;
@@ -547,6 +565,18 @@ impl Editor {
             self.discard_obsolete_pose();
             return self.restore_drag_preview(scene);
         };
+        // Large groups get an exact wire preview. Commit once on release
+        // so dragging hundreds of dense grids never rebakes them per frame.
+        if self.group.multiple() {
+            if !self.releasing_drag { return Ok(false); }
+            self.cancel_drag();
+            if self.selected_id() != Some(drag.id) || drag.pose() == drag.initial {
+                return Ok(false);
+            }
+            self.apply_transform(scene, drag.group_transform())?;
+            self.refresh(scene, None)?;
+            return Ok(true);
+        }
         let desired = drag.pose();
         if desired == drag.initial || self.selected_id() != Some(drag.id) {
             self.invalidate_pending_pose();

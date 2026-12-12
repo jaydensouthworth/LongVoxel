@@ -294,6 +294,28 @@ fn wire_box(list: &mut Overlay, view: &OverlayView, b: Bounds, s: f32, ink: [u8;
     }
 }
 
+fn group_box(
+    list: &mut Overlay,
+    view: &OverlayView,
+    b: Bounds,
+    t: voxel_scene::SelectionTransform,
+    width: f32,
+    ink: [u8; 4],
+) {
+    let points: [DVec3; 8] = std::array::from_fn(|i| {
+        let p =
+            DVec3::from_array([0, 1, 2].map(|j| if i & (1 << j) == 0 { b.lo[j] } else { b.hi[j] }));
+        t.pivot + t.rotation * ((p - t.pivot) * t.scale) + t.translation
+    });
+    for (i, &p) in points.iter().enumerate() {
+        for bit in [1, 2, 4] {
+            if i & bit == 0 {
+                list.world_line(view, p, points[i | bit], width, ink);
+            }
+        }
+    }
+}
+
 fn frustum(
     list: &mut Overlay,
     view: &OverlayView,
@@ -329,6 +351,13 @@ impl Editor {
 
     fn widget(&self, scene: &Scene, view: View) -> Option<Widget> {
         let s = self.selected.as_ref()?;
+        if self.group.multiple() {
+            let at = self
+                .drag
+                .map(|d| DVec3::from(d.pose().at))
+                .or_else(|| self.focus_point())?;
+            return Widget::new(view, at, self.picture.as_ref()?.scale, self.tool());
+        }
         let stage = scene.stage();
         let row = scene.row_of(s.id)?;
         if !stage.in_use(row) || self.studio_preview() == Some(s.id) {
@@ -429,38 +458,72 @@ impl Editor {
             }
             return;
         }
+        if let (Some(g), Some(end)) = (&self.marquee, self.cursor) {
+            if let Some((a, b, mode)) = g.region(end) {
+                let a = DVec2::from(a).as_vec2();
+                let b = DVec2::from(b).as_vec2();
+                let (ink, caption) = match mode {
+                    voxel_scene::spatial::Selection::Contained => ([110, 195, 255, 255], "inside"),
+                    voxel_scene::spatial::Selection::Intersects => {
+                        ([116, 249, 199, 255], "crossing")
+                    }
+                };
+                let min = a.min(b);
+                let size = a.max(b) - min;
+                list.rect(min, size, [ink[0], ink[1], ink[2], 34]);
+                for p in [min, min + size] {
+                    list.line(p, min + Vec2::X * size.x, scale * 1.5, ink);
+                    list.line(p, min + Vec2::Y * size.y, scale * 1.5, ink);
+                }
+                label(list, font, caption);
+                return;
+            }
+        }
         let Some(selected) = &self.selected else {
             return;
         };
         let pose = self.drag.map(|d| d.pose()).unwrap_or(selected.transform);
         let pivot = DVec3::from(pose.at);
-        let bounds = self
-            .drag
-            .and_then(|d| d.bounds(d.initial_bounds))
-            .or(selected.bounds);
-        if let Some(bounds) = bounds.filter(|b| b.hi != b.lo) {
-            wire_box(list, &overlay, bounds, scale, ACTIVE, false);
-        }
-        if let Some(light) = scene.typed::<voxel_scene::effects::Light>(selected.id) {
-            wire_sphere(
-                list,
-                &overlay,
-                pivot,
-                light.radius_m as f64,
-                scale,
-                [255, 210, 114, 160],
-            );
-        }
-        if self.studio_preview() != Some(selected.id) {
-            if let Some(cam) = scene.typed::<voxel_scene::kinds::View>(selected.id) {
-                frustum(
+        if let Some(b) = self.group.bounds {
+            let t = self.drag.map(|d| d.group_transform()).unwrap_or_default();
+            for &(id, item) in &self.group.outlines {
+                let ink = if selected.id == id {
+                    ACTIVE
+                } else {
+                    [120, 255, 208, 198]
+                };
+                group_box(list, &overlay, item, t, 1.15 * scale, ink);
+            }
+            group_box(list, &overlay, b, t, 1.7 * scale, ACTIVE);
+        } else {
+            let bounds = self
+                .drag
+                .and_then(|d| d.bounds(d.initial_bounds))
+                .or(selected.bounds);
+            if let Some(bounds) = bounds.filter(|b| b.hi != b.lo) {
+                wire_box(list, &overlay, bounds, scale, ACTIVE, false);
+            }
+            if let Some(light) = scene.typed::<voxel_scene::effects::Light>(selected.id) {
+                wire_sphere(
                     list,
                     &overlay,
-                    pose,
-                    cam.fov_deg,
-                    rect.w as f64 / rect.h as f64,
+                    pivot,
+                    light.radius_m as f64,
                     scale,
+                    [255, 210, 114, 160],
                 );
+            }
+            if self.studio_preview() != Some(selected.id) {
+                if let Some(cam) = scene.typed::<voxel_scene::kinds::View>(selected.id) {
+                    frustum(
+                        list,
+                        &overlay,
+                        pose,
+                        cam.fov_deg,
+                        rect.w as f64 / rect.h as f64,
+                        scale,
+                    );
+                }
             }
         }
         if let Some(widget) = self.widget(scene, view) {
@@ -562,6 +625,88 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
         }
+    }
+
+    #[test]
+    fn preview_moves_only_the_wires_then_edits_disjoint_branches_once() -> Result<()> {
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let mut scene = Scene::read(
+            &project.scene("waystation"),
+            &Registry::core(),
+            &Overrides::default(),
+        )?;
+        let mut e = Editor::default();
+        e.toggle(true);
+        e.mount(&scene, None)?;
+        let shown = vk::Rect2D {
+            offset: vk::Offset2D { x: 220, y: 50 },
+            extent: vk::Extent2D {
+                width: 1280,
+                height: 780,
+            },
+        };
+        let ids: Vec<_> = ["first", "first/lamp/light", "second"]
+            .map(|name| scene.id(name).unwrap())
+            .into();
+        e.select_ids(&scene, None, ids.clone())?;
+        let positions = |s: &Scene| {
+            ids.iter()
+                .map(|&id| DVec3::from(s.stage().placed(s.row_of(id).unwrap()).at))
+                .collect::<Vec<_>>()
+        };
+        let original = positions(&scene);
+        let pivot = e.focus_point().unwrap();
+        let cam = camera(pivot, 17.);
+        let view = View::new(&cam, area(shown));
+        for tool in [Tool::Move, Tool::Rotate, Tool::Scale] {
+            e.set_tool(tool);
+            e.update_scale(1.);
+            let widget = e.widget(&scene, view).unwrap();
+            let ring = |a| view.project(pivot + circle(1, a) * widget.size).unwrap();
+            let (down, to) = match tool {
+                Tool::Move => {
+                    let g = widget.axis(1).unwrap();
+                    (g.pixel, view.project(g.at + g.direction * 1.5).unwrap())
+                }
+                Tool::Rotate => (ring(0.55), ring(1.03)),
+                Tool::Scale => (
+                    widget.scale_end(),
+                    widget.center + (widget.scale_end() - widget.center) * 2.,
+                ),
+            };
+            for cancel in [true, false] {
+                let dirty = scene.has_unsaved_changes();
+                e.update_scale(1.);
+                e.move_pointer(down.into());
+                assert!(e.start_drag(&scene, None, &cam, shown, down.into())?);
+                e.pointer_with_snap(to.into(), true);
+                let delta = e.drag.unwrap().group_transform();
+                assert!(!e.sync_drag_preview(&mut scene)?);
+                assert_eq!(positions(&scene), original);
+                if cancel {
+                    assert!(e.cancel_drag());
+                    assert!(!e.release_drag(&mut scene)?);
+                    assert_eq!(scene.has_unsaved_changes(), dirty);
+                } else {
+                    assert!(e.release_drag(&mut scene)?);
+                    let moved = positions(&scene);
+                    assert_ne!(moved, original);
+                    for (&after, &before) in moved.iter().zip(&original) {
+                        let expected = pivot
+                            + delta.rotation * ((before - pivot) * delta.scale)
+                            + delta.translation;
+                        assert!(
+                            after.abs_diff_eq(expected, 1e-5),
+                            "{expected:?} vs {after:?}"
+                        );
+                    }
+                    e.key(&mut scene, KeyCode::KeyZ, ModifiersState::CONTROL)?;
+                    assert_eq!(e.selection_ids(), ids);
+                    assert_eq!(positions(&scene), original);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

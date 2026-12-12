@@ -267,7 +267,12 @@ impl Editor {
         Ok(Request::Handled)
     }
 
-    fn select_dock_row(&mut self, scene: &Scene, live: Option<&Live>, row: usize) -> Result<()> {
+    pub(super) fn select_dock_row(
+        &mut self,
+        scene: &Scene,
+        live: Option<&Live>,
+        row: usize,
+    ) -> Result<()> {
         self.cancel_drag();
         self.cancel_assets();
         self.close_brush();
@@ -275,6 +280,21 @@ impl Editor {
         self.select_row(scene, live, row)?;
         self.status(None);
         self.invalidate_handles();
+        Ok(())
+    }
+
+    fn range_to(&mut self, scene: &Scene, live: Option<&Live>, target: Id) -> Result<()> {
+        let anchor = self
+            .group
+            .anchor
+            .or_else(|| self.selected_id())
+            .unwrap_or(target);
+        let visual = self.group.visual;
+        let ids = self.studio.state.tree.range(scene, anchor, target);
+        self.select_ids(scene, live, ids)?;
+        self.group.anchor = Some(anchor);
+        self.group.visual = visual;
+        self.status(None);
         Ok(())
     }
 
@@ -599,6 +619,22 @@ impl Editor {
                 self.import_dropped(scene, std::path::Path::new(arg))?;
                 return Ok(Request::Handled);
             }
+            "select" if arg.contains(',') => {
+                let ids = arg
+                    .split(',')
+                    .map(|v| resolve_entity(scene, v.trim()))
+                    .collect::<Result<Vec<_>>>()?;
+                self.cancel_assets();
+                self.close_brush();
+                self.stop_piloting();
+                self.select_ids(scene, live, ids)?;
+                self.focus_dock(Focus::Tree);
+                self.status(None);
+                return Ok(Request::Handled);
+            }
+            "group" | "ungroup" | "move" | "rotate" | "scale" => {
+                return self.arrange(scene, head, arg);
+            }
             "find" | "select" => Action::Entity(resolve_entity(scene, arg)?),
             "place" | "prefab" => {
                 let g = &mut self.studio.state.gallery;
@@ -619,20 +655,19 @@ impl Editor {
                 self.open_dock_asset(scene)?;
                 return Ok(Request::Handled);
             }
-            "parent" | "rename" | "add" | "remove" => {
+            "parent" => {
+                let parent = if matches!(arg, "" | "/") {
+                    None
+                } else {
+                    Some(resolve_entity(scene, arg)?)
+                };
+                return self.move_under(scene, parent);
+            }
+            "rename" | "add" | "remove" => {
                 let id = self.selected_id().context("Select an entity")?;
                 let row = scene.row_of(id).context("No such entity")?;
                 let rec = &scene.stage().entities()[row];
                 let change = match head {
-                    "parent" => scene.reparent_branch(
-                        id,
-                        if matches!(arg, "" | "/") {
-                            None
-                        } else {
-                            Some(resolve_entity(scene, arg)?)
-                        },
-                        voxel_scene::ReparentMode::KeepWorld,
-                    )?,
                     "rename" => Change::Rename {
                         id: rec.id.clone(),
                         name: arg.to_owned(),
@@ -782,7 +817,7 @@ impl Editor {
         if self.studio.state.input.is_some() {
             return Ok(Some(self.edit_input(scene, live, key, text, mods)?));
         }
-        if self.drawing_slab() {
+        if self.drawing_slab() || self.marquee.is_some() || self.studio.state.row_drag.is_some() {
             if key == Escape {
                 self.cancel_drag();
             }
@@ -828,6 +863,31 @@ impl Editor {
         let action = match key {
             KeyW | KeyE | KeyR if self.brush.is_some() && focus == Focus::Viewport && plain => {
                 Action::Key(key)
+            }
+            KeyG if mods.control_key() => {
+                if repeat {
+                    return Ok(handle);
+                }
+                return self
+                    .arrange(scene, if shift { "ungroup" } else { "group" }, "")
+                    .map(Some);
+            }
+            KeyV if plain && focus == Focus::Tree => {
+                if !repeat {
+                    let id = self
+                        .selected_id()
+                        .context("Select the first row of a range")?;
+                    self.group.visual = !self.group.visual;
+                    self.group.anchor = Some(id);
+                    self.status(None);
+                }
+                return Ok(handle);
+            }
+            KeyA if mods.control_key() && focus == Focus::Tree => {
+                let ids = self.studio.state.tree.visible_ids(scene);
+                self.select_ids(scene, live, ids)?;
+                self.status(None);
+                return Ok(handle);
             }
             Digit1 if mods.control_key() => Action::Focus(Focus::Tree),
             Digit2 if mods.control_key() => Action::Focus(Focus::Viewport),
@@ -878,6 +938,12 @@ impl Editor {
                     && self.studio.state.gallery.query.is_empty() =>
             {
                 Action::Filter(Filter::Models)
+            }
+            Escape if self.group.visual || self.group.multiple() => {
+                let ids = self.selected_id().into_iter().collect();
+                self.select_ids(scene, live, ids)?;
+                self.status(None);
+                return Ok(handle);
             }
             Escape => {
                 self.stop_piloting();
@@ -957,7 +1023,11 @@ impl Editor {
                             return Ok(None);
                         };
                         if let Some(row) = row {
-                            self.select_dock_row(scene, live, row)?;
+                            if self.group.visual || (shift && (delta.is_some() || key != KeyG)) {
+                                self.range_to(scene, live, scene.stage().id(row))?;
+                            } else {
+                                self.select_dock_row(scene, live, row)?;
+                            }
                         }
                         return Ok(handle);
                     }
@@ -1059,6 +1129,7 @@ impl Editor {
         &mut self,
         scene: &mut Scene,
         live: Option<&Live>,
+        mods: Mods,
     ) -> Result<Option<Request>> {
         if !self.docked() {
             return Ok(None);
@@ -1119,6 +1190,36 @@ impl Editor {
             return Ok(None);
         }
         if let Some(action) = self.studio.action(p).cloned() {
+            if let Action::Entity(id) = action {
+                if mods.intersects(Mods::CONTROL | Mods::SHIFT) && scene.row_of(id).is_some() {
+                    self.cancel_drag();
+                    self.cancel_assets();
+                    self.close_brush();
+                    self.stop_piloting();
+                    self.focus_dock(Focus::Tree);
+                    if mods.shift_key() {
+                        self.range_to(scene, live, id)?;
+                    } else {
+                        self.combine_selection(scene, live, vec![id], mods)?;
+                        self.status(None);
+                    }
+                    return Ok(Some(Request::Handled));
+                }
+                if let Some(row) = scene.row_of(id) {
+                    self.focus_dock(Focus::Tree);
+                    let deferred = self.group.contains(id);
+                    if !deferred {
+                        self.select_dock_row(scene, live, row)?;
+                    }
+                    self.studio.state.row_drag = Some(arrange::RowDrag {
+                        id,
+                        start: p,
+                        moving: false,
+                        deferred,
+                    });
+                    return Ok(Some(Request::Handled));
+                }
+            }
             return Ok(Some(self.perform(scene, live, action)?));
         }
         Ok(Some(Request::Handled))
@@ -1130,6 +1231,13 @@ impl Editor {
         }
         let action = self.studio.action(p).cloned();
         let state = &mut self.studio.state;
+        if let Some(row) = &mut state.row_drag {
+            let distance = (p[0] - row.start[0]).hypot(p[1] - row.start[1]);
+            if !row.moving && distance > 5. * state.layout.scale {
+                row.moving = true;
+                state.dirty = true;
+            }
+        }
         if let Some(split) = state.resize {
             state.layout.resize(&mut state.sizes, split, p);
             state.dirty = true;

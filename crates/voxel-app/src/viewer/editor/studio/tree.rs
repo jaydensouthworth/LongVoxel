@@ -132,6 +132,34 @@ impl Tree {
         self.visible.iter().position(|entry| entry.row == row)
     }
 
+    /// Ranges are over the rows actually shown, including any text filter.
+    /// End with the cursor row so reversing direction keeps the active end.
+    pub fn range(&self, scene: &Scene, anchor: Id, target: Id) -> Vec<Id> {
+        let at = |id| {
+            scene
+                .row_of(id)
+                .and_then(|row| self.visible.iter().position(|e| e.row == row))
+        };
+        let (Some(a), Some(b)) = (at(anchor), at(target)) else {
+            return vec![target];
+        };
+        let mut ids = self.visible[a.min(b)..=a.max(b)]
+            .iter()
+            .map(|e| scene.stage().id(e.row))
+            .collect::<Vec<_>>();
+        if a > b {
+            ids.reverse();
+        }
+        ids
+    }
+
+    pub fn visible_ids(&self, scene: &Scene) -> Vec<Id> {
+        self.visible
+            .iter()
+            .map(|e| scene.stage().id(e.row))
+            .collect()
+    }
+
     pub fn relative(&self, scene: &Scene, n: isize) -> Option<usize> {
         let at = self
             .index(scene)
@@ -151,7 +179,13 @@ impl Tree {
     }
 }
 
-pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<Id>) {
+pub(super) fn draw(
+    ui: &mut Ui,
+    state: &State,
+    scene: &Scene,
+    selected: Option<Id>,
+    group: &super::super::selection::Group,
+) {
     let tree = &state.tree;
     let stage = scene.stage();
     let w = ui.w;
@@ -172,6 +206,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
 
     let fold = ui.target(4., 84., 24., 28., Action::Collapse);
     let world = ui.target(28., 84., w - 32., 28., Action::World);
+    let dragging = state.row_drag.as_ref().is_some_and(|d| d.moving);
     if world || state.world.is_some() {
         ui.box_at(
             2.,
@@ -201,6 +236,9 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         &stage.entities().len().to_string(),
         DIM,
     );
+    if dragging && world {
+        ui.box_at(4., 110., w - 8., 2., GOLD);
+    }
     for (index, &Entry { row, level }) in tree
         .visible
         .iter()
@@ -222,11 +260,23 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             0.
         };
         let x = gutter + 12. + indent;
+        if state.world.is_none() && group.contains(id) && !current && !hot {
+            ui.box_at(0., y, w - 1., STEP, HOVER);
+            ui.box_at(0., y, 2., STEP, ACCENT);
+        }
         if current || hot {
             ui.box_at(0., y, w - 1., STEP, if current { ACTIVE } else { HOVER });
             if current {
                 ui.box_at(0., y, 3., STEP, ACCENT);
             }
+        }
+        if dragging && (hot || state.hover == Some(Action::Expand(id))) {
+            let ink = if current || group.contains(id) {
+                DIM
+            } else {
+                GOLD
+            };
+            ui.box_at(x + 1., y + STEP - 2., w - x - 5., 2., ink);
         }
         let cy = y + STEP * 0.5;
         if gutter > 0. {

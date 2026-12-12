@@ -391,7 +391,13 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
     ui.small_button(w - 23., 20., Icon::Expand, Action::Solo);
 }
 
-pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&str>) {
+pub(super) fn status(
+    ui: &mut Ui,
+    state: &State,
+    scene: &Scene,
+    notice: Option<&str>,
+    group: &super::super::selection::Group,
+) {
     let w = ui.w;
     let h = ui.h;
     let y = h * 0.5;
@@ -428,6 +434,10 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
         }
     } else if state.input.is_some() {
         ("INSERT", GOLD)
+    } else if state.row_drag.as_ref().is_some_and(|d| d.moving) {
+        ("PARENT", GOLD)
+    } else if group.visual {
+        ("VISUAL", GOLD)
     } else {
         ("NORMAL", ACCENT)
     };
@@ -464,21 +474,33 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
         } else {
             None
         };
+    let count = group.len();
     let content = if state.chord == Some(KeyCode::KeyW) {
         "^W  h j k l  Choose panel"
     } else if state.chord == Some(KeyCode::KeyG) {
         "g  Top"
+    } else if state.row_drag.as_ref().is_some_and(|d| d.moving) {
+        "Drop onto a parent or the scene root    Esc  Cancel"
     } else if let Some(n) = notice {
         n
     } else if let Some(files) = &state.files {
         files.hints()
+    } else if group.visual {
+        "j k  Extend    v  Finish    F  Frame    ^D  Duplicate    Del  Delete"
+    } else if count > 1
+        && state.input.is_none()
+        && matches!(state.focus, Focus::Tree | Focus::Viewport)
+    {
+        "F  Frame group    W E R  Transform    ^D  Duplicate    Del  Delete    Esc  Active only"
     } else if let Some(p) = &precision {
         p.as_str()
     } else if state.input.is_some() {
         "Enter  Apply    Esc  Cancel"
     } else {
         match state.focus {
-            Focus::Tree => "j k  Move    h l  Fold    o  World    /  Search    :  Command",
+            Focus::Tree => {
+                "j k  Move    h l  Fold    v  Range    o  World    /  Search    :  Command"
+            }
             Focus::Inspector => "j k  Field    i  Edit    Enter  Apply    :  Command",
             Focus::Assets => "h j k l  Browse    Enter  Place    /  Search    I  Import",
             Focus::Viewport if w > 1370. => {

@@ -59,8 +59,7 @@ impl Editor {
     pub fn focus_point(&self) -> Option<DVec3> {
         let selected = self.selected.as_ref()?;
         Some(
-            selected
-                .bounds
+            self.group.bounds.or(selected.bounds)
                 .map(|b| (DVec3::from(b.lo) + DVec3::from(b.hi)) * 0.5)
                 .unwrap_or_else(|| selected.transform.at.into()),
         )
@@ -71,8 +70,7 @@ impl Editor {
         if self.drag.is_some() || self.palette.is_some() {
             return None;
         }
-        let bounds = selected
-            .bounds
+        let bounds = self.group.bounds.or(selected.bounds)
             .unwrap_or_else(|| Bounds::about(selected.transform.at, 0.5, 0.5, 0.5));
         let view = area(shown);
         let panel = self.picture.as_ref()?.rect(view);

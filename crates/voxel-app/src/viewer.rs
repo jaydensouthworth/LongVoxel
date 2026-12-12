@@ -1967,7 +1967,7 @@ impl App {
         if let Some(changed) = self.editor.asset_click(&mut self.scene, self.live.as_ref(), &self.cam, shown)? {
             return Ok(changed);
         }
-        self.editor.click(&self.scene, self.live.as_ref(), &self.cam, shown)?;
+        self.editor.press_selection(&self.scene, self.live.as_ref(), &self.cam, shown, self.modifiers)?;
         Ok(false)
     }
 
@@ -2481,14 +2481,14 @@ impl App {
                 } else if self.editor.active {
                     if self.start_navigation(button) { return; }
                     if button == winit::event::MouseButton::Left {
-                        let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref());
+                        let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref(), self.modifiers);
                         if self.dock_request(result) { return; }
                         let result = self.select_pointer();
                         self.finish_editor_change(result);
                     }
                 } else if self.editor.playing() && !self.locked {
                     if button == winit::event::MouseButton::Left {
-                        let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref());
+                        let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref(), self.modifiers);
                         if self.dock_request(result) { return; }
                     }
                     if self.editor.pointer_over_viewport() && !self.playtest.as_ref().is_some_and(|play| play.paused()) {
@@ -2504,8 +2504,7 @@ impl App {
                 self.input.state.release(Control::Mouse(button));
                 if self.end_navigation(Some(button)) { return; }
                 if self.editor.active && !self.editor.graphics_open() && button == winit::event::MouseButton::Left {
-                    self.editor.dock_release();
-                    let result = self.editor.release_drag(&mut self.scene);
+                    let result = self.editor.pointer_up(&mut self.scene, self.live.as_ref());
                     self.finish_editor_change(result);
                 }
             }

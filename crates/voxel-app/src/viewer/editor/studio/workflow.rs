@@ -606,3 +606,177 @@ fn edit_registered_world_cancel_undo_redo_and_reopen_with_authored_voxels() -> R
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn visual_range_preserves_branch_roots_and_history_selection() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &project.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1750,
+            height: 990,
+        },
+        1.,
+    );
+    let [a, b, c] = ["first", "second", "third"].map(|id| s.id(id).unwrap());
+    let light = s.id("first/lamp/light").unwrap();
+    let position = |s: &Scene, id| glam::DVec3::from(s.stage().placed(s.row_of(id).unwrap()).at);
+    let before = position(&s, light);
+    let rows = s.stage().entities().len();
+    send(&mut e, &mut s, Digit1, None, Mods::CONTROL)?;
+    keys(&mut e, &mut s, &[KeyV, KeyJ, KeyJ])?;
+    assert_eq!(e.selection_ids(), [a, b, c]);
+    keys(&mut e, &mut s, &[KeyK])?;
+    assert_eq!(e.selection_ids(), [a, b]);
+    keys(&mut e, &mut s, &[KeyV])?;
+    assert!(!e.group.visual);
+    send(&mut e, &mut s, KeyD, None, Mods::CONTROL)?;
+    let copies = e.selection_ids();
+    assert_eq!(copies.len(), 2);
+    assert!(!copies.contains(&a) && !copies.contains(&b));
+    assert!(s.stage().entities().len() > rows + 2);
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    assert_eq!(e.selection_ids(), [a, b]);
+    assert_eq!(s.stage().entities().len(), rows);
+    send(&mut e, &mut s, KeyY, None, Mods::CONTROL)?;
+    assert_eq!(e.selection_ids(), copies);
+    keys(&mut e, &mut s, &[Delete])?;
+    assert_eq!(s.stage().entities().len(), rows);
+    assert!(e.selection_ids().is_empty());
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    assert_eq!(e.selection_ids(), copies);
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    e.combine_selection(&s, None, vec![light], Mods::SHIFT)?;
+    assert_eq!(e.selection_ids(), [a, b, light]);
+    assert_eq!(e.group.outlines.len(), 2);
+    send(&mut e, &mut s, Digit2, None, Mods::CONTROL)?;
+    keys(&mut e, &mut s, &[ArrowRight])?;
+    assert!((position(&s, light) - before).abs_diff_eq(glam::DVec3::X * 0.0625, 1e-6));
+    assert_eq!(position(&s, b).x, 32.0625);
+    assert_eq!(position(&s, c).x, 38.125);
+    e.combine_selection(&s, None, vec![b], Mods::CONTROL)?;
+    assert_eq!(e.selection_ids(), [a, light]);
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    assert_eq!(e.selection_ids(), [a, b, light]);
+    assert_eq!(position(&s, light), before);
+    keys(&mut e, &mut s, &[Escape])?;
+    assert_eq!(e.selection_ids(), [light]);
+    Ok(())
+}
+
+#[test]
+fn drag_rectangle_uses_offset_viewport_and_promotes_linked_members() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let s = Scene::read(
+        &project.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.update_scale(1.0);
+    let cam = Camera {
+        pos: glam::DVec3::new(32., 10., 14.),
+        yaw: 90f32.to_radians(),
+        pitch: 0.,
+        fov_y: 45f32.to_radians(),
+    };
+    let shown = vk::Rect2D {
+        offset: vk::Offset2D { x: 310, y: 85 },
+        extent: vk::Extent2D {
+            width: 1300,
+            height: 810,
+        },
+    };
+    let drag = |e: &mut Editor, a, b, mods| -> Result<()> {
+        e.move_pointer(a);
+        e.press_selection(&s, None, &cam, shown, mods)?;
+        assert!(e.marquee.is_some());
+        e.move_pointer(b);
+        e.release_selection(&s, None)
+    };
+    let [a, b, c] = ["first", "second", "third"].map(|id| s.id(id).unwrap());
+    drag(&mut e, [314., 90.], [1800., 1000.], Mods::empty())?;
+    assert_eq!(e.selection_ids(), [a, b, c]);
+    // Thin horizontal strip crosses pillars. No complete part fits inside it.
+    drag(&mut e, [310., 490.], [1600., 494.], Mods::empty())?;
+    assert!(e.selection_ids().is_empty());
+    drag(&mut e, [1600., 494.], [310., 490.], Mods::empty())?;
+    assert_eq!(e.selection_ids(), [a, b, c]);
+    drag(&mut e, [1050., 494.], [865., 490.], Mods::CONTROL)?;
+    assert_eq!(e.selection_ids(), [a, c]);
+    e.move_pointer([320., 88.]);
+    e.press_selection(&s, None, &cam, shown, Mods::empty())?;
+    e.move_pointer([920., 860.]);
+    assert!(e.cancel_drag());
+    e.release_selection(&s, None)?;
+    assert_eq!(e.selection_ids(), [a, c]);
+    Ok(())
+}
+
+#[test]
+fn named_group_precise_moves_and_reparent_from_the_prompt() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &project.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1750,
+            height: 990,
+        },
+        1.,
+    );
+    let ids = ["first", "second"].map(|id| s.id(id).unwrap());
+    let at = |s: &Scene, name: &str| s.stage().placed(s.stage().row(name).unwrap()).at;
+    ex(&mut e, &mut s, "select first, second")?;
+    assert_eq!(e.selection_ids(), ids);
+    ex(&mut e, &mut s, "move 0.25 0.125 -2")?;
+    assert_eq!(at(&s, "second"), [32.25, 8.125, 30.]);
+    ex(&mut e, &mut s, "group West gates")?;
+    let parent = e.selected_id().unwrap();
+    assert_eq!(
+        s.stage().entities()[s.row_of(parent).unwrap()].name,
+        "West gates"
+    );
+    let center = glam::DVec3::from(s.stage().placed(s.row_of(parent).unwrap()).at);
+    ex(&mut e, &mut s, "rotate y 90")?;
+    ex(&mut e, &mut s, "scale 0.5")?;
+    let expected = center
+        + glam::DQuat::from_rotation_y(std::f64::consts::FRAC_PI_2)
+            * (glam::DVec3::new(32.25, 8.125, 30.) - center)
+            * 0.5;
+    assert!(expected.abs_diff_eq(at(&s, "second").into(), 1e-5));
+    send(&mut e, &mut s, KeyG, None, Mods::SHIFT | Mods::CONTROL)?;
+    assert_eq!(e.selection_ids(), ids);
+    ex(&mut e, &mut s, "parent third")?;
+    assert!(expected.abs_diff_eq(at(&s, "second").into(), 1e-5));
+    for id in ids {
+        assert_eq!(
+            s.stage().entities()[s.row_of(id).unwrap()]
+                .parent
+                .as_ref()
+                .unwrap()
+                .0,
+            "third"
+        );
+    }
+    ex(&mut e, &mut s, "undo")?;
+    assert_eq!(e.selection_ids(), ids);
+    ex(&mut e, &mut s, "undo")?;
+    assert_eq!(e.selected_id(), Some(parent));
+    Ok(())
+}

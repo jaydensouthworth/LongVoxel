@@ -1,5 +1,6 @@
 //! The window editor. Authored edits go through the same scene and undo
 //! history as the viewport. Docks occupy window pixels outside the view.
+mod arrange;
 mod brush;
 mod chrome;
 mod command;
@@ -110,6 +111,7 @@ struct State {
     focus: Focus,
     hover: Option<Action>,
     tree: tree::Tree,
+    row_drag: Option<arrange::RowDrag>,
     inspector: inspector::Inspector,
     world: Option<world::World>,
     gallery: gallery::Gallery,
@@ -279,6 +281,7 @@ impl Editor {
                 && !self.importing()
                 && !self.dock_text_input()
                 && self.drag.is_none()
+                && self.marquee.is_none()
                 && !self.drawing_slab()
                 && !self.releasing_drag,
             "Finish the current edit before Play"
@@ -292,10 +295,12 @@ impl Editor {
             && !self.graphics_open()
             && !self.dock_text_input()
             && self.drag.is_none()
+            && self.marquee.is_none()
             && !self.releasing_drag
             && !self.rebuilding()
             && !self.drawing_slab()
             && self.studio.state.resize.is_none()
+            && self.studio.state.row_drag.is_none()
             && !self.importing()
             && self.browser.is_none()
             && self.pointer_over_viewport()
@@ -374,7 +379,7 @@ impl Editor {
                 chrome::tools(ui, state, tool, brush)
             });
             docks[2].paint(layout.tree, s, fonts, hover, |ui| {
-                tree::draw(ui, state, scene, selected)
+                tree::draw(ui, state, scene, selected, &self.group)
             });
             docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
                 if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none()) {
@@ -382,7 +387,7 @@ impl Editor {
                 } else if let Some(panel) = &state.world {
                     world::draw(ui, state, scene, panel)
                 } else {
-                    inspector::draw(ui, state, scene, selected)
+                    inspector::draw(ui, state, scene, selected, self.group.len())
                 }
             });
             docks[4].paint(layout.assets, s, fonts, hover, |ui| {
@@ -397,7 +402,7 @@ impl Editor {
                 }
             });
             docks[5].paint(layout.status, s, fonts, hover, |ui| {
-                chrome::status(ui, state, scene, self.notice.as_deref())
+                chrome::status(ui, state, scene, self.notice.as_deref(), &self.group)
             });
             self.studio.stamp = Some(stamp);
             state.dirty = false;
