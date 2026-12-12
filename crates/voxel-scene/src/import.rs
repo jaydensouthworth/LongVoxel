@@ -3,6 +3,8 @@ mod dependencies;
 mod managed;
 mod media;
 mod obj;
+mod watch;
+pub use watch::{ImportCatalog, ImportCheck, ImportFile, ImportScanner};
 pub use dependencies::{ImportInput, ImportSource, ModelUsers};
 pub use managed::{ImportedModel, ModelImport, PreparedImport};
 pub use media::{ImportedMedia, MediaImport, MediaKind, PreparedMedia};

@@ -33,7 +33,7 @@ pub(super) fn is_recipe(path: &Path) -> bool {
         .is_some_and(|s| s.ends_with(".import.ron"))
 }
 
-fn fingerprint(path: &Path) -> Result<u64> {
+pub(super) fn fingerprint(path: &Path) -> Result<u64> {
     let mut input = File::open(path)?;
     let mut buffer = [0; 64 * 1024];
     let mut hash = KeyHasher::new();
