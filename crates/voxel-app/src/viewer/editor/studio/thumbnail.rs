@@ -37,6 +37,10 @@ impl Thumbnail {
         Self::render(scene, scene.bake_model(name).ok()?)
     }
 
+    pub fn rig(scene: &Scene, name: &str) -> Option<Self> {
+        let actor = scene.new_actor(name).ok()?;
+        Self::render(scene, scene.bake_rig_pose(&actor, 0., 8 << 20).ok()?)
+    }
     pub fn template(scene: &Scene, name: &str) -> Option<Self> {
         Self::render(scene, scene.bake_template(name, 8 << 20).ok()??)
     }

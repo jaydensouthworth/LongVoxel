@@ -55,6 +55,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("import", "Import VOX, OBJ, GLB or WAV", "i"),
     ("mesh ", "Place a mesh actor", ""),
+    ("rig ", "Place an animated voxel character", ""),
+    ("formation ", "Place a group of voxel characters", ""),
     ("sound ", "Place a spatial sound", ""),
     (
         "listen ",
@@ -296,14 +298,20 @@ impl Line {
                     }
                 }
             }
-            "place" | "prefab" | "mesh" | "sound" => {
+            "place" | "prefab" | "mesh" | "sound" | "rig" | "formation" => {
                 for (kind, label) in [
                     ("model", "Voxel model"),
                     ("template", "Linked prefab"),
                     ("mesh", "Mesh actor"),
+                    ("rig", "Voxel rig"),
                     ("sound", "Spatial sound"),
                 ] {
-                    if head != "place" && head != if kind == "template" { "prefab" } else { kind } {
+                    let filter = match head {
+                        "prefab" => "template",
+                        "formation" => "rig",
+                        _ => head,
+                    };
+                    if filter != "place" && filter != kind {
                         continue;
                     }
                     for (key, _) in scene.defs(kind) {

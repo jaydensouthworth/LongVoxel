@@ -122,9 +122,13 @@ impl Placement {
 
 impl Palette {
     pub(in crate::viewer::editor) fn placing(&self) -> bool {
-        self.import.is_none() && (self.chosen.is_some() || self.media.is_some())
+        self.import.is_none()
+            && (self.chosen.is_some() || self.media.is_some() || self.rig.is_some())
     }
     pub(in crate::viewer::editor) fn model(&self) -> Option<(&str, PrefabGrid)> {
+        if let Some(rig) = self.rig.as_ref() {
+            return Some((rig.name(), rig.preview.grid()));
+        }
         self.chosen
             .as_ref()
             .map(|(name, grid)| (name.as_str(), *grid))
@@ -262,7 +266,9 @@ impl super::Editor {
                 .size
                 .into_iter()
                 .try_fold(1usize, |a, n| a.checked_mul(n as usize))?;
-            let volume = if len <= PREVIEW_LIMIT && grid.size.into_iter().all(|n| n <= 2048) {
+            let volume = if let Some(rig) = p.rig.as_ref() {
+                Volume::new(&rig.preview, |id| scene.materials().albedo(id))
+            } else if len <= PREVIEW_LIMIT && grid.size.into_iter().all(|n| n <= 2048) {
                 let model = if p.linked() {
                     scene.bake_template(name, PREVIEW_LIMIT).ok().flatten()
                 } else {

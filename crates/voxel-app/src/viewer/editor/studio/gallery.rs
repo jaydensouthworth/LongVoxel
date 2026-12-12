@@ -14,6 +14,7 @@ pub(super) enum Filter {
     All,
     Models,
     Prefabs,
+    Rigs,
     Meshes,
     Sounds,
     Materials,
@@ -31,6 +32,7 @@ impl Filter {
             Self::All => "all",
             Self::Models => "models",
             Self::Prefabs => "prefabs",
+            Self::Rigs => "rigs",
             Self::Meshes => "meshes",
             Self::Sounds => "sounds",
             Self::Materials => "materials",
@@ -53,6 +55,7 @@ pub(super) struct Gallery {
     material_version: u64,
     thumbs: HashMap<String, Option<Thumbnail>>,
     templates: HashMap<String, Option<Thumbnail>>,
+    rigs: HashMap<String, Option<Thumbnail>>,
     pub media: super::media::Library,
     set: Option<(String, Vec<(String, voxel_engine::source::PrefabGrid)>)>,
 }
@@ -82,6 +85,7 @@ impl Gallery {
         self.revision = None;
         self.thumbs.clear();
         self.templates.clear();
+        self.rigs.clear();
         self.media.clear();
     }
     pub fn in_set(&self) -> bool {
@@ -126,6 +130,7 @@ impl Gallery {
                 }
             } else {
                 for (kind, name) in [
+                    (Filter::Rigs, "rig"),
                     (Filter::Models, "model"),
                     (Filter::Prefabs, "template"),
                     (Filter::Meshes, "mesh"),
@@ -169,9 +174,10 @@ impl Gallery {
             return;
         }
         self.media.shrink(cols * self.rows);
-        if self.thumbs.len() + self.templates.len() > 128 {
+        if self.thumbs.len() + self.templates.len() + self.rigs.len() > 128 {
             self.thumbs.clear();
             self.templates.clear();
+            self.rigs.clear();
         }
         for (kind, name) in self
             .items
@@ -189,6 +195,8 @@ impl Gallery {
                     Thumbnail::new(scene, name)
                 };
                 self.thumbs.insert(name.clone(), thumb);
+            } else if *kind == Filter::Rigs && !self.rigs.contains_key(name) {
+                self.rigs.insert(name.clone(), Thumbnail::rig(scene, name));
             } else if let Some(kind) = kind.media() {
                 self.media.request(scene, kind, name);
             } else if *kind == Filter::Prefabs && !self.templates.contains_key(name) {
@@ -276,10 +284,14 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
             (Filter::Models, 66.),
             (Filter::Prefabs, 78.),
             (Filter::Materials, 93.),
+            (Filter::Rigs, 49.),
             (Filter::Meshes, 68.),
             (Filter::Sounds, 68.),
         ] {
-            if filter.media().is_some() && w - x < width + 119. {
+            if filter == Filter::Rigs && scene.defs("rig").next().is_none() {
+                continue;
+            }
+            if (filter.media().is_some() || filter == Filter::Rigs) && w - x < width + 119. {
                 continue;
             }
             let active = filter == gallery.filter;
@@ -433,6 +445,14 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
                 } else {
                     ui.icon(Icon::Cube, cx, cy, 24., MUTED);
                 }
+            }
+            Filter::Rigs => {
+                if let Some(Some(t)) = gallery.rigs.get(key) {
+                    t.draw(ui, cx, cy, height);
+                } else {
+                    ui.icon(Icon::Walker, cx, cy, 24., MUTED);
+                }
+                ui.icon(Icon::Walker, x + 14., y + 13., 14., PURPLE);
             }
             Filter::Prefabs => {
                 if let Some(Some(t)) = gallery.templates.get(key) {

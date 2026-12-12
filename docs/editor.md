@@ -65,6 +65,23 @@ with the definition kind and a function that builds initial component
 fields from the chosen asset. The component reader still validates saved
 values.
 
+## Placing characters
+
+In `walker`, drag **worker** from **Assets → rigs** onto a surface or
+type `:rig worker`. **L** cycles animation clips and **G** switches
+between one character and a 4 × 4 group. `:formation worker` opens
+group placement directly. **R** turns by a quarter turn, **Y** accepts
+an angle in degrees, **S** cycles snapping and **T** repeats placement.
+Click to commit one undoable entity. Drop on a hierarchy row to parent it
+at that row's local origin. Rig instances require unit scale.
+
+The preview samples the starting pose. A formation preview shows its
+intended spacing on a plane. With **follow terrain** enabled, the engine
+checks real ground and moves obstructed slots to clear ground when placed.
+**H** switches between terrain following and the authored plane. A world
+without a height source starts on the plane. Adjust rank and file counts,
+spacing and speed in the inspector.
+
 ## Animation timeline
 
 Open `voxel --edit --scene walker`, type `:select worker`, then press **F8**

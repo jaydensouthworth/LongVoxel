@@ -1,6 +1,7 @@
 //! Scene model palette and a true-voxel surface preview. A click authors one entity.
 mod import;
 mod media;
+mod rig;
 pub(super) use media::Media;
 mod placement;
 pub(super) use placement::{rotation, Placement, Snap};
@@ -48,8 +49,9 @@ pub(super) struct Palette {
     chosen: Option<(String, PrefabGrid)>,
     template: bool,
     pub(super) media: Option<Media>,
+    pub(super) rig: Option<rig::RigAsset>,
     pub(super) placement: Placement,
-    ghost: Option<(u64, Option<voxel_engine::ghost::Volume>)>,
+    pub(super) ghost: Option<(u64, Option<voxel_engine::ghost::Volume>)>,
     revision: Option<std::path::PathBuf>,
     layers: Vec<String>,
     layer: usize,
@@ -96,6 +98,7 @@ impl Palette {
             chosen: None,
             template: false,
             media: None,
+            rig: None,
             placement: Placement::default(),
             ghost: None,
             revision: None,
@@ -269,7 +272,8 @@ impl Palette {
         if let Some(media)=&self.media {
             return Ok(self.placement.on_box(media.bounds, voxel,point,dir,hit))
         }
-        Ok(self.placement.on_surface(self.chosen.as_ref().unwrap().1,voxel,point,dir,hit))
+        let (_,grid)=self.model().context("Choose an asset")?;
+        Ok(self.placement.on_surface(grid,voxel,point,dir,hit))
     }
 }
 
@@ -568,28 +572,56 @@ impl Editor {
     ) -> Result<()> {
         let p = self.palette.as_ref().context("Choose a model")?;
         let settings = p.placement;
-        let model = p.media.as_ref().map(|m|&m.name).or_else(||p.chosen.as_ref().map(|(key,_)|key)).context("Choose an asset")?;
-        let transform = Transform { at: at.into(), rot: rotation(settings.angles), scale: settings.scale };
-        let (change, id) = if let Some(media)=&p.media {
-            ensure!(scene.media_file(media.kind,model)?==media.file, "Asset changed. Choose it again");
-            let text = IdText::mint();
-            let mut record = media.apply(Record::new(&text.0, model).with(&transform)?)?;
-            record.parent = parent.map(|id| scene.id_text(id).cloned().context("Missing parent")).transpose()?;
-            (Change::Add(record),text.id()?)
-        } else if p.template {
-            scene.instantiate(model, parent, transform)?
+        let transform = Transform {
+            at: at.into(),
+            rot: rotation(settings.angles),
+            scale: settings.scale,
+        };
+        let (change, id) = if p.template {
+            scene.instantiate(p.model().context("Choose a prefab")?.0, parent, transform)?
         } else {
-            let (layer, define) = match p.layers.get(p.layer) {
-                Some(layer) => (layer.clone(), None),
-                None => {
-                    let (name, change) = placement_layer(scene)?;
-                    (name, Some(change))
-                }
-            };
             let text = IdText::mint();
-            let mut record = Record::new(&text.0, model).with(&transform)?
-                .with(&Placed { model: model.clone(), layer })?;
-            record.parent = parent.map(|id| scene.id_text(id).cloned().context("Missing parent")).transpose()?;
+            let base = |name: &str| Record::new(&text.0, name).with(&transform);
+            let mut define = None;
+            let mut record = if let Some(rig) = &p.rig {
+                ensure!(settings.scale == 1., "Rig placement needs unit scale");
+                if let Some(id) = parent {
+                    let row = scene.row_of(id).context("Missing parent")?;
+                    ensure!(
+                        (scene.stage().placed(row).scale - 1.).abs() < 1e-6,
+                        "Rig parent needs unit scale"
+                    );
+                }
+                let name = if rig.group.is_some() {
+                    format!("{} formation", rig.name())
+                } else {
+                    rig.name().to_owned()
+                };
+                rig.apply(base(&name)?)?
+            } else if let Some(media) = &p.media {
+                ensure!(
+                    scene.media_file(media.kind, &media.name)? == media.file,
+                    "Asset changed. Choose it again"
+                );
+                media.apply(base(&media.name)?)?
+            } else {
+                let model = p.model().context("Choose a model")?.0;
+                let layer = match p.layers.get(p.layer) {
+                    Some(layer) => layer.clone(),
+                    None => {
+                        let (name, change) = placement_layer(scene)?;
+                        define = Some(change);
+                        name
+                    }
+                };
+                base(model)?.with(&Placed {
+                    model: model.to_owned(),
+                    layer,
+                })?
+            };
+            record.parent = parent
+                .map(|id| scene.id_text(id).cloned().context("Missing parent"))
+                .transpose()?;
             let add = Change::Add(record);
             let change = match define {
                 Some(layer) => Change::Group(vec![layer, add]),
@@ -604,7 +636,9 @@ impl Editor {
                 p.layers = layers;
                 // A placement changed the scene revision, but not its
                 // source model or palette. Keep the prepared preview.
-                if let Some((version, _)) = &mut p.ghost { *version = scene.inspection_revision(); }
+                if let Some((version, _)) = &mut p.ghost {
+                    *version = scene.inspection_revision();
+                }
                 p.clear_query();
             }
             self.status(Some("Click to place another   Esc  Finish".into()));

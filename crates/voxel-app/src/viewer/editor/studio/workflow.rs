@@ -1665,3 +1665,52 @@ fn author_a_formation_from_an_existing_rig_edit_two_axis_controls_and_undo() -> 
     assert!(s.typed::<Formation>(id).is_none());
     Ok(())
 }
+
+#[test]
+fn place_an_animated_character_or_grounded_company_from_one_asset() -> Result<()> {
+    use voxel_scene::{animation::Animated, crowd::Formation};
+    let (mut e, mut s, mut cam) = actor_dock("walker", "worker")?;
+    cam.pos = [44., 18., 47.].into();
+    cam.pitch = -0.52;
+    let view = e.viewport(
+        1760,
+        1050,
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+    );
+    keys(&mut e, &mut s, &[F8, KeyA, Slash])?;
+    enter(&mut e, &mut s, "worker")?;
+    assert_eq!(e.studio.state.gallery.get().unwrap().0, Filter::Rigs);
+    keys(&mut e, &mut s, &[Enter])?;
+    e.cursor = Some([800., 550.]);
+    e.update_scale(1.);
+    e.update_asset_preview(&s, None, &cam, view)?;
+    assert_eq!(e.palette.as_ref().unwrap().bounds().unwrap().lo[1], 8.);
+    assert!(e.placement_ghost(&s, cam.pos).is_some());
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    let first = e.selected_id().unwrap();
+    assert_eq!(s.typed::<Animated>(first).unwrap().clip, "march");
+    assert_eq!(s.typed::<Transform>(first).unwrap().at[1], 8.);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!(s.row_of(first).is_none());
+    ex(&mut e, &mut s, "rig worker")?;
+    keys(&mut e, &mut s, &[KeyG, KeyR, KeyH, KeyH])?;
+    e.update_scale(1.);
+    e.update_asset_preview(&s, None, &cam, view)?;
+    assert!(e.placement_ghost(&s, cam.pos).is_some());
+    let group = e.palette.as_ref().unwrap().bounds().unwrap();
+    assert!(group.hi[0] - group.lo[0] > 4.5 && group.hi[2] - group.lo[2] > 5.4);
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    let second = e.selected_id().unwrap();
+    assert!(s.typed::<Formation>(second).unwrap().grounded);
+    assert_eq!(s.typed::<Transform>(second).unwrap().at[1], 8.);
+    assert_eq!(s.crowd()?.len(), 16);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!(s.crowd()?.is_empty());
+    ex(&mut e, &mut s, "formation worker")?;
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(s.stack().dirty().is_empty());
+    Ok(())
+}

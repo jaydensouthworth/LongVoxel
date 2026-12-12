@@ -420,6 +420,7 @@ impl Editor {
                 m.action("All assets", "", A::Filter(Filter::All));
                 m.action("Models", "", A::Filter(Filter::Models));
                 m.action("Prefabs", "", A::Filter(Filter::Prefabs));
+                m.action("Rigs", "", A::Filter(Filter::Rigs));
                 m.action("Meshes", "", A::Filter(Filter::Meshes));
                 m.action("Sounds", "", A::Filter(Filter::Sounds));
                 m.action("Materials", "", A::Filter(Filter::Materials));

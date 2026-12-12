@@ -317,6 +317,13 @@ impl Editor {
                     "Place {name}    Click a surface    Esc  Cancel"
                 )));
             }
+            Filter::Rigs => {
+                self.dock_rig(scene, &name, false)?;
+                self.focus_dock(Focus::Viewport);
+                self.status(Some(format!(
+                    "Place {name}    G  formation    L  clip    Esc  cancel"
+                )));
+            }
             Filter::Meshes | Filter::Sounds => {
                 let kind = kind.media().unwrap();
                 let media = self.studio.state.gallery.media.choice(scene, kind, &name)?;
@@ -686,12 +693,13 @@ impl Editor {
                 self.listen(scene, arg)?;
                 return Ok(Request::Handled);
             }
-            "place" | "prefab" | "mesh" | "sound" => {
+            "place" | "prefab" | "mesh" | "sound" | "rig" | "formation" => {
                 self.studio.state.timeline = None;
                 let g = &mut self.studio.state.gallery;
                 g.query.clear();
                 g.filter(match head {
                     "prefab" => Filter::Prefabs,
+                    "rig" | "formation" => Filter::Rigs,
                     "mesh" => Filter::Meshes,
                     "sound" => Filter::Sounds,
                     _ => Filter::All,
@@ -704,7 +712,15 @@ impl Editor {
                     }
                 }
                 ensure!(g.find(arg), "No placeable asset named {arg}");
-                self.open_dock_asset(scene)?;
+                if head == "formation" {
+                    self.dock_rig(scene, arg, true)?;
+                    self.focus_dock(Focus::Viewport);
+                    self.status(Some(format!(
+                        "Place {arg} formation    G  single    L  clip    Esc  cancel"
+                    )));
+                } else {
+                    self.open_dock_asset(scene)?;
+                }
                 return Ok(Request::Handled);
             }
             "parent" => {

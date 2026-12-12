@@ -74,6 +74,8 @@ impl Field {
 pub(super) enum Control {
     Step(Field, i8),
     Repeat,
+    Group,
+    Ground,
     Snap,
     Layer(isize),
     Cancel,
@@ -110,7 +112,30 @@ impl Editor {
                 self.cancel_assets();
             }
             Control::Step(f, by) => f.step(&mut p.placement, by, scene.frame().voxel_m)?,
-            Control::Layer(by) => p.cycle_layer(by),
+            Control::Layer(by) => {
+                if let Some(rig) = &mut p.rig {
+                    rig.cycle(scene, by)?;
+                    p.ghost = None;
+                } else {
+                    p.cycle_layer(by);
+                }
+            }
+            Control::Group => p.switch_group(scene)?,
+            Control::Ground => {
+                let f = p
+                    .rig
+                    .as_mut()
+                    .and_then(|r| r.group.as_mut())
+                    .context("Choose a formation")?;
+                ensure!(
+                    f.grounded || scene.terrain()?.is_some(),
+                    "This world has no terrain height source"
+                );
+                f.grounded = !f.grounded;
+                if f.grounded {
+                    p.placement.lift = 0.;
+                }
+            }
             Control::Snap => {
                 p.placement.snap = match p.placement.snap {
                     Snap::Voxel => Snap::Metre,
@@ -134,7 +159,18 @@ impl Editor {
             return None;
         }
         use KeyCode::*;
+        let rig = self.palette.as_ref()?.rig.as_ref();
         Some(Action::Placement(match key {
+            KeyG if rig.is_some() => Control::Group,
+            KeyH if rig.is_some_and(|r| r.group.is_some()) => Control::Ground,
+            BracketLeft | BracketRight if rig.is_some() => {
+                return Some(Action::Focus(Focus::Viewport))
+            }
+            PageUp | PageDown
+                if rig.is_some_and(|r| r.group.as_ref().is_some_and(|f| f.grounded)) =>
+            {
+                return Some(Action::Focus(Focus::Viewport))
+            }
             KeyR => Control::Step(Yaw, if mods.shift_key() { -6 } else { 6 }),
             KeyY => return Some(Action::Prompt(Prompt::Placement(Yaw))),
             KeyT => Control::Repeat,
@@ -251,7 +287,17 @@ fn button(ui: &mut Ui, x: f32, y: f32, w: f32, text: &str, op: Control, active: 
 }
 
 pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
-    let (name, icon, description) = if let Some(media) = &p.media {
+    let (name, icon, description) = if let Some(rig) = &p.rig {
+        (
+            rig.name(),
+            Icon::Walker,
+            if let Some(f) = &rig.group {
+                format!("{} x {}   formation", f.size[0], f.size[1])
+            } else {
+                "Animated voxel character".into()
+            },
+        )
+    } else if let Some(media) = &p.media {
         let icon = match media.kind {
             voxel_scene::import::MediaKind::Sound => Icon::Sound,
             voxel_scene::import::MediaKind::Mesh => Icon::Walker,
@@ -283,7 +329,19 @@ pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
     button(ui, w - 83., 137., 69., "reset", Control::Reset, false);
     let by = if ui.h < 550. { 29. } else { 34. };
     let field_x = 91.;
-    for (i, f) in FIELDS.iter().copied().enumerate() {
+    let ground = p
+        .rig
+        .as_ref()
+        .and_then(|r| r.group.as_ref())
+        .is_some_and(|f| f.grounded);
+    let fields: &[Field] = if ground {
+        &[Yaw]
+    } else if p.rig.is_some() {
+        &[Yaw, Lift]
+    } else {
+        &FIELDS
+    };
+    for (i, f) in fields.iter().copied().enumerate() {
         let cy = 173. + by * i as f32;
         let prompt = Prompt::Placement(f);
         let room = w - field_x - 80.;
@@ -320,7 +378,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
             );
         }
     }
-    let mut y = 178. + by * 5.;
+    let mut y = 178. + by * fields.len() as f32;
     ui.label(15., y, 70., Mono, 15., "Snap", TEXT);
     let name = match p.placement.snap {
         Snap::Free => "free".into(),
@@ -341,6 +399,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
         let title = match p.media.as_ref().map(|m| m.kind) {
             Some(voxel_scene::import::MediaKind::Sound) => "Sound",
             Some(voxel_scene::import::MediaKind::Mesh) => "Clip",
+            None if p.rig.is_some() => "Clip",
             None => "Layer",
         };
         ui.label(15., y, 70., Mono, 15., title, TEXT);
@@ -352,11 +411,45 @@ pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
             p.media
                 .as_ref()
                 .map(|m| m.setting())
+                .or_else(|| p.rig.as_ref().map(|r| r.clip()))
                 .unwrap_or_else(|| p.layer().unwrap_or("+ placements")),
             Control::Layer(1),
             false,
         );
         y += by;
+    }
+    if let Some(rig) = &p.rig {
+        let group = rig.group.is_some();
+        button(
+            ui,
+            15.,
+            y,
+            w - 30.,
+            if group {
+                "[x] formation   g"
+            } else {
+                "[ ] formation   g"
+            },
+            Control::Group,
+            group,
+        );
+        y += by;
+        if group {
+            button(
+                ui,
+                15.,
+                y,
+                w - 30.,
+                if ground {
+                    "[x] follow terrain   h"
+                } else {
+                    "[ ] follow terrain   h"
+                },
+                Control::Ground,
+                ground,
+            );
+            y += by;
+        }
     }
     button(
         ui,
@@ -374,8 +467,16 @@ pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
     y += by + 10.;
     for row in [
         "r  turn 90°    y  yaw",
-        "[ ]  scale     s  snap",
-        "PgUp/Dn  offset",
+        if p.rig.is_some() {
+            "l  clip        s  snap"
+        } else {
+            "[ ]  scale     s  snap"
+        },
+        if ground {
+            "Surface routes follow terrain"
+        } else {
+            "PgUp/Dn  offset"
+        },
         "Esc  finish",
     ] {
         ui.label(15., y, w - 29., Mono, 14., row, MUTED);
