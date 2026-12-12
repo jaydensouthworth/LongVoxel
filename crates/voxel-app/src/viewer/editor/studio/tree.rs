@@ -50,7 +50,11 @@ impl Tree {
         let page = (((height - TOP - 30.) / STEP).floor() as usize).max(1);
         let selected_changed = self.selected != selected;
         let resize = page != self.page;
-        if selected_changed {
+        // A reparent or undo can move the same selection beneath a folded branch.
+        let moved = self
+            .revision
+            .is_some_and(|r| r != scene.inspection_revision());
+        if selected_changed || moved {
             if let Some(r) = selected.and_then(|id| scene.row_of(id)) {
                 self.reveal(stage, r);
             }
@@ -92,7 +96,7 @@ impl Tree {
             self.revision = Some(scene.inspection_revision());
         }
         self.page = page;
-        if selected_changed || resize {
+        if selected_changed || resize || moved {
             if let Some(i) = self.index(scene) {
                 self.offset = self.offset.clamp((i + 1).saturating_sub(page), i);
             }

@@ -249,8 +249,19 @@ impl Editor {
             .cloned()
             .context("No asset selected")?;
         match kind {
-            Filter::Models => {
-                self.dock_asset(scene, &name)?;
+            Filter::Models | Filter::Prefabs => {
+                if kind == Filter::Prefabs {
+                    self.dock_template(scene, &name)?;
+                } else {
+                    self.dock_asset(scene, &name)?;
+                    if let Some(members) = self.dock_members() {
+                        self.cancel_assets();
+                        self.focus_dock(Focus::Assets);
+                        self.studio.state.gallery.members(name, members);
+                        self.status(Some("Choose a model    Backspace  Up".into()));
+                        return Ok(());
+                    }
+                }
                 self.focus_dock(Focus::Viewport);
                 self.status(Some(format!(
                     "Place {name}    Click a surface    Esc  Cancel"
@@ -428,12 +439,22 @@ impl Editor {
                 return Ok(Request::Handled);
             }
             "find" | "select" => Action::Entity(scene.id(arg).context("Unknown entity ID")?),
-            "place" => {
+            "place" | "prefab" => {
                 let g = &mut self.studio.state.gallery;
                 g.query.clear();
-                g.filter(Filter::Models);
+                g.filter(if head == "prefab" {
+                    Filter::Prefabs
+                } else {
+                    Filter::All
+                });
                 g.update(scene, 0., 0.);
-                ensure!(g.find(arg), "No model named {arg}");
+                if !g.find(arg) && head == "place" {
+                    if let Some((prefix, _)) = arg.rsplit_once('/') {
+                        g.members(prefix.into(), scene.placement_models(prefix)?);
+                        g.update(scene, 0., 0.);
+                    }
+                }
+                ensure!(g.find(arg), "No placeable asset named {arg}");
                 self.open_dock_asset(scene)?;
                 return Ok(Request::Handled);
             }
@@ -569,6 +590,13 @@ impl Editor {
             Space if shift => Action::Solo,
             Escape if self.palette.is_some() || self.brush.is_some() || self.browser.is_some() => {
                 return Ok(None)
+            }
+            Backspace | Escape
+                if focus == Focus::Assets
+                    && self.studio.state.gallery.in_set()
+                    && self.studio.state.gallery.query.is_empty() =>
+            {
+                Action::Filter(Filter::Models)
             }
             Escape => {
                 self.stop_piloting();

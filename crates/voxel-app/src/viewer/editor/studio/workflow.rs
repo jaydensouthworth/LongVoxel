@@ -145,3 +145,65 @@ fn import_filter_place_inspect_reparent_undo_save_reopen_and_play() -> Result<()
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn linked_asset_preview_matches_placed_members_and_history() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &project.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    let extent = vk::Extent2D {
+        width: 1760,
+        height: 1050,
+    };
+    e.layout_docks(extent, 1.);
+    let view = e.viewport(1760, 1050, extent);
+    let cam = Camera {
+        pos: [15., 14., 20.].into(),
+        yaw: 0.,
+        pitch: -1.3,
+        fov_y: 60f32.to_radians(),
+    };
+    ex(&mut e, &mut s, "find second")?;
+    let before = e.selected_id().unwrap();
+    keys(&mut e, &mut s, &[KeyA, Slash])?;
+    enter(&mut e, &mut s, "blue-gate")?;
+    keys(&mut e, &mut s, &[Enter])?;
+    e.cursor = Some([795., 597.]);
+    e.update_scale(1.);
+    e.update_asset_preview(&s, None, &cam, view)?;
+    let ghost = e.palette.as_ref().unwrap().bounds().unwrap();
+    assert_eq!(ghost.lo[1], 8.);
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    let root = e.selected_id().unwrap();
+    assert_ne!(root, before);
+    let key = s.id_text(root).unwrap().0.clone();
+    let mut bounds: Option<voxel_scene::Bounds> = None;
+    let mut placed = 0;
+    for (row, _) in s.stage().entities().iter().enumerate() {
+        if s.stage()
+            .template_member(row)
+            .is_some_and(|m| m.instance.0 == key)
+        {
+            if let Some(b) = s.placed_bounds(s.stage().id(row))? {
+                placed += 1;
+                bounds = Some(bounds.map_or(b, |old| old.with(b)));
+            }
+        }
+    }
+    assert!(placed >= 9);
+    assert_eq!(Some(ghost), bounds);
+    let light = s.id(&format!("{key}/lamp/light")).unwrap();
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    assert_eq!(e.selected_id(), Some(before));
+    assert!(s.row_of(light).is_none());
+    send(&mut e, &mut s, KeyY, None, Mods::CONTROL)?;
+    assert_eq!(e.selected_id(), Some(root));
+    assert!(s.row_of(light).is_some());
+    Ok(())
+}

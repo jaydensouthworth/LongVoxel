@@ -1,6 +1,7 @@
 //! Linked groups of entities. Source rows stay separate from authored
 //! scene rows. The composed stage owns the expanded rows and their bases,
 //! so a normal field edit needs neither file I/O nor a full recomposition.
+mod preview;
 use super::{prepare, Stack, Stage};
 use crate::{IdText, Layer, LayerRef, Part, Record, RefTo, Registry, Role, Scene};
 use anyhow::{bail, ensure, Context, Result};

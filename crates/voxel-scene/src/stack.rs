@@ -907,6 +907,41 @@ pub struct Stage {
 pub(crate) mod structural;
 
 impl Stage {
+    // Scene composition and linked previews use the same inheritance rules.
+    fn resolve_poses<'a>(&self, record: impl Fn(usize) -> &'a Record, parents: &[Option<usize>], file: impl Fn(usize) -> &'a Path)
+        -> Result<(Vec<WorldTransform>, Vec<bool>)> {
+        // Resolve each parent chain once. A second visit on the current
+        // chain identifies exactly the cycle, excluding any incoming tail.
+        let n = parents.len();
+        let mut placed: Vec<Option<WorldTransform>> = vec![None; n];
+        let mut in_use = vec![false; n];
+        let mut visiting = vec![false; n];
+        let mut chain = Vec::new();
+        for row in 0..n {
+            let mut next = Some(row);
+            while let Some(at) = next {
+                if placed[at].is_some() { break; }
+                if visiting[at] {
+                    let first = chain.iter().position(|&index| index == at).expect("visiting on this chain");
+                    let ring: &[usize] = &chain[first..];
+                    let said: Vec<String> = ring.iter().map(|&r| format!("\"{}\" ({})", record(r).id, file(r).display())).collect();
+                    bail!("the entities {} stand on one another in a ring: \"{}\" on \"{}\"", said.join(" and "), record(at).id, record(parents[at].unwrap()).id);
+                }
+                visiting[at] = true;
+                chain.push(at);
+                next = parents[at];
+            }
+            while let Some(at) = chain.pop() {
+                let own: Transform = self.part(record(at))?.unwrap_or_default();
+                let parent = parents[at];
+                placed[at] = Some(WorldTransform::of(parent.and_then(|p| placed[p].as_ref()), &own));
+                in_use[at] = !record(at).off && parent.is_none_or(|p| in_use[p]);
+                visiting[at] = false;
+            }
+        }
+        Ok((placed.into_iter().map(|at| at.expect("every row was reckoned")).collect(), in_use))
+    }
+
     fn hide(&mut self, kind: &str, name: &str, who: &str) {
         if self.defs.get_mut(kind).and_then(|t| t.remove(name)).is_none() {
             self.notes.push(Note(format!("{who}: hides {kind} \"{name}\", which nothing defines: dropped")));
@@ -1158,37 +1193,8 @@ impl Stage {
         for (row, &parent) in self.parents.iter().enumerate() {
             if let Some(parent) = parent { self.children.entry(self.ids[parent]).or_default().push(row); } else { self.roots.push(row); }
         }
-        // Resolve each parent chain once. A second visit on the current
-        // chain identifies exactly the cycle, excluding any incoming tail.
         let n = self.entities.len();
-        let mut placed: Vec<Option<WorldTransform>> = vec![None; n];
-        let mut in_use = vec![false; n];
-        let mut visiting = vec![false; n];
-        let mut chain = Vec::new();
-        for row in 0..n {
-            let mut next = Some(row);
-            while let Some(at) = next {
-                if placed[at].is_some() { break; }
-                if visiting[at] {
-                    let first = chain.iter().position(|&index| index == at).expect("visiting on this chain");
-                    let ring: &[usize] = &chain[first..];
-                    let said: Vec<String> = ring.iter().map(|&r| format!("\"{}\" ({})", self.entities[r].id, self.files[self.from[r]].display())).collect();
-                    bail!("the entities {} stand on one another in a ring: \"{}\" on \"{}\"", said.join(" and "), self.entities[at].id, self.entities[self.parents[at].unwrap()].id);
-                }
-                visiting[at] = true;
-                chain.push(at);
-                next = self.parents[at];
-            }
-            while let Some(at) = chain.pop() {
-                let own: Transform = self.part(&self.entities[at])?.unwrap_or_default();
-                let parent = self.parents[at];
-                placed[at] = Some(WorldTransform::of(parent.and_then(|p| placed[p].as_ref()), &own));
-                in_use[at] = !self.entities[at].off && parent.is_none_or(|p| in_use[p]);
-                visiting[at] = false;
-            }
-        }
-        self.placed = placed.into_iter().map(|at| at.expect("every row was reckoned")).collect();
-        self.in_use = in_use;
+        (self.placed, self.in_use) = self.resolve_poses(|r| &self.entities[r], &self.parents, |r| &self.files[self.from[r]])?;
 
         // How many of a kind there may be.
         for kind in reg.parts.values() {

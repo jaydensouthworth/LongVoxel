@@ -20,13 +20,30 @@ impl Thumbnail {
     pub fn new(scene: &Scene, name: &str) -> Option<Self> {
         let models = scene.placement_models(name).ok()?;
         let (member, grid) = models.first()?;
+        Self::member(scene, member, *grid)
+    }
+
+    pub fn member(
+        scene: &Scene,
+        name: &str,
+        grid: voxel_engine::source::PrefabGrid,
+    ) -> Option<Self> {
         let [sx, sy, sz] = grid.size.map(|n| n as usize);
         // Browsing a set or a large imported volume should never require
         // baking the entire set into an editor allocation.
         if sx.checked_mul(sy)?.checked_mul(sz)? > 8 << 20 {
             return None;
         }
-        let baked = scene.bake_model(member).ok()?;
+        Self::render(scene, scene.bake_model(name).ok()?)
+    }
+
+    pub fn template(scene: &Scene, name: &str) -> Option<Self> {
+        Self::render(scene, scene.bake_template(name, 8 << 20).ok()??)
+    }
+
+    fn render(scene: &Scene, baked: voxel_engine::place::VoxelModel) -> Option<Self> {
+        let grid = baked.grid();
+        let [sx, sy, _] = grid.size.map(|n| n as usize);
         let materials = baked.voxels();
         let size = Vec3::from_array(grid.size.map(|n| n as f32));
         let forward = Vec3::new(-0.76, -0.60, -1.).normalize();
@@ -106,6 +123,11 @@ mod tests {
             count += 1;
         }
         assert_eq!(count, 9);
+        let gate = Thumbnail::template(&scene, "gate").unwrap();
+        let blue = Thumbnail::template(&scene, "blue-gate").unwrap();
+        assert_ne!(gate.image, blue.image);
+        assert!(gate.image.iter().filter(|px| px[3] != 0).count() > 250);
+        assert!(scene.bake_template("gate", 100).is_err());
         Ok(())
     }
 }

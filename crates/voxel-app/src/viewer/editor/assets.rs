@@ -2,7 +2,7 @@
 mod import;
 pub(super) use import::Import;
 use super::{
-    area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, Selected, ACCENT, WIDTH,
+    area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, ACCENT, WIDTH,
 };
 use anyhow::{ensure, Context, Result};
 use ash::vk;
@@ -42,6 +42,7 @@ pub(super) struct Palette {
     pub(super) import: Option<Import>,
     members: Vec<(String, PrefabGrid)>,
     chosen: Option<(String, PrefabGrid)>,
+    template: bool,
     revision: Option<std::path::PathBuf>,
     layers: Vec<String>,
     layer: usize,
@@ -86,6 +87,7 @@ impl Palette {
             import: None,
             members: vec![],
             chosen: None,
+            template: false,
             revision: None,
             layers,
             layer,
@@ -290,18 +292,57 @@ impl Preview {
     }
 }
 
+fn placement_layer(scene: &Scene) -> Result<(String, Change)> {
+    let known = scene.stage().defs_of::<LayerDef>()?;
+    let mut name = "placements".to_owned();
+    for i in 2.. {
+        if !known.iter().any(|(n, _)| *n == name) { break; }
+        name = format!("placements-{i}");
+    }
+    let layer = LayerDef { is: LayerIs::Placed { models: vec![], by: PlacementBy::List } };
+    let change = Change::Define {
+        kind: LayerDef::NAME.into(), name: name.clone(), fields: Fields::of(&layer)?,
+    };
+    Ok((name, change))
+}
+
 impl Editor {
     pub(super) fn dock_asset(&mut self, scene: &Scene, name: &str) -> Result<()> {
         let mut p = Palette::open(scene)?;
-        let index = p.names.iter().position(|n| n == name).context("Missing model")?;
-        p.offset = index;
-        p.choose(scene, index)?;
+        if let Some(index) = p.names.iter().position(|n| n == name) {
+            p.offset = index;
+            p.choose(scene, index)?;
+        } else {
+            let base = name.rmatch_indices('/').map(|(i,_)| &name[..i])
+                .find(|base| p.names.iter().any(|n| n == base)).context("Missing model")?;
+            p.chosen = Some(scene.placement_models(base)?.into_iter()
+                .find(|(n,_)| n == name).context("Missing model member")?);
+        }
+        self.arm_palette(p);
+        Ok(())
+    }
+
+    pub(super) fn dock_members(&mut self) -> Option<Vec<(String, PrefabGrid)>> {
+        let palette = self.palette.as_mut()?;
+        (!palette.members.is_empty()).then(|| std::mem::take(&mut palette.members))
+    }
+
+    pub(super) fn dock_template(&mut self, scene: &Scene, name: &str) -> Result<()> {
+        let mut p = Palette::open(scene)?;
+        p.template = true;
+        p.chosen = Some((name.into(), scene.template_grid(name)?.unwrap_or(PrefabGrid {
+            size: [1; 3], block: scene.frame().block, pivot: [0.; 3]
+        })));
+        self.arm_palette(p);
+        Ok(())
+    }
+
+    fn arm_palette(&mut self, p: Palette) {
         self.cancel_drag();
         self.close_brush();
         self.browser = None;
         self.palette = Some(p);
         self.picture = None;
-        Ok(())
     }
 
     pub(super) fn importing(&self) -> bool {
@@ -309,8 +350,7 @@ impl Editor {
     }
 
     pub(super) fn dock_placing(&self) -> bool {
-        self.palette.as_ref().is_some_and(|p| p.import.is_some() || (p.chosen.is_some()
-            && !p.layers.is_empty() && !self.rebuilding()))
+        self.palette.as_ref().is_some_and(|p| p.import.is_some() || (p.chosen.is_some() && !self.rebuilding()))
     }
 
     pub(super) fn toggle_assets(&mut self, scene: &Scene) -> Result<()> {
@@ -487,28 +527,7 @@ impl Editor {
             let p = self.palette.as_mut().unwrap();
             if p.layers.is_empty() {
                 if (55.0..86.0).contains(&y) {
-                    let known = scene.stage().defs_of::<LayerDef>()?;
-                    let mut name = "placements".to_owned();
-                    for i in 2.. {
-                        if !known.iter().any(|(n, _)| *n == name) {
-                            break;
-                        }
-                        name = format!("placements-{i}");
-                    }
-                    let layer = LayerDef {
-                        is: LayerIs::Placed {
-                            models: vec![],
-                            by: PlacementBy::List,
-                        },
-                    };
-                    self.apply_edit(
-                        scene,
-                        Change::Define {
-                            kind: LayerDef::NAME.into(),
-                            name,
-                            fields: Fields::of(&layer)?,
-                        },
-                    )?;
+                    self.apply_edit(scene, placement_layer(scene)?.1)?;
                     let chosen = self.palette.as_ref().and_then(|p| p.chosen.clone());
                     self.refresh_asset_layers(scene)?;
                     let palette = self.palette.as_mut().unwrap();
@@ -548,38 +567,35 @@ impl Editor {
         if !view.holds(cursor) {
             return Ok(Some(false));
         }
-        if p.import.is_some() || p.layers.is_empty() { return Ok(Some(false)); }
+        if p.import.is_some() || (p.layers.is_empty() && !self.docked()) { return Ok(Some(false)); }
         let Some((model, _)) = &p.chosen else {
             return Ok(Some(false));
         };
         let Some(preview) = p.pose(scene, live, camera, view, cursor)? else {
             return Ok(Some(false));
         };
-        let name = model.clone();
-        let text = IdText::mint();
-        let record = Record::new(&text.0, &name)
-            .with(&Transform {
-                at: preview.at.into(),
-                ..Default::default()
-            })?
-            .with(&Placed {
-                model: name.clone(),
-                layer: p.layers[p.layer].clone(),
-            })?;
-        self.apply_edit(scene, Change::Add(record))?;
-        let id = scene.id(&text.0).context("new model has no scene ID")?;
-        let row = scene
-            .stage()
-            .row(&text.0)
-            .context("new model has no stage row")?;
-        self.selected = Some(Selected {
-            id,
-            name,
-            text: text.0,
-            bounds: Some(preview.bounds),
-            geometry: Some(super::Geometry::Placed),
-            transform: scene.stage().placed(row),
-        });
+        let transform = Transform { at: preview.at.into(), ..Default::default() };
+        let (change, id) = if p.template {
+            scene.instantiate(model, None, transform)?
+        } else {
+            let (layer, define) = match p.layers.get(p.layer) {
+                Some(layer) => (layer.clone(), None),
+                None => {
+                    let (name, change) = placement_layer(scene)?;
+                    (name, Some(change))
+                }
+            };
+            let text = IdText::mint();
+            let record = Record::new(&text.0, model).with(&transform)?
+                .with(&Placed { model: model.clone(), layer })?;
+            let add = Change::Add(record);
+            let change = match define {
+                Some(layer) => Change::Group(vec![layer, add]),
+                None => add,
+            };
+            (change, text.id()?)
+        };
+        self.apply_and_select(scene, change, Some(id))?;
         self.palette = None;
         self.status(None);
         Ok(Some(true))
@@ -879,6 +895,25 @@ mod tests {
         },entities:[(id:"start",parts:{"Transform":(at:(490.0,38.0,490.0)),"View":(fov_deg:60.0),"Spawn":()})])"#,
         )?;
         let open = || Scene::read(&file, &Registry::core(), &Overrides::default());
+        // The docked browser creates the first placements layer together
+        // with the object. A single undo must remove both.
+        {
+            let mut s = open()?;
+            let mut e = Editor::default();
+            e.toggle(true);
+            e.mount(&s, None)?;
+            e.dock_asset(&s, "box")?;
+            e.cursor = Some([800., 600.]);
+            e.update_scale(SCALE);
+            assert_eq!(e.asset_click(&mut s, None, &camera(), shown())?, Some(true));
+            let id = e.selected_id().unwrap();
+            assert_eq!(s.typed::<Placed>(id).unwrap().layer, "placements");
+            assert!(e.key(&mut s, KeyCode::KeyZ, ModifiersState::CONTROL)?);
+            assert!(s.row_of(id).is_none() && Palette::open(&s)?.layers.is_empty());
+            assert!(e.key(&mut s, KeyCode::KeyY, ModifiersState::CONTROL)?);
+            assert_eq!(e.selected_id(), Some(id));
+            assert!(s.placed_bounds(id)?.is_some());
+        }
         let mut scene = open()?;
         let mut e = Editor::default();
         e.toggle(true);

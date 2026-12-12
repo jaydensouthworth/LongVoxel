@@ -41,6 +41,8 @@ pub(super) struct Gallery {
     revision: Option<u64>,
     material_version: u64,
     thumbs: HashMap<String, Option<Thumbnail>>,
+    templates: HashMap<String, Option<Thumbnail>>,
+    set: Option<(String, Vec<(String, voxel_engine::source::PrefabGrid)>)>,
 }
 
 impl Gallery {
@@ -53,9 +55,23 @@ impl Gallery {
     pub fn invalidate(&mut self) {
         self.revision = None;
         self.thumbs.clear();
+        self.templates.clear();
+    }
+    pub fn in_set(&self) -> bool {
+        self.set.is_some()
+    }
+    pub fn members(
+        &mut self,
+        name: String,
+        members: Vec<(String, voxel_engine::source::PrefabGrid)>,
+    ) {
+        self.query.clear();
+        self.filter(Filter::Models);
+        self.set = Some((name, members));
     }
     pub fn filter(&mut self, filter: Filter) {
         self.filter = filter;
+        self.set = None;
         self.revision = None;
         self.offset = 0;
         self.selected = 0;
@@ -69,17 +85,25 @@ impl Gallery {
             let term = self.query.to_lowercase();
             let old = self.items.get(self.selected).cloned();
             self.items.clear();
-            for (kind, name) in [
-                (Filter::Models, "model"),
-                (Filter::Prefabs, "template"),
-                (Filter::Materials, "material"),
-            ] {
-                if !matches!(self.filter, Filter::All) && kind != self.filter {
-                    continue;
-                }
-                for (key, _) in scene.defs(name) {
+            if let Some((_, members)) = &self.set {
+                for (key, _) in members {
                     if term.is_empty() || key.to_lowercase().contains(&term) {
-                        self.items.push((kind, key.to_owned()));
+                        self.items.push((Filter::Models, key.clone()));
+                    }
+                }
+            } else {
+                for (kind, name) in [
+                    (Filter::Models, "model"),
+                    (Filter::Prefabs, "template"),
+                    (Filter::Materials, "material"),
+                ] {
+                    if !matches!(self.filter, Filter::All) && kind != self.filter {
+                        continue;
+                    }
+                    for (key, _) in scene.defs(name) {
+                        if term.is_empty() || key.to_lowercase().contains(&term) {
+                            self.items.push((kind, key.to_owned()));
+                        }
                     }
                 }
             }
@@ -103,8 +127,9 @@ impl Gallery {
         if h <= 0. || w <= 0. {
             return;
         }
-        if self.thumbs.len() > 128 {
+        if self.thumbs.len() + self.templates.len() > 128 {
             self.thumbs.clear();
+            self.templates.clear();
         }
         for (kind, name) in self
             .items
@@ -113,8 +138,18 @@ impl Gallery {
             .take(cols * self.rows)
         {
             if *kind == Filter::Models && !self.thumbs.contains_key(name) {
-                self.thumbs
-                    .insert(name.clone(), Thumbnail::new(scene, name));
+                let thumb = if let Some((_, members)) = &self.set {
+                    members
+                        .iter()
+                        .find(|(key, _)| key == name)
+                        .and_then(|(_, grid)| Thumbnail::member(scene, name, *grid))
+                } else {
+                    Thumbnail::new(scene, name)
+                };
+                self.thumbs.insert(name.clone(), thumb);
+            } else if *kind == Filter::Prefabs && !self.templates.contains_key(name) {
+                self.templates
+                    .insert(name.clone(), Thumbnail::template(scene, name));
             }
         }
     }
@@ -140,7 +175,7 @@ impl Gallery {
         if let Some(i) = self
             .items
             .iter()
-            .position(|(kind, key)| *kind == Filter::Models && key == name)
+            .position(|(kind, key)| matches!(kind, Filter::Models | Filter::Prefabs) && key == name)
         {
             self.choose(i);
             true
@@ -176,7 +211,23 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
     );
     ui.label(38., 20., 63., Sans, 18., "Assets", WHITE);
     let mut x = 109.;
-    if w > 656. {
+    if let Some((set, _)) = &gallery.set {
+        let width = (w - 242.).clamp(60., 318.);
+        let hot = ui.target(x, 6., width, 28., Action::Filter(Filter::Models));
+        if hot {
+            ui.box_at(x, 7., width, 26., HOVER);
+        }
+        ui.label(
+            x + 6.,
+            20.,
+            width - 12.,
+            Mono,
+            15.,
+            &format!("../  {set}/"),
+            ACCENT,
+        );
+        x += width;
+    } else if w > 656. {
         for (filter, width) in [
             (Filter::All, 39.),
             (Filter::Models, 66.),
@@ -293,9 +344,14 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
                 }
             }
             Filter::Prefabs => {
-                for (dx, dy) in [(-9., 7.), (9., 7.), (0., -9.)] {
-                    ui.icon(Icon::Cube, cx + dx, cy + dy, 18., ACCENT);
+                if let Some(Some(t)) = gallery.templates.get(key) {
+                    t.draw(ui, cx, cy, height);
+                } else {
+                    for (dx, dy) in [(-9., 7.), (9., 7.), (0., -9.)] {
+                        ui.icon(Icon::Cube, cx + dx, cy + dy, 18., ACCENT);
+                    }
                 }
+                ui.icon(Icon::Cube, x + 12., y + 13., 12., ACCENT);
             }
             Filter::Materials => {
                 let id = scene.material(key).unwrap_or(0);
