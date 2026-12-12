@@ -11,9 +11,10 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
@@ -49,11 +50,12 @@ impl MediaKind {
     }
 }
 
+#[derive(Clone)]
 pub struct MediaImport {
     layer: PathBuf,
     source: PathBuf,
     previous: Option<(String, PathBuf)>,
-    names: HashSet<String>,
+    names: Arc<HashSet<String>>,
     kind: MediaKind,
 }
 
@@ -84,10 +86,38 @@ impl Drop for PreparedMedia {
     }
 }
 
+impl PreparedMedia {
+    pub(super) fn publish(mut self) {
+        self.relative = None;
+    }
+}
+
 impl MediaImport {
+    pub(super) fn next_file(&self, source: &Path) -> Result<Self> {
+        let mut plan = self.clone();
+        plan.source = self
+            .layer
+            .parent()
+            .context("layer has no directory")?
+            .join(source);
+        Ok(plan)
+    }
+
+    pub(super) fn run_in_batch(self, next: &mut HashMap<String, u64>) -> Result<PreparedMedia> {
+        let mut result = self.run_next(next)?;
+        // Batches add new definitions. The runtime will load a model when
+        // it is first used. Only a live replacement needs the parsed mesh.
+        result.mesh = None;
+        Ok(result)
+    }
+
     /// Run off the scene thread. Cancelling is safe even after the output
     /// directory was created. A rejected import only owns that directory.
     pub fn run(self) -> Result<PreparedMedia> {
+        self.run_next(&mut HashMap::new())
+    }
+
+    fn run_next(self, next: &mut HashMap<String, u64>) -> Result<PreparedMedia> {
         let path = self
             .source
             .canonicalize()
@@ -130,6 +160,7 @@ impl MediaImport {
             self.previous.as_ref(),
             &self.names,
             self.kind.filename(),
+            next,
         )?;
         let output = self.layer.parent().unwrap().join(&relative);
         let job = PreparedMedia {
@@ -222,7 +253,7 @@ impl Scene {
                 .context("layer has no directory")?
                 .join(source),
             previous,
-            names,
+            names: Arc::new(names),
         })
     }
 
@@ -233,7 +264,23 @@ impl Scene {
         self.plan_media_import(kind, &source.source, Some(name))
     }
 
-    pub fn commit_media_import(&mut self, mut job: PreparedMedia) -> Result<ImportedMedia> {
+    pub fn commit_media_import(&mut self, job: PreparedMedia) -> Result<ImportedMedia> {
+        let (mut media, change) = self.media_change(&job)?;
+        if let Some(change) = change {
+            if let Some(asset) = job.mesh.as_ref() {
+                self.mesh_catalog
+                    .remember(&media.name, media.path.clone(), asset);
+            }
+            media.undo = Some(self.apply(change)?);
+            job.publish();
+        }
+        Ok(media)
+    }
+
+    pub(super) fn media_change(
+        &self,
+        job: &PreparedMedia,
+    ) -> Result<(ImportedMedia, Option<Change>)> {
         let plan = &job.plan;
         let kind = plan.kind;
         let name = job.name.clone();
@@ -249,23 +296,22 @@ impl Scene {
                 k
             );
             if job.relative.is_none() {
-                return Ok(ImportedMedia {
-                    kind,
-                    name,
-                    path: old.clone(),
-                    undo: None,
-                });
+                return Ok((
+                    ImportedMedia {
+                        kind,
+                        name,
+                        path: old.clone(),
+                        undo: None,
+                    },
+                    None,
+                ));
             }
             if let Some(asset) = job.mesh.as_ref() {
                 asset.validate_replacement(self.stage(), &name)?;
             }
         } else {
             ensure!(
-                !self
-                    .stage()
-                    .defs
-                    .get(k)
-                    .is_some_and(|defs| defs.get(&name).is_some()),
+                self.stage().definition_row(k, &name).is_none(),
                 "asset name was taken during import"
             );
         }
@@ -300,16 +346,14 @@ impl Scene {
                 fields,
             }
         };
-        if let Some(asset) = job.mesh.as_ref() {
-            self.mesh_catalog.remember(&name, path.clone(), asset);
-        }
-        let undo = self.apply(change)?;
-        job.relative = None;
-        Ok(ImportedMedia {
-            kind,
-            name,
-            path,
-            undo: Some(undo),
-        })
+        Ok((
+            ImportedMedia {
+                kind,
+                name,
+                path,
+                undo: None,
+            },
+            Some(change),
+        ))
     }
 }

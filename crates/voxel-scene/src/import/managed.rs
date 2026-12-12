@@ -4,11 +4,13 @@ use super::{source_model, ImportSource};
 use crate::kinds::{ModelDef, ModelRef};
 use crate::{Change, Fields, Part, Scene, Target};
 use anyhow::{bail, ensure, Context, Result};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use voxel_engine::{material::MaterialRegistry, source::PrefabGrid};
 
+#[derive(Clone)]
 enum ModelInput {
     File {
         path: PathBuf,
@@ -20,12 +22,13 @@ enum ModelInput {
     },
 }
 
+#[derive(Clone)]
 pub struct ModelImport {
     layer: PathBuf,
     previous: Option<(String, PathBuf)>,
-    names: HashSet<String>,
+    names: Arc<HashSet<String>>,
     source: ModelInput,
-    palette: MaterialRegistry,
+    palette: Arc<MaterialRegistry>,
     block: i64,
     voxel_m: f64,
 }
@@ -110,6 +113,7 @@ pub(super) fn reserve(
     previous: Option<&(String, PathBuf)>,
     names: &HashSet<String>,
     filename: &str,
+    next: &mut HashMap<String, u64>,
 ) -> Result<(String, PathBuf)> {
     let parent = layer.parent().context("authoring layer has no directory")?;
     let imports = parent.join("imports");
@@ -125,7 +129,10 @@ pub(super) fn reserve(
         Err(e) => return Err(e).with_context(|| format!("creating {}", imports.display())),
     }
     let base = previous.map_or_else(|| stem(source), |(key, _)| safe_name(key));
-    for i in 1u64.. {
+    // Another input with the same stem in this batch can continue where
+    // the previous one left off. create_dir is still the exclusive claim.
+    let first = next.get(&base).copied().unwrap_or(1);
+    for i in first.. {
         let (name, directory) = if let Some((key, _)) = previous {
             (key.clone(), format!("{base}-rev{i}"))
         } else {
@@ -144,6 +151,7 @@ pub(super) fn reserve(
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             result => result.with_context(|| format!("creating {}", folder.display()))?,
         }
+        next.insert(base, i + 1);
         return Ok((name, Path::new("imports").join(directory).join(filename)));
     }
     unreachable!()
@@ -151,6 +159,23 @@ pub(super) fn reserve(
 
 impl ModelImport {
     pub fn run(self) -> Result<PreparedImport> {
+        self.run_next(&mut HashMap::new())
+    }
+
+    pub(super) fn next_file(&self, path: &Path) -> Result<Self> {
+        let mut plan = self.clone();
+        let ModelInput::File { path: source, .. } = &mut plan.source else {
+            bail!("expected a file import")
+        };
+        *source = self
+            .layer
+            .parent()
+            .context("authoring layer has no directory")?
+            .join(path);
+        Ok(plan)
+    }
+
+    pub(super) fn run_next(self, next: &mut HashMap<String, u64>) -> Result<PreparedImport> {
         let (path, source, model) = match &self.source {
             ModelInput::File { path, fallback } => {
                 let source = ImportSource::snapshot(path, fallback)?;
@@ -195,6 +220,7 @@ impl ModelImport {
             self.previous.as_ref(),
             &self.names,
             "model.lvm",
+            next,
         )?;
         let path = self.layer.parent().unwrap().join(&relative);
         let prepared = PreparedImport {
@@ -313,8 +339,8 @@ impl Scene {
             source,
             layer: layer.to_owned(),
             previous,
-            names,
-            palette: self.materials().clone(),
+            names: Arc::new(names),
+            palette: Arc::new(self.materials().clone()),
             block: self.frame().block,
             voxel_m: self.frame().voxel_m,
         })
@@ -370,11 +396,7 @@ impl Scene {
             }
         } else {
             ensure!(
-                self.stage()
-                    .defs
-                    .get(ModelDef::NAME)
-                    .and_then(|t| t.get(&name))
-                    .is_none(),
+                self.stage().definition_row(ModelDef::NAME, &name).is_none(),
                 "model name was taken during import"
             );
         }

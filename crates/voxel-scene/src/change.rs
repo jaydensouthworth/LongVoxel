@@ -41,7 +41,7 @@ use crate::world::WorldTransform;
 use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 mod camera;
 mod component;
 pub use component::{TransformHistory, TransformPreview};
@@ -206,12 +206,30 @@ impl Scene {
     /// that stood first, first, so that each finds the rows before it
     /// already in their places.
     fn put_back(&mut self, restore: &Restore) -> Result<()> {
+        // Removing one entry at a time shifts the rest of a large table
+        // on each undo. Batch definitions share one stable retain pass.
+        let defs_only = restore.rows.len() > 1 && restore.rows.iter().all(|(s, _)| matches!(s, Slot::Def(..)));
+        if defs_only {
+            let mut remove = HashMap::<&str, HashSet<&str>>::new();
+            for (slot, _) in &restore.rows {
+                if let Slot::Def(kind, name) = slot {
+                    remove.entry(kind).or_default().insert(name);
+                }
+            }
+            let target = self.stack.layer_mut(restore.layer)?;
+            for (kind, rows) in &mut target.defs.0 {
+                if let Some(keys) = remove.get(kind.as_str()) {
+                    rows.0.retain(|(name, _)| !keys.contains(name.as_str()));
+                }
+            }
+        }
         let mut back: Vec<&(Slot, Option<(usize, Was)>)> = restore.rows.iter().collect();
         back.sort_by_key(|(_, was)| was.as_ref().map(|(at, _)| *at));
         for put in [false, true] {
             for (slot, was) in &back {
                 // (each row is taken out on the first pass and, if it
                 // was there, put in on the second)
+                if defs_only && !put { continue; }
                 let was = was.as_ref().filter(|_| put);
                 if put && was.is_none() {
                     continue;
@@ -287,7 +305,12 @@ impl Scene {
         if let Some(done) = self.apply_structure(&change, layer)? { return Ok(done); }
         let was_dirty = self.stack.dirty().contains(&layer);
         let (was, live_was) = (self.stack.layers().get(layer).context("no such layer")?.clone(), self.stack.live.clone());
-        let done = self.put(&change, layer).and_then(|()| self.restage());
+        let done = match &change {
+            Change::Group(items) if items.len() > 1 && items.iter().all(|item| matches!(item, Change::Define { .. })) => {
+                self.put_definitions(items, layer)
+            }
+            _ => self.put(&change, layer),
+        }.and_then(|()| self.restage());
         if let Err(e) = done {
             // (as it was: the rows, and whether the layer wants writing)
             if self.stack.layers()[layer] != was {
@@ -342,6 +365,20 @@ impl Scene {
     }
 
     /// Put a change into a layer.
+    fn put_definitions(&mut self, additions: &[Change], layer: usize) -> Result<()> {
+        let target = self.stack.layer_mut(layer)?;
+        let mut seen = HashSet::with_capacity(additions.len());
+        for item in additions {
+            let Change::Define { kind, name, fields } = item else { unreachable!() };
+            let kind = self.reg.called(kind);
+            Self::fields_known(self.reg.def_kind(kind), format_args!("{kind} \"{name}\""), fields)?;
+            ensure!(self.stage.definition_layer(kind, name).is_none() && seen.insert((kind, name)),
+                "there is a {kind} \"{name}\" already");
+            target.defs.entry(kind).0.push((name.clone(), fields.clone()));
+        }
+        Ok(())
+    }
+
     fn put(&mut self, change: &Change, layer: usize) -> Result<()> {
         match change {
             Change::Group(changes) => {

@@ -1,4 +1,6 @@
 //! Convert a local model asset to a named-palette LVM for a scene.
+mod batch;
+pub use batch::{BatchImport, ImportedBatch, PreparedBatch};
 mod dependencies;
 mod managed;
 mod media;

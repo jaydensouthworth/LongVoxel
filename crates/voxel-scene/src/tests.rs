@@ -24,6 +24,7 @@ mod placements;
 mod reimport;
 mod media;
 mod assets;
+mod batch;
 mod package;
 
 /// A folder of a test's own, gone when the test is done.
