@@ -174,16 +174,28 @@ impl AssetIndex {
                             def.uses.insert(model_asset(stage, &bone.model));
                         }
                     }
-                    Sound::NAME => index.file(
-                        &source("file", &fields.to::<Sound>()?.file)?,
-                        FileRole::Sound,
-                        Some(&asset),
-                    ),
-                    Mesh::NAME => index.file(
-                        &source("file", &fields.to::<Mesh>()?.file)?,
-                        FileRole::Mesh,
-                        Some(&asset),
-                    ),
+                    Sound::NAME | Mesh::NAME => {
+                        let (path, role) = if kind == Sound::NAME {
+                            (
+                                source("file", &fields.to::<Sound>()?.file)?,
+                                FileRole::Sound,
+                            )
+                        } else {
+                            (source("file", &fields.to::<Mesh>()?.file)?, FileRole::Mesh)
+                        };
+                        index.file(&path, role, Some(&asset));
+                        if scan != Scan::Runtime && path.with_extension("source.ron").is_file() {
+                            if let Err(e) = index.import_inputs(&path, &asset) {
+                                if scan == Scan::Authoring {
+                                    return Err(e)
+                                        .with_context(|| format!("inputs of {kind} {name:?}"));
+                                }
+                                index
+                                    .warnings
+                                    .insert(format!("inputs of {kind} {name:?}: {e:#}"));
+                            }
+                        }
+                    }
                     _ => {}
                 }
                 for key in &def.uses {

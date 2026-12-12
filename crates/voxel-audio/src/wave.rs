@@ -16,6 +16,20 @@ impl Clip {
             .with_context(|| format!("reading audio clip {}", path.display()))
     }
 
+    /// Decode exactly the contents of an imported WAVE revision.
+    pub fn from_wave(bytes: &[u8]) -> Result<Self> {
+        Self::decode(std::io::Cursor::new(bytes), bytes.len() as u64)
+    }
+
+    pub fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// Mono source samples at their original rate, before spatial mixing.
+    pub fn samples(&self) -> &[f32] {
+        &self.samples
+    }
+
     fn decode(mut input: impl Read + Seek, len: u64) -> Result<Self> {
         let mut head = [0; 12];
         input.read_exact(&mut head)?;

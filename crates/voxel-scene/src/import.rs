@@ -1,9 +1,11 @@
 //! Convert a local model asset to a named-palette LVM for a scene.
 mod dependencies;
 mod managed;
+mod media;
 mod obj;
 pub use dependencies::{ImportInput, ImportSource, ModelUsers};
 pub use managed::{ImportedModel, ModelImport, PreparedImport};
+pub use media::{ImportedMedia, MediaImport, MediaKind, PreparedMedia};
 use crate::{Registry, Stack};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde::Deserialize;

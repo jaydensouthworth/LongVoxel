@@ -137,6 +137,60 @@ impl Asset {
     pub fn from_glb(bytes: &[u8]) -> Result<Self> {
         glb::parse(bytes)
     }
+    /// Load the source with the same checks as a scene instance.
+    pub fn read(path: &Path) -> Result<Self> {
+        Self::from_glb(&read_source(path)?)
+    }
+
+    /// Joint matrices in asset space, including node transforms on
+    /// unskinned props. Useful for previews and placement footprints.
+    pub fn rest_joints(&self) -> Result<Vec<voxel_engine::mesh::Joint>> {
+        let mut world = vec![Affine3A::IDENTITY; self.rest.len()];
+        for &(node, parent) in &self.order {
+            let base = parent.map_or(Affine3A::IDENTITY, |i| world[i]);
+            world[node] = base * self.rest[node].affine();
+        }
+        self.bindings
+            .iter()
+            .map(|binding| {
+                let m = world[binding.node] * binding.inverse_bind;
+                ensure!(m.is_finite(), "nonfinite skin matrix");
+                Ok(m.into())
+            })
+            .collect()
+    }
+
+    /// Check the event table and every actor, including disabled users,
+    /// before switching a scene to an immutable replacement file.
+    pub(crate) fn validate_replacement(&self, stage: &Stage, name: &str) -> Result<()> {
+        let (_, definition) = source(stage, name)?;
+        for (clip_name, markers) in definition.markers {
+            let clip = self.clips.get(&clip_name).with_context(|| {
+                format!("replacement lacks clip {clip_name:?} with scene events")
+            })?;
+            events::Track::compile(&clip_name, clip.seconds, markers)?;
+        }
+        for row in stage.entities() {
+            let Some(actor) = stage.part::<MeshActor>(row)? else {
+                continue;
+            };
+            if actor.mesh != name {
+                continue;
+            }
+            ensure!(
+                actor.clip.is_empty() || self.clips.contains_key(&actor.clip),
+                "replacement lacks clip {:?} used by {}",
+                actor.clip,
+                row.id
+            );
+            if let Some(motion) = stage.part(row)? {
+                self.bind_motion(motion)
+                    .with_context(|| format!("root motion of {}", row.id))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn geometry(&self) -> &Geometry {
         &self.geometry
     }
@@ -201,7 +255,7 @@ impl Scene {
         for (id, actor) in instances(self)? {
             if !out.names.contains_key(&actor.mesh) {
                 let (path, def) = source(self.stage(), &actor.mesh)?;
-                let mut asset = Asset::from_glb(&read_source(&path)?).with_context(|| {
+                let mut asset = Asset::read(&path).with_context(|| {
                     format!("loading mesh {:?} from {}", actor.mesh, path.display())
                 })?;
                 for (name, markers) in def.markers {
@@ -296,7 +350,9 @@ impl Meshes {
             id,
             root: scene.stage().placed(row),
             mesh,
-            motion: motion.map(|m| self.assets[mesh].bind_motion(m)).transpose()?,
+            motion: motion
+                .map(|m| self.assets[mesh].bind_motion(m))
+                .transpose()?,
             clip: a.clip,
             speed: a.speed,
             phase_s: a.phase_s,

@@ -22,6 +22,7 @@ use voxel_engine::effects as engine;
 
 mod placements;
 mod reimport;
+mod media;
 mod assets;
 mod package;
 

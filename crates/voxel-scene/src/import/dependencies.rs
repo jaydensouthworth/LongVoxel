@@ -51,6 +51,23 @@ fn resolve(path: PathBuf) -> PathBuf {
 }
 
 impl ImportSource {
+    /// Metadata for a self-contained file. Hash the exact bytes that
+    /// passed the decoder and will be published in the project.
+    pub(super) fn from_bytes(source: PathBuf, bytes: &[u8]) -> Self {
+        let mut key = KeyHasher::new();
+        key.bytes(bytes);
+        let inputs = vec![ImportInput {
+            path: source.clone(),
+            hash: key.finish(),
+        }];
+        Self {
+            format: 1,
+            source,
+            fallback: String::new(),
+            inputs,
+        }
+    }
+
     pub(crate) fn snapshot(path: &Path, fallback: &str) -> Result<Self> {
         let source = path
             .canonicalize()
@@ -152,7 +169,11 @@ impl ImportSource {
                 // Legacy CLI outputs share a stem with their recipe. No
                 // fingerprints exist until the first managed revision.
                 let recipe = model.with_extension("import.ron");
-                return Ok(recipe.is_file().then(|| Self {
+                return Ok((model
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("lvm"))
+                    && recipe.is_file())
+                .then(|| Self {
                     format: 1,
                     source: resolve(recipe),
                     fallback: String::new(),

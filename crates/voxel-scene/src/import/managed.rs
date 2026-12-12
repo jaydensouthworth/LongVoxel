@@ -92,54 +92,54 @@ fn stem(path: &Path) -> String {
     )
 }
 
-impl ModelImport {
-    /// Own an exclusive directory. Neither the current revision nor one
-    /// referenced by another layer, another job or the undo stack is reused.
-    fn reserve(&self) -> Result<(String, PathBuf)> {
-        let parent = self
-            .layer
-            .parent()
-            .context("authoring layer has no directory")?;
-        let imports = parent.join("imports");
-        match fs::create_dir(&imports) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                ensure!(
-                    fs::symlink_metadata(&imports)?.is_dir(),
-                    "{} is not a local imports directory",
-                    imports.display()
-                );
-            }
-            Err(e) => return Err(e).with_context(|| format!("creating {}", imports.display())),
+/// Own an exclusive directory. Neither the current revision nor one
+/// referenced by another layer, another job or the undo stack is reused.
+pub(super) fn reserve(
+    layer: &Path,
+    source: &Path,
+    previous: Option<&(String, PathBuf)>,
+    names: &HashSet<String>,
+    filename: &str,
+) -> Result<(String, PathBuf)> {
+    let parent = layer.parent().context("authoring layer has no directory")?;
+    let imports = parent.join("imports");
+    match fs::create_dir(&imports) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            ensure!(
+                fs::symlink_metadata(&imports)?.is_dir(),
+                "{} is not a local imports directory",
+                imports.display()
+            );
         }
-        let base = self
-            .previous
-            .as_ref()
-            .map_or_else(|| stem(&self.source), |(key, _)| safe_name(key));
-        for i in 1u64.. {
-            let (name, directory) = if let Some((key, _)) = &self.previous {
-                (key.clone(), format!("{base}-rev{i}"))
-            } else {
-                let name = if i == 1 {
-                    base.clone()
-                } else {
-                    format!("{base}-{i}")
-                };
-                if self.names.contains(&name) {
-                    continue;
-                }
-                (name.clone(), name)
-            };
-            let folder = imports.join(&directory);
-            match fs::create_dir(&folder) {
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                result => result.with_context(|| format!("creating {}", folder.display()))?,
-            }
-            return Ok((name, Path::new("imports").join(directory).join("model.lvm")));
-        }
-        unreachable!()
+        Err(e) => return Err(e).with_context(|| format!("creating {}", imports.display())),
     }
+    let base = previous.map_or_else(|| stem(source), |(key, _)| safe_name(key));
+    for i in 1u64.. {
+        let (name, directory) = if let Some((key, _)) = previous {
+            (key.clone(), format!("{base}-rev{i}"))
+        } else {
+            let name = if i == 1 {
+                base.clone()
+            } else {
+                format!("{base}-{i}")
+            };
+            if names.contains(&name) {
+                continue;
+            }
+            (name.clone(), name)
+        };
+        let folder = imports.join(&directory);
+        match fs::create_dir(&folder) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            result => result.with_context(|| format!("creating {}", folder.display()))?,
+        }
+        return Ok((name, Path::new("imports").join(directory).join(filename)));
+    }
+    unreachable!()
+}
 
+impl ModelImport {
     pub fn run(self) -> Result<PreparedImport> {
         let source = ImportSource::snapshot(&self.source, &self.fallback)?;
         let model = source_model(
@@ -171,7 +171,13 @@ impl ModelImport {
                 });
             }
         }
-        let (name, relative) = self.reserve()?;
+        let (name, relative) = reserve(
+            &self.layer,
+            &self.source,
+            self.previous.as_ref(),
+            &self.names,
+            "model.lvm",
+        )?;
         let path = self.layer.parent().unwrap().join(&relative);
         let prepared = PreparedImport {
             plan: self,
@@ -186,7 +192,7 @@ impl ModelImport {
 }
 
 impl Scene {
-    fn import_layer(&self) -> Result<&Path> {
+    pub(super) fn import_layer(&self) -> Result<&Path> {
         let stack = self.stack();
         ensure!(
             !stack.playing(),

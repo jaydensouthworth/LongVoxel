@@ -83,6 +83,26 @@ fn actor_above(stage: &Stage, mut row: usize) -> Result<usize> {
     }
 }
 
+pub(crate) fn source_path(stage: &Stage, name: &str) -> Result<PathBuf> {
+    let sound = stage
+        .defs
+        .get(Sound::NAME)
+        .and_then(|defs| defs.get(name))
+        .with_context(|| format!("unknown sound {name:?}"))?
+        .to::<Sound>()?;
+    ensure!(
+        !sound.file.as_os_str().is_empty(),
+        "sound {name:?} needs a WAVE file"
+    );
+    let layer = stage
+        .def_field_written_in(Sound::NAME, name, "file")
+        .context("sound has no source layer")?;
+    Ok(layer
+        .parent()
+        .context("sound layer has no parent")?
+        .join(&sound.file))
+}
+
 pub(crate) fn sources(stage: &Stage) -> Result<Vec<Source>> {
     let mut result = Vec::new();
     for (row, entity) in stage.entities().iter().enumerate() {
@@ -92,24 +112,8 @@ pub(crate) fn sources(stage: &Stage) -> Result<Vec<Source>> {
         let Some(emitter) = stage.part::<AudioEmitter>(entity)? else {
             continue;
         };
-        let sound = stage
-            .defs
-            .get(Sound::NAME)
-            .and_then(|defs| defs.get(&emitter.sound))
-            .with_context(|| format!("entity {} has unknown sound {:?}", entity.id, emitter.sound))?
-            .to::<Sound>()?;
-        ensure!(
-            !sound.file.as_os_str().is_empty(),
-            "sound {:?} needs a WAVE file",
-            emitter.sound
-        );
-        let layer = stage
-            .def_field_written_in(Sound::NAME, &emitter.sound, "file")
-            .context("sound has no source layer")?;
-        let file = layer
-            .parent()
-            .context("sound layer has no parent")?
-            .join(&sound.file);
+        let file =
+            source_path(stage, &emitter.sound).with_context(|| format!("entity {}", entity.id))?;
         let source = Source {
             id: stage.id(row).0,
             file,
