@@ -1491,6 +1491,9 @@ impl TraceRenderer {
     /// that is within sight.
     pub fn take_window(&mut self, packets: &[Packet]) {
         for p in packets.iter().filter(|p| p.corners.is_none()) {
+            if let Some(b) = p.rebuilt {
+                self.note_changed_box(b.lo, b.hi);
+            }
             self.changed_at = Some(self.changed_at.map_or(p.nearest, |at| at.min(p.nearest)));
         }
         for p in packets {

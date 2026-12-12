@@ -251,6 +251,16 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
         }
     }
 
+    // The previous frame's surface can be behind a newly placed object.
+    // Discard temporal skips only if they could skip changed geometry.
+    if (pc.hotLo[0].w > 0.5) {
+        float skipped = tGap0 < 1e29 ? tGap1 : tStart;
+        if (skipped > 0.0 && throughChange(pc.pos.xyz / VOXEL_M, dir, skipped)) {
+            tStart = 0.0;
+            tGap0 = tGap1 = 1e30;
+        }
+    }
+
     // Keep the temporal scheduler's start and gap decisions independent of
     // this bound. The bent sway walk also depends on where its curve begins.
     if (pc.misc2.y > 0.5 && !wide) tStart = max(tStart, emptyRadius);
