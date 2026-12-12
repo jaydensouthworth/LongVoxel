@@ -71,6 +71,7 @@ pub(super) struct Editor {
     pub cursor: Option<[f64; 2]>,
     pub was_locked: bool,
     selected: Option<Selected>,
+    branch: framing::Branch,
     body_row: Option<usize>,
     tool: handles::Tool,
     handles: handles::Handles,
@@ -515,6 +516,9 @@ impl Editor {
                 Some(Geometry::Animated | Geometry::Mesh) => live.map_or(selected.bounds, |live| live.animation.bounds(id)),
                 Some(Geometry::Formation) => live.map_or(selected.bounds, |live| live.animation.formations.bounds(id)),
                 Some(Geometry::Placed) => scene.placed_bounds(id)?,
+                None if self.studio.mounted && stage.in_use(row) && record.parts.get("Transform").is_some() => {
+                    self.branch.bounds(scene, live, row)?
+                }
                 _ => None,
             };
             let transform = stage.placed(row);

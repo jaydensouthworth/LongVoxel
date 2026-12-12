@@ -1,6 +1,71 @@
 use super::*;
 
+/// A hierarchy root often has no geometry of its own. Walk its branch
+/// once per changed pose, without scanning any unrelated siblings.
+#[derive(Default)]
+pub(super) struct Branch {
+    stamp: Option<(Id, u64, usize, (u64, usize))>,
+    bounds: Option<Bounds>,
+}
+
+impl Branch {
+    pub(super) fn bounds(
+        &mut self,
+        scene: &Scene,
+        live: Option<&Live>,
+        root: usize,
+    ) -> Result<Option<Bounds>> {
+        let stage = scene.stage();
+        let stamp = (
+            stage.id(root),
+            scene.inspection_revision(),
+            live.map_or(0, Live::editor_snapshot_id),
+            live.map_or_else(Default::default, |l| l.animation.editor_pose()),
+        );
+        if self.stamp != Some(stamp) {
+            let mut combined: Option<Bounds> = None;
+            let mut stack = stage.child_rows(Some(root)).to_vec();
+            while let Some(row) = stack.pop() {
+                if !stage.in_use(row) {
+                    continue;
+                }
+                let id = stage.id(row);
+                let parts = &stage.entities()[row].parts;
+                let drawn = if parts.get("Placed").is_some() {
+                    scene.placed_bounds(id)?
+                } else if parts.get("Animated").is_some() || parts.get("MeshActor").is_some() {
+                    live.and_then(|l| l.animation.bounds(id))
+                } else if parts.get("Formation").is_some() {
+                    live.and_then(|l| l.animation.formations.bounds(id))
+                } else if parts.get("Body").is_some() {
+                    live.and_then(|l| l.editor_authored_body(id))
+                        .map(|(_, bounds, _)| bounds)
+                } else {
+                    None
+                };
+                if let Some(b) = drawn {
+                    combined = Some(combined.map_or(b, |a| a.with(b)));
+                }
+                stack.extend_from_slice(stage.child_rows(Some(row)));
+            }
+            self.stamp = Some(stamp);
+            self.bounds = combined;
+        }
+        Ok(self.bounds)
+    }
+}
+
 impl Editor {
+    pub fn focus_point(&self) -> Option<DVec3> {
+        let selected = self.selected.as_ref()?;
+        Some(
+            selected
+                .bounds
+                .map(|b| (DVec3::from(b.lo) + DVec3::from(b.hi)) * 0.5)
+                .unwrap_or_else(|| selected.transform.at.into()),
+        )
+    }
+
     pub fn frame_selection(&self, camera: &Camera, shown: vk::Rect2D) -> Option<DVec3> {
         let selected = self.selected.as_ref()?;
         if self.drag.is_some() || self.palette.is_some() {

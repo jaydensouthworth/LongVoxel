@@ -204,6 +204,28 @@ impl Editor {
         Ok(())
     }
 
+    pub fn viewport_navigation(&self) -> bool {
+        self.active
+            && self.docked()
+            && !self.graphics_open()
+            && self.studio.state.input.is_none()
+            && self.drag.is_none()
+            && !self.releasing_drag
+            && !self.rebuilding()
+            && self.studio.state.resize.is_none()
+            && !self.importing()
+            && self.browser.is_none()
+            && self.pointer_over_viewport()
+    }
+
+    pub fn focus_viewport(&mut self) {
+        self.studio.state.focus = Focus::Viewport;
+        self.studio.state.dirty = true;
+        self.studio.state.chord = None;
+        self.end_camera_preview();
+        self.status(None);
+    }
+
     pub fn pointer_over_viewport(&self) -> bool {
         self.cursor
             .is_some_and(|p| self.studio.state.layout.viewport.holds(p))

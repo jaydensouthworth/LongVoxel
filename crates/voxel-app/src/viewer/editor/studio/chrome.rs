@@ -333,7 +333,10 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
             Focus::Tree => "j k  Move    h l  Fold    f  Frame    /  Search    :  Command",
             Focus::Inspector => "j k  Field    i  Edit    Enter  Apply    :  Command",
             Focus::Assets => "h j k l  Browse    Enter  Place    /  Search    I  Import",
-            Focus::Viewport => "^W  Panels    F  Frame    B  Brush    :  Command",
+            Focus::Viewport if w > 1370. => {
+                "RMB  Fly    MMB  Pan    Shift+MMB  Orbit    F  Frame    ^W  Panels    :  Command"
+            }
+            Focus::Viewport => "RMB  Fly    F  Frame    ^W  Panels    :  Command",
         }
     };
     ui.label(

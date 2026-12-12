@@ -5,7 +5,7 @@ use voxel_scene::{kinds::View, Id, Scene};
 #[derive(Default)]
 pub(super) struct CameraPreview {
     sampled: Option<(Option<Id>, u64)>,
-    original: Option<Camera>,
+    pub(super) original: Option<Camera>,
     exposure: Option<f32>,
 }
 

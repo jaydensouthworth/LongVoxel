@@ -9,6 +9,7 @@ use voxel_scene::graphics::TraceRate;
 mod input;
 mod latency;
 mod playtest;
+mod navigation;
 mod rebuild;
 use latency::LatencySample;
 mod tour;
@@ -219,6 +220,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         cam: cfg.start_camera,
         camera_preview: camera::CameraPreview::default(),
         playtest: None,
+        navigation: Default::default(),
         cfg,
         scene,
         gpu: Some(gpu),
@@ -331,6 +333,7 @@ struct App {
     cam: Camera,
     camera_preview: camera::CameraPreview,
     playtest: Option<Box<playtest::Playtest>>,
+    navigation: navigation::Navigation,
     walking: Option<voxel_sim::character::Character>,
     jump_pressed: bool,
     input: GameplayInput,
@@ -1010,7 +1013,9 @@ impl App {
                 self.exit_requested = true;
             }
         } else {
-            if !self.playtest.as_ref().is_some_and(|play| play.paused()) {
+            if self.navigation.active() {
+                self.navigation.update(&mut self.cam, f64::from(dt.min(0.1)));
+            } else if !self.playtest.as_ref().is_some_and(|play| play.paused()) {
                 self.integrate_input(dt.min(0.1))?;
             }
             // (--exit-after: a window that closes itself, for checks run
@@ -2164,6 +2169,7 @@ impl App {
             }
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                self.end_navigation(None);
                 self.editor.cancel_drag();
                 if self.swap.is_some() {
                     self.needs_recreate = true;
@@ -2175,6 +2181,10 @@ impl App {
                     match event.state {
                         ElementState::Pressed => {
                             if restored_press(&mut self.restored_keys, code, is_synthetic) { return; }
+                            if self.navigation.key(code, true) {
+                                if code == KeyCode::Escape { self.end_navigation(None); }
+                                return;
+                            }
                             if let Some(result) = self.editor.import_key(&self.scene, code, event.text.as_deref(), self.modifiers) {
                                 self.finish_editor_change(result);
                                 return;
@@ -2398,6 +2408,7 @@ impl App {
                         }
                         ElementState::Released => {
                             self.restored_keys.remove(&code);
+                            self.navigation.key(code, false);
                             self.input.state.release(Control::Key(code));
                         }
                     }
@@ -2406,6 +2417,7 @@ impl App {
             WindowEvent::Focused(true) => self.focused = true,
             WindowEvent::Focused(false) => {
                 self.focused = false;
+                self.end_navigation(None);
                 self.gamepads.invalidate();
                 self.editor.cancel_field();
                 self.restored_keys.clear();
@@ -2446,6 +2458,7 @@ impl App {
                         }
                     }
                 } else if self.editor.active {
+                    if self.start_navigation(button) { return; }
                     if button == winit::event::MouseButton::Left {
                         let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref());
                         if self.dock_request(result) { return; }
@@ -2468,6 +2481,7 @@ impl App {
             }
             WindowEvent::MouseInput { state: ElementState::Released, button, .. } => {
                 self.input.state.release(Control::Mouse(button));
+                if self.end_navigation(Some(button)) { return; }
                 if self.editor.active && !self.editor.graphics_open() && button == winit::event::MouseButton::Left {
                     self.editor.dock_release();
                     let result = self.editor.release_drag(&mut self.scene);
@@ -2478,9 +2492,10 @@ impl App {
             WindowEvent::MouseWheel { delta, .. } if self.editor.active => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),
-                    MouseScrollDelta::PixelDelta(p) => p.y,
+                    MouseScrollDelta::PixelDelta(p) => p.y / 60.,
                 };
                 if y != 0. {
+                    if self.navigate_wheel(y) { return; }
                     let lines = if y > 0. { -1 } else { 1 };
                     if !self.editor.scroll_docks(lines) && !self.editor.scroll_browser(&self.scene, lines) { self.editor.scroll_assets(lines); }
                 }
@@ -2533,7 +2548,9 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
-            if self.locked {
+            if self.navigation.active() {
+                self.navigation.motion(&mut self.cam, dx, dy);
+            } else if self.locked {
                 self.cam.yaw += dx as f32 * 0.0022;
                 self.cam.pitch =
                     (self.cam.pitch - dy as f32 * 0.0022).clamp(-1.55, 1.55);
