@@ -1,4 +1,5 @@
 //! Picking, preview and release for the viewport transform controls.
+mod widget;
 use super::{area, ray, Camera, Editor, Live, Rect, Scene};
 use anyhow::{anyhow, Result};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -334,14 +335,14 @@ impl Drag {
 
 impl Editor {
     pub(super) fn set_tool(&mut self, tool: Tool) {
-        if self.drag.is_none() && self.selected.as_ref().is_some_and(|s| s.placed()) {
+        if self.drag.is_none() && (self.docked() || self.selected.as_ref().is_some_and(|s| s.placed())) {
             self.tool = tool;
             self.invalidate_handles();
             self.status(None);
         }
     }
     pub(super) fn tool(&self) -> Tool {
-        if self.selected.as_ref().is_some_and(|s| s.placed()) {
+        if self.docked() || self.selected.as_ref().is_some_and(|s| s.placed()) {
             self.tool
         } else {
             Tool::Move
@@ -363,7 +364,7 @@ impl Editor {
         cam: &Camera,
         shown: vk::Rect2D,
     ) -> Result<()> {
-        if self.drag.is_some() || self.palette.is_some() || self.browser.is_some() || self.brush.is_some() {
+        if self.docked() || self.drag.is_some() || self.palette.is_some() || self.browser.is_some() || self.brush.is_some() {
             return Ok(());
         }
         let (Some(selected), Some(panel)) = (&self.selected, &self.picture) else {
@@ -431,25 +432,23 @@ impl Editor {
         pos: [f64; 2],
     ) -> Result<bool> {
         self.update_handles(scene, live, cam, shown)?;
-        let Some(grip) = self
-            .handles
-            .grips
-            .iter()
-            .flatten()
-            .find(|g| g.rect.holds(pos))
-            .copied()
-        else {
-            return Ok(false);
+        let docked = self.docked();
+        let grip = if docked {
+            self.widget_grip(scene, cam, area(shown), pos)
+        } else {
+            self.handles.grips.iter().flatten().find(|g| g.rect.holds(pos)).copied()
         };
+        let Some(grip) = grip else { return Ok(false) };
         // Recheck the world at press time even if the display/layout was cached.
-        if !grip.visible(scene, live, cam.pos)? {
+        if !docked && !grip.visible(scene, live, cam.pos)? {
             self.invalidate_handles();
             return Ok(false);
         }
         let Some(id) = self.selected_id() else {
             return Ok(false);
         };
-        let Some(initial_bounds) = self.selected.as_ref().and_then(|s| s.bounds) else { return Ok(false) };
+        let selection = self.selected.as_ref().unwrap();
+        let initial_bounds = selection.bounds.unwrap_or(Bounds { lo: selection.transform.at, hi: selection.transform.at });
         self.drag_serial = self.drag_serial.wrapping_add(1);
         self.drag = Some(Drag {
             view: View::new(cam, area(shown)),
@@ -473,7 +472,11 @@ impl Editor {
     }
 
     pub fn move_pointer(&mut self, pos: [f64; 2]) {
+        self.pointer_with_snap(pos, false);
+    }
+    pub fn pointer_with_snap(&mut self, pos: [f64; 2], snap: bool) {
         if self.releasing_drag { return; }
+        let docked = self.docked();
         self.cursor = Some(pos);
         if let Some(b) = &mut self.brush { b.move_slab(pos); }
         let Some(drag) = &mut self.drag else {
@@ -493,6 +496,13 @@ impl Editor {
             } else {
                 along / grip.pixels_per_unit
             };
+            let amount = if docked && drag.tool == Tool::Rotate {
+                drag.ring_angle(pos, amount)
+            } else { amount };
+            let amount = if snap && docked {
+                if drag.tool == Tool::Rotate { (amount / (std::f64::consts::PI / 12.)).round() * (std::f64::consts::PI / 12.) }
+                else { ((amount.exp2()*10.).round().max(1.)/10.).log2() }
+            } else { amount };
             if drag.amount != amount {
                 drag.amount = amount;
                 self.picture = None;
@@ -509,6 +519,7 @@ impl Editor {
             };
             t
         };
+        let distance = if docked && snap { (distance / drag.voxel_m).round() * drag.voxel_m } else { distance };
         let delta = grip.direction * distance;
         if drag.delta != delta {
             drag.delta = delta;

@@ -650,7 +650,7 @@ impl Editor {
         shown: vk::Rect2D,
     ) -> Result<()> {
         self.record_docks(d, cb, img, slot);
-        if self.playing() && !self.graphics_open() { return Ok(()); }
+        if self.guides_enabled() || (self.playing() && !self.graphics_open()) { return Ok(()); }
         let panel = self.picture.as_ref().context("missing inspector layout")?;
         let view = area(shown);
         let panel_rect = panel.rect(view);

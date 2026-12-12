@@ -86,9 +86,9 @@ pub(super) fn local_pose(scene: &Scene, id: Id, tool: Tool, world: voxel_scene::
         }
     };
     if tool != Tool::Move {
-        let grid = scene
-            .placed_model_grid(id)?
-            .context("selection is no longer a placed model")?;
+        // A transform may drive an entire branch or a non-voxel actor.
+        // Descendant grids are checked by the model pose job.
+        let Some(grid) = scene.placed_model_grid(id)? else { return Ok(local) };
         let phase = world
             .at
             .map(|at| (at / scene.frame().voxel_m).rem_euclid(1.) % 1.);

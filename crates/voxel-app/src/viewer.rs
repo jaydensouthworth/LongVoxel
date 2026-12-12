@@ -1132,7 +1132,15 @@ impl App {
             self.renderer.as_mut().unwrap().set_local_lights(self.gpu.as_mut().unwrap(), lamps)?;
             self.lamp_version = version;
         }
-        if self.hud_enabled {
+        let guides = self.editor.guides_enabled();
+        let overlay = self.hud_enabled || guides;
+        if self.editor.docked() {
+            if self.editor.active { self.editor.refresh(&self.scene, self.live.as_ref())?; }
+            self.editor.update_scale(scale);
+            let format = self.swap.as_ref().unwrap().surface.format;
+            self.editor.prepare_docks(self.gpu.as_mut().unwrap(), slot, format, &self.scene, &setup.camera)?;
+        }
+        if overlay {
             let surface = &self.swap.as_ref().unwrap().surface;
             let renderer = self.renderer.as_ref().unwrap();
             let area = self.editor.viewport(renderer.width, renderer.height, surface.extent);
@@ -1145,13 +1153,14 @@ impl App {
             }
             let (hud, draw) = self.hud.as_mut().unwrap();
             draw.set_format(gpu, surface.format)?;
-            draw.prepare(gpu, slot, hud.frame(&setup.camera, size, scale, lamps, self.low_fps))?;
-        }
-        if self.editor.docked() {
-            if self.editor.active { self.editor.refresh(&self.scene, self.live.as_ref())?; }
-            self.editor.update_scale(scale);
-            let format = self.swap.as_ref().unwrap().surface.format;
-            self.editor.prepare_docks(self.gpu.as_mut().unwrap(), slot, format, &self.scene, &setup.camera)?;
+            if self.hud_enabled { hud.frame(&setup.camera, size, scale, lamps, self.low_fps); }
+            let (list, font) = hud.editor(self.hud_enabled);
+            if guides {
+                self.editor.update_brush_preview(&self.scene, self.live.as_ref(), &setup.camera, area)?;
+                self.editor.update_asset_preview(&self.scene, self.live.as_ref(), &setup.camera, area)?;
+                self.editor.draw_guides(&self.scene, &setup.camera, area, list, font);
+            }
+            draw.prepare(gpu, slot, list)?;
         }
         let gpu = self.gpu.as_ref().unwrap();
         let d = &gpu.device;
@@ -1341,6 +1350,15 @@ impl App {
             // has been edited: this is where a packet is applied)
             let corners = renderer.corners();
             renderer.take_window(&stream_writes);
+            // A paused authoring view must show the model at the handle,
+            // even when several frames separate the gesture and its rebuilt
+            // SVO packet. Refresh once on arrival, never on ordinary LOD
+            // packets or continuous game simulation.
+            if self.editor.active && self.editor.docked()
+                && stream_writes.iter().any(|p| p.rebuilt.is_some())
+            {
+                renderer.discard_camera_history();
+            }
             if renderer.corners() != corners {
                 log::info!("a window moved: the trees' corners {:?} (they were {:?})", renderer.corners(), corners);
             }
@@ -1487,7 +1505,7 @@ impl App {
                         vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
                     );
                 }
-                if self.hud_enabled {
+                if overlay && self.hud.as_ref().unwrap().1.has_draws(slot) {
                     mark(3);
                     let barrier = vk::ImageMemoryBarrier2::default()
                         .src_stage_mask(shown.1).src_access_mask(shown.2)
@@ -1520,7 +1538,7 @@ impl App {
                 if self.editor.graphics_open() {
                     self.editor.graphics_mode(graphics::actual_mode(swap.surface.present_mode));
                     self.editor.update_scale(scale);
-                } else if self.editor.active {
+                } else if self.editor.active && !guides {
                     self.editor.refresh(&self.scene, self.live.as_ref())?;
                     self.editor.update_scale(scale);
                     self.editor.update_brush_preview(&self.scene, self.live.as_ref(), &setup.camera, shown_at)?;
@@ -2433,7 +2451,11 @@ impl App {
             }
             WindowEvent::CursorMoved { position, .. } if !self.locked => {
                 self.editor.dock_motion([position.x, position.y]);
-                self.editor.move_pointer([position.x, position.y]);
+                if self.modifiers.control_key() {
+                    self.editor.pointer_with_snap([position.x, position.y], true);
+                } else {
+                    self.editor.move_pointer([position.x, position.y]);
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 self.editor.cancel_drag();

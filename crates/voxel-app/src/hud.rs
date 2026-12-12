@@ -15,6 +15,11 @@ pub struct Hud {
 }
 
 impl Hud {
+    pub fn editor(&mut self, keep_hud: bool) -> (&mut Overlay, &mut OverlayFont) {
+        if !keep_hud { self.list.clear(); }
+        (&mut self.list, &mut self.font)
+    }
+
     pub fn frame(
         &mut self,
         camera: &Camera,
