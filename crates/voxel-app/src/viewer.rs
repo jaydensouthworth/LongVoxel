@@ -57,6 +57,7 @@ pub struct ViewerConfig {
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
     pub bench_sun: Option<(voxel_scene::Id, voxel_scene::kinds::Sun)>,
     pub bench_lamp: Option<voxel_scene::Id>,
+    pub bench_tripod: bool,
     /// See [`AfterSettle`].
     pub after_settle: Option<AfterSettle>,
     /// > 0: the viewer closes after this many seconds.
@@ -973,16 +974,18 @@ impl App {
             self.cam.yaw = self.cfg.start_camera.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
             let (sy, cy) = self.cam.yaw.sin_cos();
             let heading = Vec3::new(cy, 0.0, sy);
-            self.cam.pos += (heading * self.cfg.flight.speed_m_s * step).as_dvec3();
-            // stay above the highest ground on the way ahead
-            let p = self.cam.pos;
-            let mut g: f64 = (self.cfg.ground)(p.x, p.z);
-            for ahead in self.cfg.flight.look_ahead_m {
-                let q = p + (heading * ahead).as_dvec3();
-                g = g.max((self.cfg.ground)(q.x, q.z));
+            if !self.cfg.bench_tripod {
+                self.cam.pos += (heading * self.cfg.flight.speed_m_s * step).as_dvec3();
+                // stay above the highest ground on the way ahead
+                let p = self.cam.pos;
+                let mut g: f64 = (self.cfg.ground)(p.x, p.z);
+                for ahead in self.cfg.flight.look_ahead_m {
+                    let q = p + (heading * ahead).as_dvec3();
+                    g = g.max((self.cfg.ground)(q.x, q.z));
+                }
+                let want = g + self.cfg.flight.over_ground_m as f64;
+                self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
             }
-            let want = g + self.cfg.flight.over_ground_m as f64;
-            self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
             self.cam.pitch = self.cfg.start_camera.pitch + 0.05 * (t * 0.23).sin();
             if let Some(id) = self.cfg.bench_lamp {
                 let at = self.cam.pos + 6. * heading.as_dvec3();

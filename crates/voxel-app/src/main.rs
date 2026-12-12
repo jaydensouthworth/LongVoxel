@@ -199,6 +199,8 @@ struct Args {
     bench_sun: bool,
     /// Carry a point light during the benchmark flight.
     bench_lamp: bool,
+    /// Keep the benchmark camera at the exact start, with the usual looking motion.
+    bench_tripod: bool,
     /// Height the benchmark flight holds over the ground ahead, metres.
     bench_agl: Option<f32>,
     /// Start from the long view: high over the spawn point, looking out.
@@ -323,6 +325,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         bench_speed: None,
         bench_sun: false,
         bench_lamp: false,
+        bench_tripod: false,
         bench_agl: None,
         vista: false,
         stream_test: None,
@@ -457,6 +460,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--bench-speed" => a.bench_speed = Some(val().parse().unwrap()),
             "--bench-sun" => a.bench_sun = true,
             "--bench-lamp" => a.bench_lamp = true,
+            "--bench-tripod" => a.bench_tripod = true,
             "--bench-agl" => a.bench_agl = Some(val().parse().unwrap()),
             "--vista" => {
                 // (a --yaw, --pitch or --bench-agl after it still applies)
@@ -3452,6 +3456,11 @@ fn main() -> Result<()> {
     let tour = scene.tour()?;
     let vista = if args.vista { scene.view("vista")? } else { None };
     let spawns = scene.stage().carrying::<voxel_scene::kinds::Spawn>()?;
+    if args.bench_tripod {
+        anyhow::ensure!(args.view && args.bench_secs > 0., "--bench-tripod requires --view --bench SECONDS");
+        anyhow::ensure!(args.bench_speed.is_none() && args.bench_agl.is_none(), "--bench-tripod holds position and cannot set a flight speed or altitude");
+        log::info!("BENCH tripod, holding the exact start point while looking around");
+    }
     let bench_sun = if args.bench_sun {
         anyhow::ensure!(args.view && args.bench_secs > 0., "--bench-sun requires --view --bench SECONDS");
         let (record, sun) = scene.stage().carrying::<voxel_scene::kinds::Sun>()?
@@ -3753,6 +3762,7 @@ fn main() -> Result<()> {
                 bench_secs: args.bench_secs,
                 bench_sun,
                 bench_lamp,
+                bench_tripod: args.bench_tripod,
                 after_settle,
                 exit_after_s: args.exit_after_s,
                 world: world_info,
