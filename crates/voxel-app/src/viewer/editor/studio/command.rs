@@ -13,6 +13,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("generate ", "Edit the generator or a scatter rule", ""),
     ("sculpt ", "Brush into a voxel layer", ""),
+    ("layer ", "Choose the file for scene edits", ""),
+    ("revert", "Revert selected entities in this file", ""),
+    ("wlayer", "Save active scene layer only", ""),
     ("find ", "Jump to an entity by name or ID", "/"),
     ("browse", "Choose a source file for import", "i Tab"),
     ("new ", "Create a scene root", "n"),
@@ -185,6 +188,49 @@ impl Line {
             })
         };
         match head {
+            "layer" | "layers" => {
+                let stack = scene.stack();
+                let dirty = stack.dirty();
+                let owner = selected.map(|row| scene.stage().defining_layer(row));
+                for i in (0..stack.file_layer_count()).rev() {
+                    let l = &stack.layers()[i];
+                    let file = super::layers::filename(scene, i);
+                    let index = (i + 1).to_string();
+                    let root = i + 1 == stack.file_layer_count();
+                    if !(matches(&index)
+                        || matches(&l.name)
+                        || matches(&file)
+                        || root && matches("root")
+                        || owner == Some(i) && matches("source"))
+                    {
+                        continue;
+                    }
+                    let editable = stack.writable(i).is_ok();
+                    let hint = if !editable {
+                        "lock"
+                    } else if i == stack.target() {
+                        "write"
+                    } else if root {
+                        "root"
+                    } else if owner == Some(i) {
+                        "src"
+                    } else {
+                        "share"
+                    };
+                    let flag = if dirty.contains(&i) { "[+] " } else { "" };
+                    let detail = format!(
+                        "{flag}{file}   {} entities   {} overrides",
+                        l.entities.len(),
+                        l.over.entities.0.len()
+                    );
+                    self.results.push(Choice {
+                        text: format!("layer {index}"),
+                        detail,
+                        hint,
+                        run: true,
+                    });
+                }
+            }
             "generate" | "gen" => {
                 for (name, _) in scene.defs("layer") {
                     let Ok(params) = scene.layer_parameters(name) else {

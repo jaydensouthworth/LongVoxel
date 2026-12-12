@@ -31,8 +31,32 @@ pub(super) struct Value {
     pub label: String,
     pub text: String,
     pub row: usize,
+    overridden: bool,
     property: Property,
     pub(super) hint: Option<FieldHint>,
+}
+impl Property {
+    fn field(&self) -> Option<(&str, &str)> {
+        Some(match self {
+            Property::Axis(_) => ("Transform", "at"),
+            Property::Turn(_) => ("Transform", "rot"),
+            Property::Scale => ("Transform", "scale"),
+            Property::Field(k, f) | Property::Element(k, f, _) => (k.as_str(), f.as_str()),
+            _ => return None,
+        })
+    }
+    fn overridden(&self, change: &voxel_scene::OverRec) -> bool {
+        match self {
+            Self::Name => change.name.is_some(),
+            Self::Parent => change.parent.is_some(),
+            _ => self.field().is_some_and(|(part, field)| {
+                change
+                    .parts
+                    .get(part)
+                    .is_some_and(|fields| fields.get(field).is_some())
+            }),
+        }
+    }
 }
 impl Value {
     pub(super) fn is_patrol(&self) -> bool {
@@ -52,6 +76,7 @@ enum Row {
 #[derive(Default)]
 pub(super) struct Inspector {
     owner: Option<Id>,
+    pub(super) overrides: bool,
     revision: Option<u64>,
     layer: usize,
     collapsed: HashSet<String>,
@@ -127,6 +152,7 @@ impl Inspector {
             label: label.to_owned(),
             text,
             row: self.rows.len(),
+            overridden: false,
             hint: match property {
                 Property::Axis(_) => Some(FieldHint::Number {
                     unit: "m",
@@ -182,6 +208,7 @@ impl Inspector {
         self.layer = scene.stack().target();
         self.values.clear();
         self.rows.clear();
+        self.overrides = false;
         let Some(row) = id.and_then(|id| scene.row_of(id)) else {
             return;
         };
@@ -269,6 +296,16 @@ impl Inspector {
                 }
             }
         }
+        if let Some(change) = scene.stack().layers()[self.layer]
+            .over
+            .entities
+            .get(&rec.id.0)
+        {
+            self.overrides = true;
+            for v in &mut self.values {
+                v.overridden = v.property.overridden(change);
+            }
+        }
         self.cursor = self.cursor.min(self.values.len().saturating_sub(1));
         self.scroll(0);
     }
@@ -285,22 +322,8 @@ impl Inspector {
         );
         let rec = &scene.stage().entities()[scene.row_of(id).context("Selection removed")?];
         let v = self.get(index).context("Select a field")?;
-        let (kind, key) = match &v.property {
-            Property::Axis(_) => ("Transform", "at"),
-            Property::Turn(_) => ("Transform", "rot"),
-            Property::Scale => ("Transform", "scale"),
-            Property::Field(k, f) | Property::Element(k, f, _) => (k.as_str(), f.as_str()),
-            _ => anyhow::bail!("Choose a component field"),
-        };
-        let layer = &scene.stack().layers()[self.layer];
-        let overridden = layer
-            .over
-            .entities
-            .get(&rec.id.0)
-            .and_then(|over| over.parts.get(kind))
-            .and_then(|p| p.get(key))
-            .is_some();
-        let value = if overridden {
+        let (kind, key) = v.property.field().context("Choose a component field")?;
+        let value = if v.overridden {
             None
         } else {
             let fields = scene
@@ -505,6 +528,9 @@ fn value(
             BASE
         },
     );
+    if v.overridden {
+        ui.box_at(x + 2., y + 24., w - 4., 1., GOLD);
+    }
     if focus || editing {
         ui.box_at(x, y, 2., 25., ACCENT);
         if editing {
@@ -690,7 +716,21 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             .to_string_lossy()
             .into_owned()
     };
-    ui.label(55., 87., w - 108., Mono, 13., &source, MUTED);
+    if state.inspector.overrides {
+        let hot = ui.target(w - 124., 77., 74., 21., Action::Revert);
+        ui.label(
+            w - 121.,
+            87.,
+            70.,
+            Mono,
+            13.,
+            ":revert",
+            if hot { WHITE } else { GOLD },
+        );
+        ui.label(55., 87., w - 184., Mono, 13., &source, MUTED);
+    } else {
+        ui.label(55., 87., w - 108., Mono, 13., &source, MUTED);
+    }
     let enabled = !rec.off;
     let hot = ui.target(w - 48., 55., 38., 40., Action::Enabled);
     ui.label(

@@ -46,6 +46,7 @@ mod camera;
 mod component;
 pub use component::{TransformHistory, TransformPreview};
 mod entities;
+mod overrides;
 pub(crate) mod revision;
 pub use entities::{ReparentMode, SelectionTransform};
 mod structural;
@@ -277,6 +278,9 @@ impl Scene {
     }
 
     fn apply_rows(&mut self, change: Change, layer: usize) -> Result<Change> {
+        if layer + 1 < self.stack.file_layer_count() {
+            self.check_override_order(&change, layer)?;
+        }
         if let Some(done) = self.apply_component(&change, layer)? { return Ok(done); }
         if let Some(done) = self.apply_structure(&change, layer)? { return Ok(done); }
         let was_dirty = self.stack.dirty().contains(&layer);

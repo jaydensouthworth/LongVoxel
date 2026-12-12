@@ -13,6 +13,7 @@ mod gallery;
 mod icons;
 mod input;
 mod inspector;
+mod layers;
 mod layout;
 mod material;
 mod media;
@@ -79,6 +80,8 @@ enum Action {
     CloseWorld,
     PromptGenerate,
     WriteLayer(String),
+    TargetLayer(Option<usize>),
+    Revert,
     Focus(Focus),
     Prompt(Prompt),
     Clear(Prompt),

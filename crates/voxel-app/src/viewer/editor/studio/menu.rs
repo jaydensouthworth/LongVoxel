@@ -119,6 +119,38 @@ pub(super) fn path(ui: &mut Ui, state: &State, scene: &Scene) {
     if end - x < 68. {
         return;
     }
+    // The shared target remains visible while focus moves between docks.
+    let layers = scene.stack();
+    let shared = state.playing.is_none() && layers.target() + 1 < layers.file_layer_count();
+    let x = if state.playing.is_none() && layers.file_layer_count() > 1 {
+        let width = if shared { end - x } else { 32. };
+        let hot = ui.target(x, 3., width, ui.h - 6., Action::TargetLayer(None));
+        let color = if hot {
+            WHITE
+        } else if shared {
+            GOLD
+        } else {
+            MUTED
+        };
+        ui.icon(Icon::Layers, x + 13., y, 17., color);
+        if shared {
+            let name = super::layers::filename(scene, layers.target());
+            let flag = if state.modified { "[+] " } else { "" };
+            ui.label(
+                x + 28.,
+                y,
+                width - 29.,
+                Mono,
+                15.,
+                &format!("{flag}#{} > {name}  [shared]", layers.target() + 1),
+                color,
+            );
+            return;
+        }
+        x + width
+    } else {
+        x
+    };
     let file = scene
         .root_file()
         .file_name()
@@ -344,6 +376,9 @@ impl Editor {
                 m.command("Reload from disk", ":reload", "reload");
                 m.action("Save", "^S", A::Save).split = true;
                 m.action("Save as...", "^Sh-S", A::Files(File::SaveAs));
+                m.action("Scene layers...", ":layers", A::TargetLayer(None))
+                    .split = true;
+                m.command("Save active file", ":wlayer", "wlayer");
                 m.action("Import asset...", "i", A::Import).split = true;
                 m.command("Save and quit", ":wq", "wq").split = true;
                 m.command("Quit", ":q", "quit");
@@ -448,6 +483,8 @@ impl Editor {
                 m.command("Ungroup", "^Sh-G", "ungroup");
                 m.prompt("Parent to...", "", "parent ");
                 m.command("Move to root", "", "parent /");
+                m.action("Revert in this layer", ":revert", A::Revert)
+                    .enabled = s.inspector.overrides || self.selection_ids().len() > 1;
                 m.prompt("Export prefab...", "", "export ").split = true;
                 m.action("Delete", "Del", A::Delete).split = true;
             }

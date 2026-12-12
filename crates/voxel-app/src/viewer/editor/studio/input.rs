@@ -411,6 +411,8 @@ impl Editor {
             }
             Action::Grid => self.set_grid("")?,
             Action::World => self.show_world(scene),
+            Action::TargetLayer(index) => self.target_layer(scene, index)?,
+            Action::Revert => return self.layer_command(scene, "revert", ""),
             Action::CloseWorld => {
                 self.close_world();
                 self.focus_dock(Focus::Inspector);
@@ -852,6 +854,9 @@ impl Editor {
                 return Ok(Request::Changed);
             }
             "world" => Action::World,
+            "layer" | "layers" | "revert" | "wlayer" => {
+                return self.layer_command(scene, head, arg)
+            }
             "generate" | "gen" if arg.is_empty() => Action::PromptGenerate,
             "generate" | "gen" => return self.generate(scene, arg),
             "sculpt" => Action::WriteLayer(arg.into()),

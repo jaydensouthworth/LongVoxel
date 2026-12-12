@@ -555,7 +555,7 @@ impl Stack {
     }
 
     /// Can this layer be written to? What says why not.
-    pub(crate) fn writable(&self, i: usize) -> Result<()> {
+    pub fn writable(&self, i: usize) -> Result<()> {
         ensure!(!self.playing() || i == self.layers.len() - 1, "play changes belong to the session layer");
         self.check_layer(i)
     }
@@ -1000,6 +1000,13 @@ impl Stage {
             .transpose()
     }
 
+    /// Index of the source layer that introduces this entity. For a
+    /// linked member this is the layer that places the instance. The
+    /// member's template file is available separately via defined_in.
+    pub fn defining_layer(&self, row: usize) -> usize {
+        self.from[row]
+    }
+
     pub(crate) fn defining_row(&self, row: usize) -> (usize, usize) {
         (self.from[row], self.file_rows[row])
     }
@@ -1033,9 +1040,13 @@ impl Stage {
         (&self.files[layer], self.made[layer])
     }
 
+    pub(crate) fn definition_layer(&self, kind: &str, name: &str) -> Option<usize> {
+        self.def_from.get(&(kind.to_owned(), name.to_owned())).copied()
+    }
+
     /// The file of the layer that defines a definition.
     pub fn def_defined_in(&self, kind: &str, name: &str) -> Option<&Path> {
-        self.def_from.get(&(kind.to_string(), name.to_string())).map(|layer| self.files[*layer].as_path())
+        self.definition_layer(kind, name).map(|layer| self.files[layer].as_path())
     }
 
     /// The strongest file that wrote this field, falling back to the file

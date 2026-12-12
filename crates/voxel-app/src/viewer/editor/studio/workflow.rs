@@ -1969,3 +1969,95 @@ fn tab_cycles_panels_without_starting_play_and_preserves_prompt_completion() -> 
     assert!(!e.playing());
     Ok(())
 }
+
+#[test]
+fn layered_files_revert_only_selection_and_keep_undo_bound_to_original_file() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = std::env::temp_dir().join(format!("lv-layers-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    project.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["footsteps".into()].into(),
+            ..Default::default()
+        },
+    )?;
+    let p = Project::find(&dir)?;
+    let file = p.scene("footsteps");
+    let open = || Scene::read(&file, &reg, &Overrides::default());
+    let mut s = open()?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    let name = |s: &Scene, id: &str| {
+        s.stage().entities()[s.stage().row(id).unwrap()]
+            .name
+            .clone()
+    };
+    let root = s.stack().target();
+    let base = s.stage().defining_layer(s.stage().row("courier").unwrap());
+    assert!(base < root);
+    let original = std::fs::read(&file)?;
+    for cmd in [
+        "select courier",
+        "rename Lead",
+        "select view",
+        "rename Scout",
+        "move 1 0 0",
+    ] {
+        ex(&mut e, &mut s, cmd)?;
+    }
+    let before = s.stack().layers()[root].over.entities.clone();
+    assert_eq!(before.len(), 2);
+    ex(&mut e, &mut s, "revert")?;
+    assert_eq!(name(&s, "courier"), "Lead");
+    assert_eq!(name(&s, "view"), "");
+    ex(&mut e, &mut s, "layer source")?;
+    assert_eq!(s.stack().target(), base);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(s.stack().layers()[root].over.entities, before);
+    assert_eq!(s.stack().dirty(), [root]);
+    send(&mut e, &mut s, KeyR, None, Mods::CONTROL)?;
+    let bad = voxel_scene::Change::Rename {
+        id: voxel_scene::IdText("boot.left".into()),
+        name: "Later".into(),
+    };
+    assert!(s
+        .apply(voxel_scene::Change::Group(vec![
+            voxel_scene::Change::Rename {
+                id: voxel_scene::IdText("view".into()),
+                name: "Earlier".into()
+            },
+            bad,
+        ]))
+        .is_err());
+    assert_eq!(name(&s, "view"), "");
+    assert_eq!(s.stack().dirty(), [root]);
+    ex(&mut e, &mut s, "rename Survey")?;
+    assert_eq!(s.stack().dirty(), [base, root]);
+    ex(&mut e, &mut s, "wlayer")?;
+    assert_eq!(std::fs::read(&file)?, original);
+    assert_eq!(s.stack().dirty(), [root]);
+    let intermediate = open()?;
+    assert_eq!(name(&intermediate, "view"), "Survey");
+    assert_eq!(name(&intermediate, "courier"), "");
+    ex(&mut e, &mut s, "layer root")?;
+    assert_eq!(s.stack().target(), root);
+    send(&mut e, &mut s, KeyS, None, Mods::CONTROL)?;
+    let saved = open()?;
+    assert_eq!(name(&saved, "view"), "Survey");
+    assert_eq!(name(&saved, "courier"), "Lead");
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(s.stack().dirty(), [base]);
+    assert_eq!(name(&s, "view"), "");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

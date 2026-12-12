@@ -18,6 +18,7 @@ pub(super) struct Field {
 enum Row {
     Heading(String, String),
     Info(String, String),
+    Source(usize, String),
     Parameter(usize),
     Brush(String),
 }
@@ -94,16 +95,11 @@ impl World {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            self.rows.push(Row::Info(
-                if i == source.target() {
-                    "write >".into()
-                } else if i >= source.file_layer_count() {
-                    "session".into()
-                } else {
-                    "include".into()
-                },
-                name,
-            ));
+            self.rows.push(if i < source.file_layer_count() {
+                Row::Source(i, name)
+            } else {
+                Row::Info("session".into(), name)
+            });
         }
         Ok(())
     }
@@ -295,6 +291,45 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, world: &World) {
             Row::Info(key, value) => {
                 ui.label(14., cy, x - 17., Mono, 14., key, MUTED);
                 ui.label(x + 4., cy, w - x - 13., Mono, 14., value, TEXT);
+            }
+            Row::Source(i, file) => {
+                let stack = scene.stack();
+                let active = *i == stack.target();
+                let allow = state.playing.is_none() && stack.writable(*i).is_ok();
+                let hot = allow && ui.target(10., top, w - 20., ROW, Action::TargetLayer(Some(*i)));
+                let root = *i + 1 == stack.file_layer_count();
+                let color = if hot {
+                    WHITE
+                } else if active {
+                    if root {
+                        ACCENT
+                    } else {
+                        GOLD
+                    }
+                } else if allow {
+                    TEXT
+                } else {
+                    MUTED
+                };
+                let key = if active {
+                    "write >"
+                } else if !allow {
+                    "locked"
+                } else if root {
+                    "scene"
+                } else {
+                    "shared"
+                };
+                ui.label(
+                    14.,
+                    cy,
+                    x - 17.,
+                    Mono,
+                    14.,
+                    &format!("{:02} {key}", i + 1),
+                    color,
+                );
+                ui.label(x + 4., cy, w - x - 13., Mono, 14., file, color);
             }
             Row::Brush(name) => {
                 let hot = ui.target(10., top, w - 20., ROW, Action::WriteLayer(name.clone()));

@@ -239,6 +239,29 @@ preserve world poses. To reuse a branch, select its root and run
 `:export archway`. Find the new prefab in Assets. `:reset` clears overrides
 and `:unpack` makes ordinary entities from a linked instance.
 
+## Editing layered scenes
+
+**File → Scene layers** and `:layers` list the scene files from strongest
+to weakest, with dirty flags and counts of entities and sparse overrides.
+Type part of a filename, then **Tab** and **Enter**. You can also click a
+file under **World → composition**. Locked files are read-only.
+
+- `:layer root` writes changes in this scene, which is the default.
+  Editing an inherited entity here records only the changed fields.
+- `:layer source` selects the file that introduces the active entity.
+  For a linked member this is where the prefab was placed.
+  `:layer 1` selects the first file in composition order. The amber
+  filename in the title bar means edits affect a shared file. Other
+  scenes that include that file will pick up those changes on reload.
+- A gold underline in the Inspector marks an override in the active
+  file. The Inspector shows the final values, including any edits in
+  stronger files. `:revert` removes this file's overrides on the selected
+  entities together. It leaves definitions and other selections' overrides
+  intact. **u** and **Ctrl+R** follow the original file across layer switches.
+- `:wlayer` writes only the active scene file. **Ctrl+S** writes all
+  changed files and voxel stores. Choose the voxel brush destination
+  separately with `:sculpt`.
+
 ## Worlds and brushes
 
 **Ctrl+N** presents the recipes in the game's registry. Workshop starts
