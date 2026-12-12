@@ -355,3 +355,95 @@ fn parallel_rows_keep_independent_sun_visibility() -> Result<()> {
     assert!(sun.iter().all(|&v| v > 247.), "sun {sun:?}");
     Ok(())
 }
+
+// A moving light invalidates the old samples every frame. Over the
+// normal lifetime of one cache entry the visible texels of this floor
+// fill several tables, even in the small test viewport.
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn continuous_sun_changes_cannot_exhaust_the_shadow_cache() -> Result<()> {
+    let scene = room(0, 0)?;
+    scene.voxels()?.edit(|edits| {
+        // Uniform floor. The screen keeps the central test rectangle
+        // in shadow throughout the turn, including the sudden changes.
+        edits.fill(
+            Shape::Box {
+                lo: [-224, 192, -192],
+                hi: [255, 192, 191],
+            },
+            1,
+        );
+        edits.fill(
+            Shape::Box {
+                lo: [216, 193, -220],
+                hi: [216, 580, 220],
+            },
+            1,
+        );
+    });
+    let cache = std::env::temp_dir().join(format!("longvoxel-sun-turn-{}", std::process::id()));
+    std::fs::create_dir_all(&cache)?;
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: cache.clone(),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let mut gpu = Gpu::new(false)?;
+    let world = GpuWorld::new(&mut gpu, &built.world, 64, 256)?;
+    let mut renderer = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    renderer
+        .inner
+        .bind_world(&gpu, &world.nodes, &world.mats, &world.normals, built.info);
+    renderer.inner.set_materials(&mut gpu, scene.materials())?;
+    let mut env = scene.env();
+    let mut setup = frame(0, 0);
+    setup.debug = 6.;
+    setup.camera.pitch = -std::f32::consts::FRAC_PI_2;
+    setup.camera.pos = DVec3::new(0., 383., 0.) / 16.;
+    let mut results = Vec::new();
+    for i in 0..721 {
+        let offset = if i < 360 {
+            if i % 2 == 0 {
+                -0.13
+            } else {
+                0.13
+            }
+        } else {
+            0.13 * (i as f32 * 0.01).sin()
+        };
+        env.sun_dir = glam::Vec3::new(1., 1., offset).normalize();
+        renderer.inner.set_environment(env);
+        renderer.render(&mut gpu, &setup)?;
+        if i > 0 && i % 90 == 0 {
+            let image = renderer.read_pixels(&gpu)?;
+            let mut total = 0.;
+            for y in HEIGHT / 4..3 * HEIGHT / 4 {
+                for x in WIDTH / 4..3 * WIDTH / 4 {
+                    total += f64::from(image[4 * (y * WIDTH + x) as usize]);
+                }
+            }
+            results.push(total * 4. / f64::from(HEIGHT * WIDTH));
+        }
+    }
+    // A large jump must also update the same faces after a camera cut.
+    renderer.inner.discard_camera_history();
+    env.sun_dir = glam::Vec3::new(-1., 1., 0.).normalize();
+    renderer.inner.set_environment(env);
+    for _ in 0..64 {
+        renderer.render(&mut gpu, &setup)?;
+    }
+    let exposed = patch(&renderer.read_pixels(&gpu)?, WIDTH / 2, HEIGHT / 2);
+    renderer.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    std::fs::remove_dir_all(cache)?;
+    eprintln!("sun visibility during turn {results:?}, opposite direction {exposed:?}");
+    assert!(
+        results.iter().all(|&v| v < 8.),
+        "lost a shadow during continuous sun motion: {results:?}"
+    );
+    assert!(
+        exposed[0] > 247.,
+        "stale shadow after turning around: {exposed:?}"
+    );
+    Ok(())
+}

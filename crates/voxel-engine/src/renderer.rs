@@ -1150,7 +1150,7 @@ impl TraceRenderer {
     }
 
     pub fn set_environment(&mut self, env: Environment) {
-        if self.env != env && self.last.is_some() {
+        if self.env != env && self.initialized {
             if self.env.sun_dir != env.sun_dir || self.env.sun_radius != env.sun_radius {
                 self.local_generation = self.local_generation.wrapping_add(1).max(1);
             }

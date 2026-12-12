@@ -24,7 +24,10 @@ const uint LC_STALE = 96u;
 // every eight rewrote every entry on screen and cost a sixth of a
 // millisecond more than the rest.
 uint lcStamp(uint slot) {
-    return ((uint(pc.light.x) + (slot & 7u)) >> 3) & 0xFFFFu;
+    // A generation change makes every earlier key unreachable. Advance
+    // eviction by one lifetime too, or successive edits fill the cache
+    // with inaccessible slots and the shaded surfaces go bright.
+    return (((uint(pc.light.x) + (slot & 7u)) >> 3) + pc.localLights.y * LC_STALE) & 0xFFFFu;
 }
 
 // The normal of the voxel face the primary or reflected ray entered.
