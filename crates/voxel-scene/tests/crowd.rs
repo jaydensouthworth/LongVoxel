@@ -594,3 +594,152 @@ fn preview_reuses_exact_paths_repaces_pairs_and_forgets_edited_ground() -> Resul
     assert!(changed.walk_stats().diverted > shared.walk_stats().diverted);
     Ok(())
 }
+
+#[test]
+fn delayed_orders_survive_motion_but_yield_to_newer_intents() -> Result<()> {
+    use voxel_scene::crowd::{Destination, PathSearch, Snapshot};
+    let s = scene(&SOURCE.replace("(32, 64)", "(4, 4)"))?;
+    let mut crowd = s.crowd()?;
+    let group = s.id("lake.1").unwrap();
+    assert_eq!(crowd.mark_formation(Some(group), false), 16);
+    let ids = crowd
+        .world()
+        .read::<Unit>()
+        .iter()
+        .filter(|(_, u)| u.selected())
+        .map(|(_, u)| u.id())
+        .collect::<Vec<_>>();
+    let mut march = crowd
+        .plan_selected(Destination::Rally(DVec3::new(428., 8., 342.)))?
+        .planner();
+    assert_eq!(march.remaining(), 16);
+    let mut search = PathSearch::default();
+    let first = march.next_batch(4).unwrap();
+    for _ in 0..180 {
+        crowd.step(DT)?;
+    }
+    let mut report = crowd.apply_orders(first, &mut search);
+    assert_eq!(report.accepted, 4);
+    assert_eq!(crowd.mark_units(&[ids[5], ids[5], ids[9]], false), 2);
+    assert_eq!(crowd.halt_selected(), 2);
+    let hold = crowd.unit(ids[5]).unwrap().position();
+    while let Some(batch) = march.next_batch(3) {
+        report += crowd.apply_orders(batch, &mut search);
+    }
+    assert_eq!(
+        (report.accepted, report.superseded, report.unreachable),
+        (14, 2, 0)
+    );
+    for _ in 0..80 {
+        crowd.step(DT)?;
+    }
+    assert_eq!(crowd.unit(ids[5]).unwrap().position(), hold);
+    assert!(crowd.unit(ids[0]).unwrap().goal().z < 346.);
+    let mut snapshot = Snapshot::default();
+    snapshot.capture(&crowd);
+    let rect = SelectionFrustum::new(&overview(), VIEW, [0., 0.], [1200., 1350.], 0., 2000.)?;
+    let mut seen = Vec::new();
+    let mut now = Vec::new();
+    snapshot.select(&rect, Selection::Contained, 0.3, &mut seen)?;
+    crowd.select(&rect, Selection::Contained, 0.3, &mut now)?;
+    assert!(!seen.is_empty());
+    assert_eq!(seen, now);
+    let here = crowd.unit(ids[0]).unwrap().interpolated(0.3);
+    let eye = here + 3. * DVec3::Y;
+    for _ in 0..200 {
+        crowd.step(DT)?;
+    }
+    assert_eq!(snapshot.pick(eye, -DVec3::Y, 4., 0.3)?.unwrap().id, ids[0]);
+    assert!(snapshot.pick(eye, -DVec3::Y, 0.2, 0.3)?.is_none());
+    let mut a = crowd.plan_selected(Destination::Rejoin)?.planner();
+    let old = a.next_batch(2).unwrap();
+    crowd.seek_patrol(200, DT)?;
+    assert_eq!(crowd.apply_orders(old, &mut search).superseded, 2);
+    let mut fork = crowd.fork_preview();
+    let b = crowd
+        .plan_selected(Destination::Rejoin)?
+        .planner()
+        .next_batch(2)
+        .unwrap();
+    assert_eq!(fork.apply_orders(b, &mut search).superseded, 2);
+    Ok(())
+}
+
+#[test]
+fn rally_slots_divert_around_voxel_walls_and_return_to_patrol() -> Result<()> {
+    use glam::Vec3Swizzles;
+    use voxel_scene::crowd::{Destination, OrderReport, PathSearch};
+    let body = SOURCE.replace("(32, 64)", "(2, 4)").replacen(
+        "rig: \"worker\"",
+        "grounded: true, rig: \"worker\"",
+        1,
+    );
+    let s = scene(&body)?;
+    s.voxels()?.edit(|l| {
+        l.fill(
+            voxel_engine::edit::Shape::Box {
+                lo: [401 * 16, 128, 371 * 16],
+                hi: [403 * 16 - 1, 172, 377 * 16 - 1],
+            },
+            1,
+        )
+    });
+    let mut c = s.crowd()?;
+    assert_eq!(c.mark_formation(s.id("lake.1"), false), 8);
+    let ids = c
+        .world()
+        .read::<Unit>()
+        .iter()
+        .filter(|(_, u)| u.selected())
+        .map(|(_, u)| u.id())
+        .collect::<Vec<_>>();
+    let mut search = PathSearch::default();
+    let outside = c
+        .plan_selected(Destination::Translate(DVec3::Z * 200.))?
+        .planner()
+        .next_batch(10)
+        .unwrap();
+    assert_eq!(c.apply_orders(outside, &mut search).unreachable, 8);
+    assert!(ids.iter().all(|&id| c.unit(id).unwrap().on_patrol()));
+    let plan = c.plan_selected(Destination::Rally(DVec3::new(409., 0., 374.)))?;
+    let mut builder = std::thread::spawn(move || plan.planner()).join().unwrap();
+    let mut report = OrderReport::default();
+    while let Some(batch) = builder.next_batch(3) {
+        for _ in 0..40 {
+            c.step(DT)?;
+        }
+        report += c.apply_orders(batch, &mut search);
+    }
+    assert_eq!(report.accepted, 8);
+    assert!(report.diverted >= 4);
+    for _ in 0..1200 {
+        c.step(DT)?;
+        for &id in &ids {
+            let u = c.unit(id).unwrap();
+            assert!(c
+                .walk_map(id)
+                .unwrap()
+                .straight(u.interpolated(0.).xz(), u.position().xz()));
+        }
+    }
+    let positions: Vec<_> = ids
+        .iter()
+        .map(|&id| c.unit(id).unwrap().position())
+        .collect();
+    for (i, p) in positions.iter().enumerate() {
+        assert!(p.x > 406.);
+        assert!(positions[..i].iter().all(|q| p.distance(*q) > 0.8));
+    }
+    let batch = c
+        .plan_selected(Destination::Rejoin)?
+        .planner()
+        .next_batch(8)
+        .unwrap();
+    assert_eq!(c.apply_orders(batch, &mut search).accepted, 8);
+    assert!(ids.iter().all(|&id| c.unit(id).unwrap().rejoining()));
+    for _ in 0..1200 {
+        c.step(DT)?;
+    }
+    assert!(ids.iter().all(|&id| c.unit(id).unwrap().on_patrol()));
+    Ok(())
+}

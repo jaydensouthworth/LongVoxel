@@ -278,3 +278,106 @@ fn forest_change_one_route() -> Result<()> {
     }
     Ok(())
 }
+
+/// A separate traversal run for game orders. The CPU search works on an
+/// immutable copy while all 65,536 units keep walking. Timing here is for
+/// diagnosis. Native presentation is measured by the fullscreen viewer.
+#[test]
+#[ignore = "65,536 live orders on a wooded ridge, diversion and return"]
+fn forest_player_orders() -> Result<()> {
+    use voxel_scene::crowd::{Destination, OrderReport, PathSearch};
+    let s = scene("ridgeline64")?;
+    let mut crowd = s.crowd()?;
+    let total = crowd.mark_formation(None, false);
+    assert_eq!(total, 65536);
+    let mut search = PathSearch::default();
+    let dt = 1. / 60.;
+    let mut ticks = 0;
+    let mut checks = 0u64;
+    let mut most = 0f64;
+    let mut issue = |crowd: &mut voxel_scene::crowd::Crowd,
+                     goal: Destination|
+     -> Result<OrderReport> {
+        let begin = Instant::now();
+        let orders = crowd.plan_selected(goal)?;
+        let count = orders.count();
+        let captured = begin.elapsed();
+        let (tx, rx) = std::sync::mpsc::sync_channel(3);
+        let worker = std::thread::spawn(move || {
+            let mut builder = orders.planner();
+            while let Some(batch) = builder.next_batch(512) {
+                if tx.send(batch).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut first = None;
+        let mut report = OrderReport::default();
+        let mut spent = vec![];
+        loop {
+            // One simulation frame, including orders, at a time.
+            crowd.step(dt)?;
+            ticks += 1;
+            for (_, u) in crowd.world().read::<Unit>().iter() {
+                let from = u.interpolated(0.);
+                let p = u.position();
+                let map = crowd.walk_map(u.id()).unwrap();
+                assert!(map.straight(from.xz(), p.xz()));
+                assert!((map.surface(p.xz()).unwrap().height - p.y).abs() < 1e-6);
+                most = most.max(p.xz().distance(from.xz()) / dt);
+                checks += 1;
+            }
+            match rx.try_recv() {
+                Ok(batch) => {
+                    first.get_or_insert_with(|| begin.elapsed());
+                    let start = Instant::now();
+                    report += crowd.apply_orders(batch, &mut search);
+                    spent.push(start.elapsed());
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+        worker.join().unwrap();
+        spent.sort();
+        eprintln!("{goal:?}  {report:?}   capture {captured:?} first {first:?} applied in {:?} batch p99 {:?}",
+            begin.elapsed(),spent[spent.len()*99/100]);
+        assert_eq!(report.total(), count);
+        assert_eq!(report.superseded, 0);
+        Ok(report)
+    };
+    let shift = issue(&mut crowd, Destination::Translate(DVec3::new(8., 0., 5.)))?;
+    assert_eq!(shift.accepted, total);
+    assert!(shift.diverted > 100 && shift.relocated > 100);
+    let mut destinations = HashSet::new();
+    for (_, u) in crowd.world().read::<Unit>().iter() {
+        if !u.on_patrol() {
+            let goal = u.goal();
+            assert!(destinations.insert((goal.x.to_bits(), goal.z.to_bits())));
+        }
+    }
+    assert_eq!(destinations.len(), total);
+    let first = crowd.world().read::<Unit>().iter().next().unwrap().1.id();
+    let group = crowd.formation(first).unwrap();
+    assert_eq!(crowd.mark_formation(Some(group), false), 4096);
+    let center = crowd
+        .world()
+        .read::<Unit>()
+        .iter()
+        .filter(|(_, u)| u.selected())
+        .map(|(_, u)| u.position())
+        .sum::<DVec3>()
+        / 4096.;
+    // A longer diversion with the surrounding companies still moving.
+    let long = issue(
+        &mut crowd,
+        Destination::Rally(center + DVec3::new(75., 0., 33.)),
+    )?;
+    assert!(long.accepted > 3900 && long.diverted > 1000);
+    crowd.mark_formation(None, false);
+    let home = issue(&mut crowd, Destination::Rejoin)?;
+    assert_eq!(home.accepted, total);
+    eprintln!("{ticks} ticks   {checks} checked steps   {most:.5} m/s peak");
+    assert!(most <= 4.01);
+    Ok(())
+}

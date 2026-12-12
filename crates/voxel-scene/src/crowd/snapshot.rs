@@ -140,3 +140,37 @@ impl Crowd {
         Ok(())
     }
 }
+
+impl Snapshot {
+    fn envelopes(&self, alpha: f32) -> impl Iterator<Item = (crate::Id, crate::Bounds)> + '_ {
+        self.poses.iter().map(move |p| {
+            let at = p.previous + p.delta * f64::from(alpha);
+            (
+                p.id,
+                super::queries::envelope(at, &self.models[p.model as usize]),
+            )
+        })
+    }
+
+    /// Pick exactly the poses being rendered, even while the simulation
+    /// is working on the next tick. Clip reach against terrain first.
+    pub fn pick(
+        &self,
+        eye: DVec3,
+        dir: DVec3,
+        reach: f64,
+        alpha: f32,
+    ) -> Result<Option<crate::spatial::BoxHit>> {
+        super::queries::pick(self.envelopes(alpha), eye, dir, reach, alpha)
+    }
+
+    pub fn select(
+        &self,
+        volume: &crate::spatial::SelectionFrustum,
+        mode: crate::spatial::Selection,
+        alpha: f32,
+        out: &mut Vec<crate::Id>,
+    ) -> Result<()> {
+        super::queries::select(self.envelopes(alpha), volume, mode, alpha, out)
+    }
+}

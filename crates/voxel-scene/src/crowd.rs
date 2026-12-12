@@ -7,6 +7,8 @@ mod spacing;
 pub use ground::WalkStats;
 pub use snapshot::Snapshot;
 mod movement;
+mod orders;
+pub use orders::{Company, Destination, MarchPlan, MarchPlanner, Orders, OrderReport};
 mod path;
 mod walk;
 pub use path::PathSearch;
@@ -144,6 +146,8 @@ pub struct Crowd {
     generation: std::sync::Arc<()>,
     walk_stats: WalkStats,
     walk_stamp: Option<walk::Stamp>,
+    // Reject late order batches from other worlds, seeks or edited maps.
+    order_epoch: std::sync::Arc<()>,
     spacing: Vec<spacing::Neighbors>,
     // Reused only for game-supplied collision resolution after separation.
     prior: Vec<movement::Prior>,
@@ -160,6 +164,7 @@ impl Default for Crowd {
             generation: Default::default(),
             walk_stats: WalkStats::default(),
             walk_stamp: None,
+            order_epoch: Default::default(),
             spacing: vec![],
             prior: vec![],
         }

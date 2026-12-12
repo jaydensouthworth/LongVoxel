@@ -22,6 +22,8 @@ pub struct Unit {
     pending: Option<Box<std::vec::IntoIter<DVec3>>>,
     pub(super) gradient: Vec2,
     selected: bool,
+    pub(super) intent: u32,
+    rejoining: bool,
     redirected: bool,
 }
 
@@ -49,6 +51,8 @@ impl Unit {
             phase,
             travel: 0.,
             selected: false,
+            intent: 0,
+            rejoining: false,
             redirected: false,
             target: at + group.patrol(slot).first().copied().unwrap_or_default(),
             waypoint: (!group.patrol(slot).is_empty()).then_some(0),
@@ -80,6 +84,29 @@ impl Unit {
     pub fn destination(&self) -> DVec3 {
         self.target
     }
+    /// Final point of the current individual order. On patrol, the next
+    /// authored corner is the only active destination.
+    pub fn goal(&self) -> DVec3 {
+        self.pending
+            .as_ref()
+            .and_then(|path| path.as_slice().last().copied())
+            .unwrap_or(self.target)
+    }
+
+    pub fn rejoining(&self) -> bool {
+        self.rejoining
+    }
+
+    pub(super) fn follow(&mut self, path: Vec<DVec3>, rejoin: bool) -> Result<()> {
+        let mut path = path.into_iter();
+        self.move_to(path.next().context("empty unit route")?)?;
+        if path.len() > 0 {
+            self.pending = Some(Box::new(path));
+        }
+        self.rejoining = rejoin;
+        Ok(())
+    }
+
     pub fn facing(&self) -> Vec2 {
         self.facing
     }
@@ -105,6 +132,8 @@ impl Unit {
             at.is_finite() && (at - self.at).length_squared().is_finite(),
             "invalid unit destination"
         );
+        self.intent = self.intent.wrapping_add(1);
+        self.rejoining = false;
         self.at = self.position();
         self.shift = DVec3::ZERO;
         self.target = at;
@@ -114,6 +143,8 @@ impl Unit {
     }
 
     pub fn halt(&mut self) {
+        self.intent = self.intent.wrapping_add(1);
+        self.rejoining = false;
         self.at = self.position();
         self.shift = DVec3::ZERO;
         self.target = self.at;
@@ -228,11 +259,16 @@ impl Unit {
                 let index = (waypoint as usize + 1) % route.len();
                 self.waypoint = Some(index as u32);
                 self.target = g.spawn_at(self.slot) + route[index];
-            } else if let Some(path) = &mut self.pending {
-                if let Some(next) = path.next() {
-                    self.target = next;
-                } else {
-                    self.pending = None;
+            } else if let Some(next) = self.pending.as_mut().and_then(|p| p.next()) {
+                self.target = next;
+            } else {
+                self.pending = None;
+                if self.rejoining {
+                    self.rejoining = false;
+                    if let Some(first) = g.patrol(self.slot).first() {
+                        self.waypoint = Some(0);
+                        self.target = g.spawn_at(self.slot) + *first;
+                    }
                 }
             }
         }
@@ -273,11 +309,7 @@ impl Crowd {
                 search.route(&ground.map, u.position().xz(), goal.xz(), &mut path),
                 "unreachable destination"
             );
-            let mut route = path.into_iter();
-            u.move_to(route.next().context("empty route")?)?;
-            if route.len() > 0 {
-                u.pending = Some(Box::new(route));
-            }
+            u.follow(path, false)?;
         } else {
             u.move_to(goal)?;
         }
@@ -474,6 +506,7 @@ impl Crowd {
     /// Cost is independent of the number of elapsed ticks.
     pub fn seek_patrol(&mut self, tick: u64, seconds: f64) -> Result<()> {
         ensure!(seconds.is_finite() && seconds > 0., "invalid patrol step");
+        self.order_epoch = Default::default();
         for area in &mut self.spacing {
             area.clear();
         }
@@ -584,6 +617,7 @@ impl Crowd {
             }
         }
         if !changes.is_empty() {
+            self.order_epoch = Default::default();
             for (_, unit) in self.world.write::<Unit>().iter_mut() {
                 let i = unit.group as usize;
                 if let Some((group, turn)) = &changes[i] {

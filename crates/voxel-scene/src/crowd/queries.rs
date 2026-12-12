@@ -6,16 +6,20 @@ use crate::{
 use anyhow::{ensure, Result};
 use glam::DVec3;
 
+pub(super) fn envelope(at: DVec3, model: &voxel_engine::crowd::Model) -> Bounds {
+    let center = at + DVec3::Y * f64::from(model.center_y());
+    let half = model.half_size().as_dvec3();
+    Bounds {
+        lo: (center - half).into(),
+        hi: (center + half).into(),
+    }
+}
+
 impl Crowd {
     pub fn bounds(&self, unit: &Unit, alpha: f32) -> Bounds {
         let group = &self.groups[unit.group as usize];
         let model = &self.models[group.model];
-        let center = unit.interpolated(alpha) + DVec3::Y * f64::from(model.center_y());
-        let half = model.half_size().as_dvec3();
-        Bounds {
-            lo: (center - half).into(),
-            hi: (center + half).into(),
-        }
+        envelope(unit.interpolated(alpha), model)
     }
 
     /// Query the same interpolation phase used for rendering. Bounds
@@ -27,68 +31,105 @@ impl Crowd {
         alpha: f32,
         out: &mut Vec<Id>,
     ) -> Result<()> {
-        ensure!(
-            (0.0..=1.).contains(&alpha),
-            "invalid interpolation fraction"
-        );
-        out.clear();
-        for (_, unit) in self.world.read::<Unit>().iter() {
-            if volume.matches(self.bounds(unit, alpha), mode) {
-                out.push(unit.id());
-            }
-        }
-        out.sort_unstable();
-        Ok(())
+        select(
+            self.world
+                .read::<Unit>()
+                .iter()
+                .map(|(_, u)| (u.id(), self.bounds(u, alpha))),
+            volume,
+            mode,
+            alpha,
+            out,
+        )
     }
 
     /// Nearest animation envelope. Set reach to the terrain ray hit to
     /// avoid selecting through hills and buildings.
     pub fn pick(&self, eye: DVec3, dir: DVec3, reach: f64, alpha: f32) -> Result<Option<BoxHit>> {
-        ensure!(
-            eye.is_finite()
-                && dir.is_finite()
-                && dir != DVec3::ZERO
-                && reach >= 0.
-                && reach.is_finite()
-                && (0.0..=1.).contains(&alpha),
-            "invalid crowd ray"
-        );
-        let dir = (dir / dir.abs().max_element()).normalize();
-        let mut best = None;
-        let mut far = reach;
-        let mut best_id = Id(u64::MAX);
-        'unit: for (_, u) in self.world.read::<Unit>().iter() {
-            let b = self.bounds(u, alpha);
-            let mut near = 0f64;
-            let mut end = far;
-            for axis in 0..3 {
-                let lo = b.lo[axis] - eye[axis];
-                let hi = b.hi[axis] - eye[axis];
-                if dir[axis] == 0. {
-                    if lo > 0. || hi < 0. {
-                        continue 'unit;
-                    }
-                } else {
-                    let a = lo / dir[axis];
-                    let b = hi / dir[axis];
-                    near = near.max(a.min(b));
-                    end = end.min(a.max(b));
-                    if near > end {
-                        continue 'unit;
-                    }
+        pick(
+            self.world
+                .read::<Unit>()
+                .iter()
+                .map(|(_, u)| (u.id(), self.bounds(u, alpha))),
+            eye,
+            dir,
+            reach,
+            alpha,
+        )
+    }
+}
+
+pub(super) fn select(
+    units: impl Iterator<Item = (Id, Bounds)>,
+    volume: &SelectionFrustum,
+    mode: Selection,
+    alpha: f32,
+    out: &mut Vec<Id>,
+) -> Result<()> {
+    ensure!(
+        (0.0..=1.).contains(&alpha),
+        "invalid interpolation fraction"
+    );
+    out.clear();
+    for (id, bounds) in units {
+        if volume.matches(bounds, mode) {
+            out.push(id);
+        }
+    }
+    out.sort_unstable();
+    Ok(())
+}
+
+pub(super) fn pick(
+    units: impl Iterator<Item = (Id, Bounds)>,
+    eye: DVec3,
+    dir: DVec3,
+    reach: f64,
+    alpha: f32,
+) -> Result<Option<BoxHit>> {
+    ensure!(
+        eye.is_finite()
+            && dir.is_finite()
+            && dir != DVec3::ZERO
+            && reach >= 0.
+            && reach.is_finite()
+            && (0.0..=1.).contains(&alpha),
+        "invalid crowd ray"
+    );
+    let dir = (dir / dir.abs().max_element()).normalize();
+    let mut best = None;
+    let mut far = reach;
+    let mut best_id = Id(u64::MAX);
+    'unit: for (id, b) in units {
+        let mut near = 0f64;
+        let mut end = far;
+        for axis in 0..3 {
+            let lo = b.lo[axis] - eye[axis];
+            let hi = b.hi[axis] - eye[axis];
+            if dir[axis] == 0. {
+                if lo > 0. || hi < 0. {
+                    continue 'unit;
+                }
+            } else {
+                let a = lo / dir[axis];
+                let b = hi / dir[axis];
+                near = near.max(a.min(b));
+                end = end.min(a.max(b));
+                if near > end {
+                    continue 'unit;
                 }
             }
-            if near < far || u.id() <= best_id {
-                best_id = u.id();
-                best = Some(BoxHit {
-                    id: u.id(),
-                    distance_m: near,
-                });
-                far = near;
-            }
         }
-        Ok(best)
+        if near < far || id <= best_id {
+            best_id = id;
+            best = Some(BoxHit {
+                id,
+                distance_m: near,
+            });
+            far = near;
+        }
     }
+    Ok(best)
 }
 
 impl Crowd {
@@ -97,7 +138,10 @@ impl Crowd {
     /// formations by their members in one pass, without looking up units.
     pub fn visit_envelopes(&self, alpha: f32, mut visit: impl FnMut(Id, Bounds)) {
         for (_, unit) in self.world.read::<Unit>().iter() {
-            visit(self.groups[unit.group as usize].id, self.bounds(unit, alpha));
+            visit(
+                self.groups[unit.group as usize].id,
+                self.bounds(unit, alpha),
+            );
         }
     }
 
