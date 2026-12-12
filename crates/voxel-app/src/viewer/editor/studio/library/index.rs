@@ -1,6 +1,11 @@
 //! The project library includes source files before their first import.
 //! Keep all filesystem access and dependency walks off the UI thread.
-use super::super::{asset_search::Key, gallery::Filter, icons::Icon, project};
+use super::super::{
+    asset_search::{Catalog, Key},
+    gallery::Filter,
+    icons::Icon,
+    project,
+};
 use super::{Bookmarks, Id};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -68,9 +73,6 @@ pub(super) struct Entry {
     pub path: String,
     pub file: PathBuf,
     pub kind: String,
-    pub key: Key,
-    pub aliases: String,
-    pub states: String,
     pub current: bool,
     pub missing: bool,
     pub linked: bool,
@@ -117,8 +119,22 @@ impl Entry {
         }
     }
 
-    fn update_states(&mut self) {
-        self.states.clear();
+    fn aliases(&self) -> String {
+        match &self.item {
+            Item::Definition {
+                filter: Some(k), ..
+            } => k.aliases().into(),
+            Item::Definition { kind, .. } => kind.to_lowercase(),
+            Item::Scene(_) => "scene scenes".into(),
+            Item::Layer => "layer layers".into(),
+            _ => file_kind(&self.file)
+                .map_or("file", |(_, _, aliases)| aliases)
+                .into(),
+        }
+    }
+
+    fn states(&self) -> String {
+        let mut result = String::new();
         let state = match self.item {
             Item::Definition { .. } => "definition asset",
             Item::Scene(_) => "scene file",
@@ -127,19 +143,20 @@ impl Entry {
             Item::Layer => "layer file",
             Item::File => "file",
         };
-        self.states.push_str(state);
+        result.push_str(state);
         if self.current {
-            self.states.push_str(" current");
+            result.push_str(" current");
         }
         if self.missing {
-            self.states.push_str(" missing");
+            result.push_str(" missing");
         }
         if self.linked {
-            self.states.push_str(" linked");
+            result.push_str(" linked");
         }
         if self.item == Item::Source && !self.linked {
-            self.states.push_str(" unlinked");
+            result.push_str(" unlinked");
         }
+        result
     }
 }
 
@@ -154,6 +171,7 @@ pub(super) struct Folder {
 #[derive(Default)]
 pub(super) struct Index {
     pub rows: Vec<Entry>,
+    pub catalog: Catalog,
     pub folders: Vec<Folder>,
     pub preferences: Option<PathBuf>,
     pub bookmarks: Bookmarks,
@@ -261,19 +279,15 @@ impl Index {
                     asset.kind.clone()
                 };
                 index.rows.push(Entry {
-                    key: Key::new(&asset.name, &path),
                     name: asset.name,
                     path,
                     file: source,
-                    aliases: filter
-                        .map_or_else(|| asset.kind.to_lowercase(), |k| k.aliases().to_owned()),
                     item: Item::Definition {
                         kind: asset.kind,
                         owner: owner.clone(),
                         filter,
                     },
                     kind,
-                    states: String::new(),
                     current,
                     missing: false,
                     linked: true,
@@ -355,7 +369,7 @@ impl Index {
             if cancel.load(Ordering::Relaxed) {
                 return index;
             }
-            let (item, kind, aliases) = if let Some(id) = info.scene {
+            let (item, kind, _) = if let Some(id) = info.scene {
                 (Item::Scene(id), "scene", "scene scenes")
             } else if info.layer {
                 (Item::Layer, "layer", "layer layers")
@@ -370,14 +384,11 @@ impl Index {
             let path = short(&root, &file);
             let size = file.metadata().ok().map(|m| m.len());
             index.rows.push(Entry {
-                key: Key::new(&name, &path),
                 name,
                 path,
                 file,
                 item,
                 kind: kind.into(),
-                aliases: aliases.into(),
-                states: String::new(),
                 current: info.current,
                 missing: size.is_none(),
                 linked: info.linked,
@@ -429,13 +440,16 @@ impl Index {
         for (row, folder) in self.rows.iter_mut().zip(locations) {
             row.folder = folder;
             self.folders[folder].count += 1;
-            row.update_states();
         }
         for at in (1..self.folders.len()).rev() {
             let parent = self.folders[at].parent.unwrap();
             self.folders[parent].count += self.folders[at].count;
         }
         self.rows.sort_by_cached_key(|row| row.name.to_lowercase());
+        for row in &self.rows {
+            self.catalog
+                .push(Key::new(&row.name, &row.path), row.aliases(), row.states());
+        }
     }
 
     pub fn folder(&self, path: &str) -> usize {
@@ -453,13 +467,33 @@ impl Index {
                 |(_, name)| name.as_str(),
             )
             .to_lowercase();
-        let start = self
-            .rows
-            .partition_point(|entry| entry.key.name() < name.as_str());
-        self.rows[start..]
-            .iter()
-            .take_while(|e| e.key.name() == name)
-            .position(|e| e.id() == *id)
-            .map(|i| i + start)
+        self.catalog.equal_names(&name).find(|&i| {
+            let e = &self.rows[i];
+            e.path == id.path
+                && match (&e.item, &id.asset) {
+                    (Item::Definition { kind, .. }, Some((table, name))) => {
+                        kind == table && &e.name == name
+                    }
+                    (Item::Definition { .. }, None) => false,
+                    (_, asset) => asset.is_none(),
+                }
+        })
+    }
+}
+
+// Replacing or cancelling an index can otherwise free hundreds of thousands
+// of small strings on the render thread. A failed spawn simply drops inline.
+impl Drop for Index {
+    fn drop(&mut self) {
+        if self.rows.len() > 4096 {
+            let buffers = (
+                std::mem::take(&mut self.rows),
+                std::mem::take(&mut self.catalog),
+                std::mem::take(&mut self.folders),
+            );
+            let _ = std::thread::Builder::new()
+                .name("lv-retire-library".into())
+                .spawn(move || drop(buffers));
+        }
     }
 }

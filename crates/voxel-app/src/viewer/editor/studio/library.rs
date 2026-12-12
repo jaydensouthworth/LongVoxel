@@ -280,12 +280,12 @@ impl Library {
 
     fn filter(&mut self) {
         let query = Query::parse(&self.view.query);
+        let rank = self.index.catalog.prepare(&query);
         let match_one = |i: usize| {
-            let e = &self.index.rows[i];
             match &self.view.scope {
                 Scope::Pinned if !self.pins.contains(&i) => return None,
                 Scope::Folder(path)
-                    if !e
+                    if !self.index.rows[i]
                         .path
                         .strip_prefix(path)
                         .is_some_and(|p| p.starts_with('/')) =>
@@ -294,9 +294,7 @@ impl Library {
                 }
                 _ => {}
             }
-            query
-                .rank(&e.key, &e.aliases, &e.states, true)
-                .map(|rank| (i, rank))
+            rank(i).map(|rank| (i, rank))
         };
         if self.view.scope == Scope::Recent {
             self.ranks.collect(

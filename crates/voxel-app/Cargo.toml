@@ -30,6 +30,7 @@ raw-window-handle = "0.6"
 mimalloc = { version = "0.1", default-features = false }
 ab_glyph = "0.2"
 unicode-segmentation = "1"
+memchr = "2"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -115,7 +115,7 @@ fn find_unlinked_file_pin_locate_import_then_place_and_open_another_document() -
 /// A repeatable CPU exercise. Index the real stack and actual directory
 /// entries, then time filtering by each prefix plus the inverse deletes.
 #[test]
-#[ignore = "creates 12,000 files and a scene with 20,000 extra definitions"]
+#[ignore = "creates 84,000 files and a scene with 20,000 extra definitions"]
 fn large_project_search() -> Result<()> {
     use std::{fmt::Write, fs};
     let (root, scene, _, _, _) = starter("core:flat")?;
@@ -136,9 +136,13 @@ fn large_project_search() -> Result<()> {
         .parent()
         .unwrap()
         .join("models/arch.vox");
-    let copy = root.join("arch.vox");
-    fs::copy(&vox, &copy)?;
-    for folder in 0..60 {
+    const FOLDERS: usize = 420;
+    for folder in 0..FOLDERS {
+        // Keep the hard-link count per inode under filesystem limits.
+        let copy = root.join(format!("arch_{}.vox", folder / 100));
+        if folder % 100 == 0 {
+            fs::copy(&vox, &copy)?;
+        }
         let dir = root.join(format!("assets/sets/District {folder:02}/Props"));
         fs::create_dir_all(&dir)?;
         for i in 0..200 {
@@ -164,13 +168,13 @@ fn large_project_search() -> Result<()> {
     panel.populate(None);
     let install = install.elapsed();
     let count = panel.result.len();
-    assert!(count >= 32_000);
+    assert!(count >= 20_000 + FOLDERS * 200);
     let mut times = Vec::new();
     for _ in 0..5 {
         for (q, n) in [
             ("t:model kits:pillar_199", 100),
             ("path:district ext:vox arch_108", 100),
-            ("is:unlinked path:sets -arch_00", 11_000),
+            ("is:unlinked path:sets -arch_00", FOLDERS * 200 - 1000),
         ] {
             for i in (1..=q.len()).chain((0..q.len()).rev()) {
                 let now = Instant::now();

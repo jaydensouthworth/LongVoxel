@@ -2071,6 +2071,7 @@ dependencies = [
  "gpu-allocator",
  "libc",
  "log",
+ "memchr",
  "mimalloc",
  "raw-window-handle",
  "rayon",
