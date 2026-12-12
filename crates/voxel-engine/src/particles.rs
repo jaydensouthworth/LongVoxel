@@ -151,6 +151,7 @@ impl Ring {
 /// The simulated particles' side of things that is kept on the CPU: how
 /// much of the ring can be alive, each emitter's fraction of a particle
 /// owed and when its next burst is due.
+#[derive(Default)]
 struct Sim {
     ring: Ring,
     owed: Vec<f32>,
@@ -566,20 +567,28 @@ impl ParticleRenderer {
                 effect_table,
                 sim_frames,
                 sim_state,
-                sim: Sim {
-                    ring: Ring::default(),
-                    owed: Vec::new(),
-                    begun: Vec::new(),
-                    next_burst: Vec::new(),
-                    out_since: Vec::new(),
-                    origin: None,
-                    last_time: None,
-                    last_leaver: f64::NEG_INFINITY,
-                    frames: 0,
-                    bursts: Vec::new(),
-                },
+                sim: Sim { last_leaver: f64::NEG_INFINITY, ..Sim::default() },
             })
         }
+    }
+
+    /// Start an independent timeline with the current pipelines. Used only
+    /// at playtest boundaries, after prior draws have retired.
+    pub fn restart(&mut self, gpu: &Gpu) -> Result<()> {
+        unsafe { gpu.device.device_wait_idle()?; }
+        gpu.one_shot(|d, cb| unsafe {
+            for buffer in [&self.landings, &self.pool_buf, &self.sim_state] {
+                d.cmd_fill_buffer(cb, buffer.raw, 0, vk::WHOLE_SIZE, 0);
+            }
+            let barrier = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)));
+        })?;
+        self.sim = Sim { last_leaver: f64::NEG_INFINITY, ..Sim::default() };
+        Ok(())
     }
 
     /// Begin `effect` once at `pos` (world metres): its burst, and a

@@ -45,6 +45,12 @@ impl AnimatedDraw {
         self.paused = paused;
     }
 
+    /// A paused viewer only advances the pose clock on an explicit step.
+    pub(crate) fn step_paused(&mut self, dt: f64) {
+        debug_assert!(self.paused);
+        self.played_seconds += dt;
+    }
+
     /// Still captures and editor scrubbing do not replay past contacts.
     pub fn sound_time(&self) -> Option<f64> {
         (!self.paused && self.time_override.is_none()).then_some(self.played_seconds)

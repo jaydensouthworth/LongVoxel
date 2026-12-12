@@ -81,9 +81,7 @@ impl Scene {
             if self.simulates() {
                 return self.play_with(mode, |_, _| Ok(()));
             }
-            self.stack.begin_play()?;
-            self.begin_voxel_session();
-            self.session_state.mint = IdMint::new();
+            self.begin_play_with(|_| Ok(()))?;
         } else if let Some(running) = &self.session_state.running {
             running.handle.set_paused(mode != SimMode::Threaded);
         } else if self.simulates() {
@@ -93,17 +91,20 @@ impl Scene {
         Ok(())
     }
 
-    /// Attach gameplay systems to a fresh play simulation before its first
-    /// step. The callback can return a tool bound to this session's voxels.
-    pub fn play_with<T>(
-        &mut self,
-        mode: SimMode,
-        prepare: impl FnOnce(&Scene, &mut crate::Simulation) -> Result<T>,
-    ) -> Result<T> {
-        ensure!(mode != SimMode::None, "play_with requires a simulation");
+    /// Open a disposable row and voxel layer for a host that owns its
+    /// simulation clock. Construct its workers inside `prepare` so their
+    /// writable handles can only reach the play layer. If preparation
+    /// fails the authored scene remains active. Retire the workers before
+    /// calling [Scene::stop] and apply the returned boxes to the streamer.
+    pub fn play_external<T>(&mut self, prepare: impl FnOnce(&Scene) -> Result<T>) -> Result<T> {
+        ensure!(!self.session_state.active(), "the scene already owns a simulation clock");
+        self.begin_play_with(|scene| prepare(scene))
+    }
+
+    fn begin_play_with<T>(&mut self, prepare: impl FnOnce(&mut Scene) -> Result<T>) -> Result<T> {
         self.stack.begin_play()?;
         self.begin_voxel_session();
-        match self.start_simulation(mode, prepare) {
+        match prepare(self) {
             Ok(value) => {
                 self.session_state.mint = IdMint::new();
                 Ok(value)
@@ -114,6 +115,17 @@ impl Scene {
                 Err(error)
             }
         }
+    }
+
+    /// Attach gameplay systems to a fresh play simulation before its first
+    /// step. The callback can return a tool bound to this session's voxels.
+    pub fn play_with<T>(
+        &mut self,
+        mode: SimMode,
+        prepare: impl FnOnce(&Scene, &mut crate::Simulation) -> Result<T>,
+    ) -> Result<T> {
+        ensure!(mode != SimMode::None, "play_with requires a simulation");
+        self.begin_play_with(|scene| scene.start_simulation(mode, prepare))
     }
 
     fn start_simulation<T>(&mut self, mode: SimMode, prepare: impl FnOnce(&Scene, &mut crate::Simulation) -> Result<T>) -> Result<T> {

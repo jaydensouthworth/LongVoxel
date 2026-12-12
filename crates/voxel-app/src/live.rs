@@ -20,6 +20,9 @@
 //!
 //! (It is `voxel-runtime`'s, when there is such a crate.)
 
+mod play;
+pub(crate) use play::EditState;
+
 use crate::scene_sim::{self, Breaker, Change, Simulated, Undrawn};
 use anyhow::Result;
 use glam::{DVec3, Vec3};

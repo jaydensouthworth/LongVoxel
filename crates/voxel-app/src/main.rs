@@ -3726,6 +3726,9 @@ fn main() -> Result<()> {
         live.animation.meshes = meshes;
         live.animation.formations = formations;
         live.animation.time_override = args.animation_time;
+        // An editor preview must not step the authored world during
+        // swapchain and shader creation before the first frame.
+        if args.edit { live.edit_mode(true); }
         if args.no_sim {
         } else if !scene.simulates() {
             log::info!("the scene \"{}\" names no simulation: the viewer runs without one", scene.name());
