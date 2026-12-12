@@ -381,6 +381,12 @@ impl Editor {
                     .split = true;
                 m.command("Save active file", ":wlayer", "wlayer");
                 m.action("Import asset...", "i", A::Import).split = true;
+                m.action(
+                    "Build project...",
+                    ":package",
+                    A::Package(super::package::Control::Open),
+                )
+                .split = true;
                 m.command("Save and quit", ":wq", "wq").split = true;
                 m.command("Quit", ":q", "quit");
             }

@@ -338,11 +338,22 @@ impl Ui<'_> {
         );
     }
     pub fn scroll(&mut self, top: f32, h: f32, offset: usize, total: usize, visible: usize) {
+        self.scroll_at(self.w, top, h, offset, total, visible);
+    }
+    pub fn scroll_at(
+        &mut self,
+        right: f32,
+        top: f32,
+        h: f32,
+        offset: usize,
+        total: usize,
+        visible: usize,
+    ) {
         if h <= 12. || total <= visible || visible == 0 {
             return;
         }
         let thumb = (h * visible as f32 / total as f32).max(12.);
         let y = top + (h - thumb) * (offset as f32 / (total - visible) as f32).clamp(0., 1.);
-        self.box_at(self.w - 5., y, 3., thumb, DIM);
+        self.box_at(right - 5., y, 3., thumb, DIM);
     }
 }

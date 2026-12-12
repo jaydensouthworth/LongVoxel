@@ -484,6 +484,7 @@ pub(super) fn status(
     let name = match state.focus {
         Focus::Tree => "hierarchy",
         Focus::Assets if state.files.is_some() => "project",
+        Focus::Assets if state.package_open() => "build",
         Focus::Assets if state.references().is_some() => "refs",
         Focus::Assets if state.prefab().is_some() => "prefab",
         Focus::Assets if state.timeline.is_some() => "timeline",
@@ -578,6 +579,14 @@ pub(super) fn status(
         n
     } else if let Some(files) = &state.files {
         files.hints()
+    } else if state.package_open() && state.focus == Focus::Assets {
+        if state.editing(Prompt::Output) {
+            "Enter  Set output    Esc  Cancel"
+        } else if state.package.as_ref().is_some_and(|p| p.busy()) {
+            "x  Cancel build    Esc  Hide"
+        } else {
+            "j k  Scene   Space  Include   Enter  Entry   a  All   o  Output   p  Player   s  Sources   v  Verify   ^Enter  Build"
+        }
     } else if state.references().is_some() && state.focus == Focus::Assets {
         if state.editing(Prompt::References) {
             "Enter  Filter    Esc  Cancel"
@@ -630,7 +639,16 @@ pub(super) fn status(
         if notice.is_some() { GOLD } else { MUTED },
     );
     if w > 1060. {
-        if let Some(text) = preview {
+        if !state.package_open() && state.package.as_ref().is_some_and(|p| p.busy()) {
+            ui.label(w - 253., y, 142., Mono, 14., "[building...]", ACCENT);
+            ui.target(
+                w - 253.,
+                0.,
+                140.,
+                h,
+                Action::Package(super::package::Control::Open),
+            );
+        } else if let Some(text) = preview {
             ui.label(w - 253., y, 142., Mono, 14., text, GOLD);
         } else {
             ui.label(

@@ -19,6 +19,7 @@ mod material;
 mod media;
 mod menu;
 mod motions;
+mod package;
 mod patrol;
 mod place;
 mod prefab;
@@ -62,6 +63,7 @@ enum Prompt {
     Tree,
     Assets,
     References,
+    Output,
     Command,
     Value(usize),
     Parameter(usize),
@@ -95,6 +97,7 @@ enum Action {
     Placement(place::Control),
     Prefab(prefab::Control),
     References(references::Control),
+    Package(package::Control),
     Patrol(patrol::Control),
     Timeline(timeline::Control),
     Property(controls::Control),
@@ -175,6 +178,7 @@ struct State {
     listening: Option<String>,
     timeline: Option<timeline::Panel>,
     detail: Option<Detail>,
+    package: Option<Box<package::Panel>>,
     route: Option<patrol::Route>,
     files: Option<files::Picker>,
     menu: Option<menu::Menu>,
@@ -201,16 +205,23 @@ struct State {
 }
 
 /// The lower dock shares one slot for contextual lists. Opening a
-/// different one drops any worker belonging to the previous tool.
+/// different one drops any reference scan. Builds belong to the document
+/// and can finish while the user is in another dock.
 enum Detail {
     Prefab(Box<prefab::Panel>),
     References(Box<references::Panel>),
+    Package,
 }
 impl Detail {
-    fn scroll(&mut self, lines: isize) {
+    fn scroll(&mut self, lines: isize, package: Option<&mut package::Panel>) {
         match self {
             Self::Prefab(p) => p.scroll(lines),
             Self::References(p) => p.scroll(lines),
+            Self::Package => {
+                if let Some(p) = package {
+                    p.scroll(lines);
+                }
+            }
         }
     }
 
@@ -218,6 +229,11 @@ impl Detail {
         match self {
             Self::Prefab(p) => p.draw(ui, state, scene),
             Self::References(p) => p.draw(ui, state, scene),
+            Self::Package => {
+                if let Some(p) = &state.package {
+                    p.draw(ui, state, scene)
+                }
+            }
         }
     }
 }
@@ -264,6 +280,11 @@ impl State {
                     }
                 }
                 Some(Detail::References(panel)) => panel.layout(l.assets.h as f32 / s),
+                Some(Detail::Package) => {
+                    if let Some(panel) = &mut self.package {
+                        panel.layout(l.assets.h as f32 / s);
+                    }
+                }
                 None => {}
             }
         }
@@ -611,6 +632,9 @@ impl Editor {
             }
         }
         let selected = self.selected_id();
+        if self.studio.state.package.as_mut().is_some_and(|p| p.poll()) {
+            self.studio.state.repaint |= STATUS | (1 << 4);
+        }
         if let Some(Detail::References(panel)) = &mut self.studio.state.detail {
             if panel.poll() {
                 self.studio.state.dirty = true;

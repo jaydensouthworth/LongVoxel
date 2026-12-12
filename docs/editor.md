@@ -151,6 +151,30 @@ existing source. Replacements only list matching source types.
   material or replacement target, then **Enter** to import. **Esc**
   in the list restores the previous path.
 
+## Building a player
+
+Open **File → Build project** or enter `:package builds/demo`. The
+output is a new directory relative to the project root, or an absolute
+path. Saving a build never replaces a previous folder. Use **Ctrl+S**
+to commit pending edits to disk first.
+
+- Use `j` and `k` to move through scenes. **Space** toggles inclusion,
+  **Enter** sets the entry scene and `a` switches between all scenes
+  and just the entry. The checkmarks and start marker are clickable.
+- `o` edits the destination. `p` includes the running native executable
+  as the player. Use a release build of the editor for a release player.
+  `s` includes authoring files such as OBJ or VOX inputs. The panel
+  starts with the open scene, a player and runtime assets.
+- **Ctrl+Enter** starts the job. You can continue editing while it
+  copies and verifies the saved files. **Esc** hides the dock. Open
+  it again with `:package` to see the result. Press `x` in the build
+  dock to cancel a running job. Closing its document cancels the job.
+- `v` checks the output again. Use `:verify builds/demo` to inspect a
+  folder from another session. Launch the bundled `voxel` to play.
+
+The [packaging guide](project-packages.md) covers system dependencies,
+extra game inputs, the manifest and command-line builds.
+
 ## Following asset references
 
 Select a card in Assets and press **Shift+U**, or right-click it and

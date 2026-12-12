@@ -70,6 +70,8 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("place ", "Place a model or linked prefab", ""),
     ("prefab ", "Place a linked prefab", ""),
     ("export ", "Save this branch as a new prefab", ""),
+    ("package", "Build and verify a project folder", ""),
+    ("verify ", "Check an existing build", ""),
     ("uses", "Find references to the asset in focus", "U"),
     (
         "definitions",

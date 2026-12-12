@@ -73,6 +73,10 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
             ),
+            Prompt::Output => (
+                Focus::Assets,
+                Input::new(p, self.studio.state.package_mut()?.output.clone(), true),
+            ),
             Prompt::References => (
                 Focus::Assets,
                 Input::new(
@@ -217,6 +221,11 @@ impl Editor {
                         self.select_dock_row(scene, live, first)?;
                     }
                     Prompt::References => {}
+                    Prompt::Output => self
+                        .studio
+                        .state
+                        .package_mut()?
+                        .edit_path(&input.line.text)?,
                     Prompt::Assets => {
                         self.studio.state.gallery.choose(0);
                     }
@@ -426,6 +435,7 @@ impl Editor {
             Action::Caret(_) | Action::MenuInside => {}
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Prefab(op) => return self.prefab_control(scene, live, op),
+            Action::Package(op) => return self.package_control(scene, op),
             Action::References(op) => return self.references_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
             Action::Patrol(op) => return self.patrol_control(scene, op),
@@ -608,6 +618,7 @@ impl Editor {
             "definitions" | "uses" | "inputs" | "audit" => {
                 return self.find_references(scene, head, arg)
             }
+            "package" | "verify" => return self.open_package(scene, arg, head == "verify"),
             "menu" => Action::Menu(menu::Tab::File),
             n if !n.is_empty() && arg.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
                 self.jump_line(scene, live, n.parse()?)?;
@@ -1131,6 +1142,9 @@ impl Editor {
             }
         }
         if chord != Some(KeyW) {
+            if let Some(op) = self.package_key(key, mods, chord == Some(KeyG), count, repeat) {
+                return self.perform(scene, live, op).map(Some);
+            }
             if let Some(op) = self.references_key(key, mods, chord == Some(KeyG), count, repeat) {
                 return self.perform(scene, live, op).map(Some);
             }
@@ -1870,7 +1884,7 @@ impl Editor {
                     panel.scroll(lines);
                 }
             } else if let Some(panel) = &mut state.detail {
-                panel.scroll(lines);
+                panel.scroll(lines, state.package.as_deref_mut());
             } else {
                 state.gallery.scroll(lines.signum());
             }

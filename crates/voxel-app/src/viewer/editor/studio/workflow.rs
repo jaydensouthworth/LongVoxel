@@ -2355,3 +2355,79 @@ fn reference_drill_down_matches_active_edits_and_guards_other_scene_opens() -> R
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn package_dock_checks_the_selected_scenes_and_preserves_existing_output() -> Result<()> {
+    fn finish(e: &mut Editor) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(10);
+        let panel = e.studio.state.package_mut()?;
+        while panel.busy() {
+            ensure!(Instant::now() < until, "build timed out");
+            panel.poll();
+            std::thread::yield_now();
+        }
+        Ok(())
+    }
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let temp =
+        std::env::temp_dir().join(format!("lv-package-dock-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    project.package(
+        &temp,
+        &reg,
+        &PackageOptions {
+            scenes: ["waystation".into(), "yard".into()].into(),
+            sources: true,
+            ..Default::default()
+        },
+    )?;
+    let p = Project::find(&temp)?;
+    let mut s = Scene::read(&p.scene("waystation"), &reg, &Overrides::default())?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    ex(&mut e, &mut s, "package builds/demo")?;
+    keys(&mut e, &mut s, &[KeyJ, Space, Enter, KeyP, KeyS])?;
+    let out = temp.join("builds/demo");
+    // Never package a preview with pending edits.
+    let inverse = s.apply(voxel_scene::Change::Add(voxel_scene::file::Record::new(
+        "work", "pending",
+    )))?;
+    send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
+    assert!(!e.studio.state.package_mut()?.busy() && !out.exists());
+    s.apply(inverse)?;
+    send(&mut e, &mut s, KeyS, None, Mods::CONTROL)?;
+    send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(!e.studio.state.package_open());
+    finish(&mut e)?;
+    let manifest = voxel_scene::package::Manifest::verify(&out, &reg)?;
+    assert_eq!(manifest.scenes.len(), 2);
+    assert_eq!(manifest.entry, "yard");
+    assert!(manifest.sources && manifest.player.is_none());
+    ex(&mut e, &mut s, "package")?;
+    send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
+    assert!(!e.studio.state.package_mut()?.busy());
+    keys(&mut e, &mut s, &[KeyV])?;
+    finish(&mut e)?;
+    assert_eq!(
+        manifest,
+        voxel_scene::package::Manifest::verify(&out, &reg)?
+    );
+    keys(&mut e, &mut s, &[KeyO])?;
+    enter(&mut e, &mut s, "builds/one")?;
+    keys(&mut e, &mut s, &[KeyA])?;
+    send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
+    finish(&mut e)?;
+    let one = voxel_scene::package::Manifest::verify(&temp.join("builds/one"), &reg)?;
+    assert_eq!(one.scenes, ["yard".to_string()].into());
+    std::fs::remove_dir_all(temp)?;
+    Ok(())
+}

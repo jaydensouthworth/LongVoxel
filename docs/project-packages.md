@@ -1,5 +1,10 @@
 # Ship a project
 
+In the [editor](editor.md#building-a-player), open **File → Build
+project** to choose scenes, set the entry, build and verify the folder.
+
+## Command line
+
 Build a release player and create a new folder containing a set of saved
 scenes. Packaging and verification run without a window or GPU.
 
@@ -69,6 +74,12 @@ Use `package::Manifest::read` for the entry scene or
 `package::Manifest::verify` for the file scan and scene checks. Save
 local changes first. Declare files opened by asset definitions with
 `Kind::files` and by layer generators with `Registry::maker_input`.
+
+For progress and cancellation use `Project::package_with` and
+`Manifest::verify_with`. They call the supplied closure before each
+scene or file, periodically during large file transfers and once before
+publication. Return an error to stop. A failed or cancelled build removes
+its temporary directory. The callback runs on the calling thread.
 
 The package tests create temporary source projects, move the generated
 copies, hide or modify the originals and reopen the copies. The CLI test
