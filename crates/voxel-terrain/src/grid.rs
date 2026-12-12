@@ -120,6 +120,34 @@ impl Index {
         &self.indices[self.offsets[j] as usize..self.offsets[j + 1] as usize]
     }
 
+    /// Reuse a caller's storage for candidates in *all* tiles touched
+    /// by a query. As in get(), callers do the final shape test. Return
+    /// unique insertion indices even when a feature covers many tiles.
+    pub fn query(&self, b: Cover, out: &mut Vec<u32>) {
+        out.clear();
+        if self.indices.is_empty() || !b.low.cmple(b.high).all() {
+            return;
+        }
+        let q = |p: DVec2| (p * self.inv).floor().as_ivec2();
+        let lo = q(b.low).max(self.min);
+        let hi = q(b.high).min(self.min + self.dims - IVec2::ONE);
+        if lo.cmpgt(hi).any() {
+            return;
+        }
+        let lo = lo - self.min;
+        let hi = hi - self.min;
+        for z in lo.y..=hi.y {
+            let row = z * self.dims.x;
+            let begin = self.offsets[(row + lo.x) as usize] as usize;
+            let end = self.offsets[(row + hi.x + 1) as usize] as usize;
+            out.extend_from_slice(&self.indices[begin..end]);
+        }
+        if lo != hi {
+            out.sort_unstable();
+            out.dedup();
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         4 * (self.offsets.len() + self.indices.len())
     }
@@ -144,6 +172,16 @@ mod tests {
         assert_eq!(b.get(dvec2(1., 2.)), [0]);
         assert!(b.get(dvec2(-2.1, 0.)).is_empty());
         assert_eq!(b.get(dvec2(3., 0.)), [2]);
+        let mut hits = vec![30];
+        for (low, high, expected) in [
+            (dvec2(-3., -2.), dvec2(1., 1.), vec![0, 1, 2]),
+            (dvec2(-3., -2.), dvec2(-1., 0.), vec![0, 2]),
+            (DVec2::splat(10.), DVec2::splat(11.), vec![]),
+            (DVec2::splat(-1e18), DVec2::splat(1e18), vec![0, 1, 2]),
+        ] {
+            b.query(Cover::new(low, high), &mut hits);
+            assert_eq!(hits, expected);
+        }
         assert!(Index::default().get(dvec2(-0.1, 2.)).is_empty());
         Ok(())
     }
