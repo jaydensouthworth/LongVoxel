@@ -185,6 +185,20 @@ fn short(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+// Keep revisions for Undo on disk. A managed WAV or GLB is a cooked
+// artifact even though it has the same extension as its original input.
+fn managed_output(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|p| p.to_str()),
+        Some("mesh.glb" | "sound.wav" | "model.lvm")
+    ) && path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .is_some_and(|dir| dir == "imports")
+        && path.with_extension("source.ron").is_file()
+}
+
 fn file_kind(path: &Path) -> Option<(Item, &'static str, &'static str)> {
     let file = path.file_name()?.to_str()?.to_ascii_lowercase();
     if file.ends_with(".import.ron") {
@@ -360,7 +374,7 @@ impl Index {
                     {
                         roots.push(path);
                     }
-                } else if ty.is_file() && file_kind(&path).is_some() {
+                } else if ty.is_file() && file_kind(&path).is_some() && !managed_output(&path) {
                     files.entry(path).or_default();
                 }
             }
@@ -375,6 +389,11 @@ impl Index {
                 (Item::Layer, "layer", "layer layers")
             } else {
                 file_kind(&file).unwrap_or((Item::File, "file", "file"))
+            };
+            let item = if item == Item::Source && managed_output(&file) {
+                Item::Cooked
+            } else {
+                item
             };
             let name = file
                 .file_name()

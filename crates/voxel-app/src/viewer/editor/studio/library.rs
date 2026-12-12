@@ -1,5 +1,6 @@
 //! Browse both authored definitions and files yet to be imported. The panel
 //! survives dock switches, so visiting a source never loses the search.
+mod batch;
 mod index;
 mod input;
 #[cfg(test)]
@@ -10,6 +11,7 @@ use super::{
     Detail, State,
 };
 use anyhow::{Context, Result};
+pub(super) use batch::BatchOp;
 use index::{Entry, Index, Item, Worker};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
@@ -54,6 +56,8 @@ pub(super) enum Scope {
     All,
     Pinned,
     Recent,
+    Marked,
+    Imported,
     Folder(String),
 }
 
@@ -80,6 +84,12 @@ pub(super) enum Control {
     Parent,
     Folder(usize),
     Select(usize),
+    Toggle(usize),
+    Range(usize),
+    MarkAll,
+    ClearMarks,
+    Review,
+    Batch(BatchOp),
     Choose(usize),
     Enter,
     Reveal,
@@ -104,6 +114,10 @@ pub(super) struct Library {
     result: Vec<usize>,
     ranks: Results,
     pins: HashSet<usize>,
+    marks: BTreeSet<usize>,
+    anchor: Option<usize>,
+    imported: Vec<voxel_scene::assets::Asset>,
+    review: Option<batch::Review>,
     recent: Vec<usize>,
     page: usize,
     side_page: usize,
@@ -178,6 +192,11 @@ impl Library {
                 if self.index.preferences.is_some() && self.index.preferences == index.preferences {
                     index.bookmarks = std::mem::take(&mut self.index.bookmarks);
                 }
+                self.marks = self
+                    .marks
+                    .iter()
+                    .filter_map(|&i| index.find(&self.index.rows[i].id()))
+                    .collect();
                 self.index = index;
                 self.sync_marks();
                 if matches!(&self.view.scope, Scope::Folder(path) if self.index.folder(path) == 0) {
@@ -257,9 +276,15 @@ impl Library {
         }
     }
 
-    fn populate(&mut self, keep: Option<&Id>) {
+    fn sidebar(&mut self) {
         self.side.clear();
         self.side.extend([Scope::All, Scope::Pinned, Scope::Recent]);
+        if !self.marks.is_empty() || self.view.scope == Scope::Marked {
+            self.side.push(Scope::Marked);
+        }
+        if !self.imported.is_empty() {
+            self.side.push(Scope::Imported);
+        }
         if let Some(folder) = self.index.folders.get(self.folder()) {
             if let Some(parent) = folder.parent {
                 self.side.push(self.scope(parent));
@@ -268,6 +293,10 @@ impl Library {
                 self.side.push(self.scope(sub));
             }
         }
+    }
+
+    fn populate(&mut self, keep: Option<&Id>) {
+        self.sidebar();
         self.filter();
         if let Some(at) = keep
             .and_then(|id| self.index.find(id))
@@ -279,11 +308,15 @@ impl Library {
     }
 
     fn filter(&mut self) {
+        self.anchor = None;
         let query = Query::parse(&self.view.query);
         let rank = self.index.catalog.prepare(&query);
         let match_one = |i: usize| {
             match &self.view.scope {
                 Scope::Pinned if !self.pins.contains(&i) => return None,
+                Scope::Imported if !Self::was_imported(&self.imported, &self.index.rows[i]) => {
+                    return None
+                }
                 Scope::Folder(path)
                     if !self.index.rows[i]
                         .path
@@ -300,6 +333,11 @@ impl Library {
             self.ranks.collect(
                 &mut self.result,
                 self.recent.iter().copied().filter_map(match_one),
+            );
+        } else if self.view.scope == Scope::Marked {
+            self.ranks.collect(
+                &mut self.result,
+                self.marks.iter().copied().filter_map(match_one),
             );
         } else {
             self.ranks.collect(
@@ -388,6 +426,10 @@ impl Library {
     }
 
     pub(super) fn wheel(&mut self, x: f32, n: isize) {
-        self.scroll(x < self.side_width, n)
+        if let Some(review) = &mut self.review {
+            review.step(n);
+        } else {
+            self.scroll(x < self.side_width, n)
+        }
     }
 }

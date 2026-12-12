@@ -195,6 +195,10 @@ impl Editor {
         force: bool,
     ) -> Request {
         self.dismiss_menu();
+        if self.studio.state.library.reviewing() {
+            self.status(Some("Finish or cancel the import first    Esc back".into()));
+            return Request::Handled;
+        }
         if !force {
             if self.studio.state.route.is_some() {
                 self.status(Some(

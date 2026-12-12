@@ -192,3 +192,109 @@ fn large_project_search() -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+fn batch_finished(e: &mut Editor, s: &mut Scene) -> Result<bool> {
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(result) = e.poll_batch(s) {
+            return result;
+        }
+        ensure!(Instant::now() < until, "Batch worker did not finish");
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn batch_marks_survive_search_and_refresh_then_cancel_group_undo_and_save() -> Result<()> {
+    let (root, mut scene, mut editor, _, camera) = starter("core:flat")?;
+    let (e, s) = (&mut editor, &mut scene);
+    let repo = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let folder = root.join("assets/Studio");
+    let arch = repo
+        .scene("yard-import")
+        .parent()
+        .unwrap()
+        .join("models/arch.vox");
+    let audio = repo.scene("audio").parent().unwrap().join("chime.wav");
+    std::fs::create_dir_all(folder.join("sounds"))?;
+    for i in 0..22 {
+        std::fs::copy(&arch, folder.join(format!("wall_{i:02}.vox")))?;
+    }
+    std::fs::copy(audio, folder.join("sounds/bell.wav"))?;
+    let before = (s.defs("model").count(), s.defs("sound").count());
+    ex(e, s, "project path:studio ext:vox")?;
+    finish(e, s)?;
+    e.paint_docks(s, &camera);
+    keys(e, s, &[KeyV, KeyJ, KeyJ])?;
+    send(e, s, KeyV, None, Mods::SHIFT)?;
+    assert_eq!(e.studio.state.library.marks.len(), 3);
+    keys(e, s, &[Escape])?;
+    send(e, s, KeyA, None, Mods::CONTROL)?;
+    assert_eq!(e.studio.state.library.marks.len(), 22);
+    send(e, s, KeyP, None, Mods::CONTROL | Mods::SHIFT)?;
+    enter(e, s, "ext:wav path:studio")?;
+    keys(e, s, &[KeyV])?;
+    std::fs::copy(&arch, folder.join("a_first.vox"))?;
+    send(e, s, KeyR, None, Mods::SHIFT)?;
+    finish(e, s)?;
+    let panel = &e.studio.state.library;
+    assert_eq!(panel.marks.len(), 23);
+    assert!(panel
+        .marks
+        .iter()
+        .all(|&i| panel.index.rows[i].name != "a_first.vox"));
+    keys(e, s, &[KeyI])?;
+    e.paint_docks(s, &camera);
+    keys(e, s, &[End, KeyX, KeyL, KeyH])?;
+    assert_eq!(
+        e.studio.state.library.review.as_ref().unwrap().inputs.len(),
+        22
+    );
+    // Esc also wins the race against a worker which sent the result
+    // but whose transaction hasn't yet reached the scene thread.
+    keys(e, s, &[Enter, Escape])?;
+    assert!(!batch_finished(e, s)?);
+    assert_eq!(s.defs("model").count(), before.0);
+    assert_eq!(s.defs("sound").count(), before.1);
+    assert!(!s.has_unsaved_changes());
+    keys(e, s, &[Enter])?;
+    assert!(
+        batch_finished(e, s)?,
+        "{:?}",
+        e.studio
+            .state
+            .library
+            .review
+            .as_ref()
+            .and_then(|r| r.error.as_ref())
+    );
+    e.paint_docks(s, &camera);
+    finish(e, s)?;
+    let panel = &e.studio.state.library;
+    assert_eq!(panel.view.scope, Scope::Imported);
+    assert_eq!(panel.result.len(), 22);
+    assert!(panel.marks.is_empty());
+    assert_eq!(s.defs("model").count(), before.0 + 21);
+    assert_eq!(s.defs("sound").count(), before.1 + 1);
+    send(e, s, KeyZ, None, Mods::CONTROL)?;
+    assert_eq!(s.defs("model").count(), before.0);
+    assert_eq!(s.defs("sound").count(), before.1);
+    e.paint_docks(s, &camera);
+    finish(e, s)?;
+    // Disk revisions remain for Redo. They must never be offered as
+    // unlinked import inputs, including the cooked sound.wav file.
+    let panel = &e.studio.state.library;
+    assert_eq!(panel.result.len(), 0);
+    assert!(!panel
+        .index
+        .rows
+        .iter()
+        .any(|row| row.path.contains("/imports/")));
+    send(e, s, KeyY, None, Mods::CONTROL)?;
+    send(e, s, KeyS, None, Mods::CONTROL)?;
+    let reloaded = Scene::read(s.root_file(), s.registry(), &Default::default())?;
+    assert_eq!(reloaded.defs("model").count(), before.0 + 21);
+    assert!(reloaded.stage().definition("sound", "bell").is_some());
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}

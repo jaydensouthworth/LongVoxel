@@ -1121,6 +1121,12 @@ impl Editor {
                 _ => None,
             });
         }
+        if self.studio.state.library.reviewing() {
+            let Some(action) = self.studio.state.library.batch_key(key, repeat) else {
+                return Ok(Some(Request::Handled));
+            };
+            return self.perform(scene, live, action).map(Some);
+        }
         if self.studio.state.menu.is_some() {
             return self.menu_key(scene, live, key, mods, repeat).map(Some);
         }
@@ -1725,6 +1731,14 @@ impl Editor {
             return Ok(None);
         };
         self.studio.state.cancel_motion();
+        if self.studio.state.library.reviewing() {
+            if let Some(action @ Action::Project(library::Control::Batch(_))) =
+                self.studio.action(p).cloned()
+            {
+                return self.perform(scene, live, action).map(Some);
+            }
+            return Ok(Some(Request::Handled));
+        }
         if self.playing() {
             if self.studio.state.editing(Prompt::Log) {
                 if let Some(Action::Caret(pos)) = self.studio.action(p).cloned() {
@@ -1870,6 +1884,18 @@ impl Editor {
             return Ok(None);
         }
         if let Some(action) = self.studio.action(p).cloned() {
+            if let Action::Project(library::Control::Select(i) | library::Control::Toggle(i)) =
+                action
+            {
+                if mods.intersects(Mods::CONTROL | Mods::SHIFT) {
+                    let op = if mods.shift_key() {
+                        library::Control::Range(i)
+                    } else {
+                        library::Control::Toggle(i)
+                    };
+                    return self.perform(scene, live, Action::Project(op)).map(Some);
+                }
+            }
             if let Action::Asset(_) = action {
                 let result = self.perform(scene, live, action)?;
                 self.begin_asset_drag(p);
@@ -2008,6 +2034,11 @@ impl Editor {
     }
 
     pub fn scroll_docks(&mut self, lines: isize) -> bool {
+        if self.studio.state.library.reviewing() {
+            self.studio.state.library.wheel(0., lines);
+            self.studio.state.repaint |= 1 << 4;
+            return true;
+        }
         if let Some(import) = self.palette.as_mut().and_then(|p| p.import.as_mut()) {
             if let Some(picker) = &mut import.picker {
                 picker.step(lines);

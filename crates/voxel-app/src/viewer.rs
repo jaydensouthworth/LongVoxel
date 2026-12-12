@@ -924,6 +924,7 @@ impl App {
         }
         if self.editor.active {
             if let Some(result)=self.editor.poll_region(&mut self.scene){ self.finish_editor_change(result); }
+            if let Some(result) = self.editor.poll_batch(&mut self.scene) { self.finish_editor_change(result); }
             if let Some(result) = self.editor.poll_sources(&mut self.scene, self.live.as_ref()) { self.finish_editor_change(result); }
             if let Some(result) = self.editor.poll_import(&mut self.scene, self.live.as_ref()) { self.finish_editor_change(result); }
             self.poll_rebuild();

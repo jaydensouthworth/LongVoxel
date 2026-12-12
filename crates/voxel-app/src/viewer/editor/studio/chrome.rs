@@ -638,14 +638,16 @@ pub(super) fn status(
             "j k  Scene   Space  Include   Enter  Entry   a  All   o  Output   p  Player   s  Sources   v  Verify   ^Enter  Build"
         }
     } else if state.library_open() && state.focus == Focus::Assets {
-        if state.editing(Prompt::Project) {
+        if state.library.reviewing() {
+            "j k  File   h l  Fallback   x  Exclude   Enter  Import   Esc  Back / cancel"
+        } else if state.editing(Prompt::Project) {
             "Enter  Keep    Esc  Cancel    t:model   path:kits   ext:vox   is:source   -name:old"
+        } else if state.library.marked() {
+            "v  Mark   V  Range   ^A  All results   i  Import new   /  Find   Esc  Clear marks"
+        } else if w > 1390. {
+            "h l  Pane   j k  Move   /  Find   Enter  Open   v  Mark   ^A  All   Space  Pin   [ ]  History   U  Uses   P  Assets"
         } else {
-            if w > 1390. {
-                "h l  Pane   j k  Move   /  Find   Enter  Open   Space  Pin   [ ]  History   U  Uses   R  Refresh   P  Assets"
-            } else {
-                "h l  Pane   j k  Move   /  Find   Enter  Open   Space  Pin   [ ]  History   P  Assets"
-            }
+            "h l  Pane   j k  Move   /  Find   Enter  Open   v  Mark   Space  Pin   P  Assets"
         }
     } else if state.references().is_some() && state.focus == Focus::Assets {
         if state.editing(Prompt::References) {

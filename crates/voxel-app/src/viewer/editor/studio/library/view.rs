@@ -1,5 +1,5 @@
 use super::super::{draw::*, icons::Icon, scroll::Pane, Action, Focus, Prompt, State};
-use super::{Control, Entry, Item, Library, Scope};
+use super::{BatchOp, Control, Entry, Item, Library, Scope};
 
 const TOP: f32 = 46.;
 
@@ -63,6 +63,10 @@ impl Library {
         let avail = (h - TOP - 6.).max(18.);
         let page = ((avail / 25.).floor() as usize).max(1);
         self.row_height = (avail / page as f32).min(29.);
+        if let Some(panel) = &mut self.review {
+            panel.page = (((h - TOP - 37.) / 25.).floor() as usize).max(1);
+            panel.step(0);
+        }
         if self.side_width == 0. {
             self.view.left = false;
         }
@@ -74,6 +78,9 @@ impl Library {
     }
 
     pub(in crate::viewer::editor::studio) fn draw(&self, ui: &mut Ui, state: &State) {
+        if let Some(review) = &self.review {
+            return review.draw(ui);
+        }
         let w = ui.w;
         let focused = state.focus == Focus::Assets;
         ui.target(0., 0., w, ui.h, Action::Focus(Focus::Assets));
@@ -100,7 +107,14 @@ impl Library {
             x += 31.;
         }
         let mut end = w - 8.;
-        if w > 564. {
+        if !self.marks.is_empty() {
+            let caption = format!("review {} i", self.marks.len());
+            let width = ui.width(Mono, 15., &caption) + 19.;
+            end -= width;
+            button(ui, end, 20., width, &caption, Control::Review, ACCENT, true);
+            end -= 5.;
+        }
+        if end - x > 258. {
             end -= 91.;
             button(
                 ui,
@@ -150,6 +164,8 @@ impl Library {
                 Scope::All => "./",
                 Scope::Pinned => "pinned",
                 Scope::Recent => "recent",
+                Scope::Marked => "marked",
+                Scope::Imported => "last import",
                 Scope::Folder(path) => path.as_str(),
             };
             let width = end - span - x - 18.;
@@ -211,7 +227,18 @@ impl Library {
                 ),
                 (1, _) => ("pinned", Some(self.pins.len())),
                 (2, _) => ("recent", Some(self.recent.len())),
-                (3, _) if self.folder() != 0 => ("../", None),
+                (_, Scope::Marked) => ("marked", Some(self.marks.len())),
+                (_, Scope::Imported) => ("last import", None),
+                (_, _)
+                    if self.folder() != 0
+                        && self.index.folders[self.folder()]
+                            .parent
+                            .map(|i| self.scope(i))
+                            .as_ref()
+                            == Some(item) =>
+                {
+                    ("../", None)
+                }
                 (_, Scope::Folder(path)) => (
                     path.rsplit('/').next().unwrap_or(path),
                     self.index
@@ -224,7 +251,7 @@ impl Library {
             let selected = if self.view.left {
                 i == self.view.side_cursor
             } else {
-                i < 3 && *item == self.view.scope
+                *item == self.view.scope
             };
             let hot = ui.target(4., y, w - 10., h, Action::Project(Control::Folder(i)));
             if hot || selected {
@@ -247,8 +274,12 @@ impl Library {
             } else {
                 TEXT
             };
-            if i < 3 {
-                let icon = [Icon::Layers, Icon::Frame, Icon::Undo][i];
+            if i < 3 || matches!(item, Scope::Marked | Scope::Imported) {
+                let icon = match item {
+                    Scope::Marked => Icon::Frame,
+                    Scope::Imported => Icon::Import,
+                    _ => [Icon::Layers, Icon::Frame, Icon::Undo][i],
+                };
                 ui.icon(icon, 19., cy, 14., if i == 1 { GOLD } else { tint });
             } else {
                 ui.icon(Icon::Folder, 19., cy, 14., BLUE);
@@ -301,6 +332,8 @@ impl Library {
                 "Indexing project..."
             } else if let Some(err) = &self.error {
                 err
+            } else if self.view.scope == Scope::Imported && self.query().is_empty() {
+                "No additions in this scene   [ back"
             } else if self.view.scope == Scope::Pinned && self.pins.is_empty() {
                 "Space pins the selected item"
             } else if self.view.scope == Scope::Recent && self.recent.is_empty() {
@@ -333,8 +366,11 @@ impl Library {
             let hover = ui.target(left, y, go - left, h, Action::Project(Control::Select(i)));
             let selected = i == self.view.selected;
             let pinned = self.pins.contains(&index);
+            let marked = self.marks.contains(&index);
             let background = if selected && focused {
                 ACTIVE
+            } else if marked {
+                BAR
             } else if hover || selected {
                 HOVER
             } else if i % 2 == 1 {
@@ -346,7 +382,24 @@ impl Library {
             if selected {
                 ui.box_at(left, y, 2., h - 1., if focused { ACCENT } else { DIM });
             }
-            if pinned {
+            let check = ui.target(left + 2., y, 28., h, Action::Project(Control::Toggle(i)));
+            if check || marked || !self.marks.is_empty() {
+                ui.center(
+                    left + 2.,
+                    cy,
+                    28.,
+                    Mono,
+                    14.,
+                    if marked { "[x]" } else { "[ ]" },
+                    if check {
+                        WHITE
+                    } else if marked {
+                        ACCENT
+                    } else {
+                        DIM
+                    },
+                );
+            } else if pinned {
                 ui.center(left + 3., cy, 22., Mono, 19., "*", GOLD);
             } else {
                 ui.icon(icon, left + 15., cy, 14., tint);
@@ -500,6 +553,30 @@ impl Library {
                 false,
             );
         }
+        line += 28.;
+        if line + 52. < ui.h {
+            let marked = self.marks.contains(&self.result[self.view.selected]);
+            button(
+                ui,
+                start,
+                line,
+                114.,
+                if marked { "unmark v" } else { "mark v" },
+                Control::Toggle(self.view.selected),
+                ACCENT,
+                false,
+            );
+            button(
+                ui,
+                start + 121.,
+                line,
+                126.,
+                "mark all ^A",
+                Control::MarkAll,
+                BLUE,
+                false,
+            );
+        }
         let y = ui.h - 24.;
         ui.box_at(start, y - 21., w - 26., 1., EDGE);
         let main = action(entry);
@@ -535,5 +612,188 @@ impl Library {
                 false,
             );
         }
+    }
+}
+
+impl super::batch::Review {
+    fn draw(&self, ui: &mut Ui) {
+        use BatchOp::*;
+        let w = ui.w;
+        let count = self.inputs.len();
+        let progress = self.progress();
+        let mut x = w - 12.;
+        ui.bar(true);
+        ui.pane(true, "^4", Icon::Import, "import", 114.);
+        let busy = progress.is_some();
+        x -= 94.;
+        button(
+            ui,
+            x,
+            20.,
+            94.,
+            if busy { "cancel" } else { "back Esc" },
+            Control::Batch(Back),
+            MUTED,
+            false,
+        );
+        if !busy {
+            let caption = format!("add {count} Enter");
+            let width = ui.width(Mono, 15., &caption) + 25.;
+            x -= width + 6.;
+            button(
+                ui,
+                x,
+                20.,
+                width,
+                &caption,
+                Control::Batch(Run),
+                ACCENT,
+                true,
+            );
+            if x > 423. {
+                x -= 270.;
+                ui.label(x, 20., 86., Mono, 14., "fallback", MUTED);
+                button(
+                    ui,
+                    x + 79.,
+                    20.,
+                    25.,
+                    "<",
+                    Control::Batch(Fallback(-1)),
+                    BLUE,
+                    false,
+                );
+                let name = ui.compact(self.fallback(), 118., 15., false);
+                ui.center(x + 105., 20., 121., Mono, 15., &name, TEXT);
+                button(
+                    ui,
+                    x + 227.,
+                    20.,
+                    25.,
+                    ">",
+                    Control::Batch(Fallback(1)),
+                    BLUE,
+                    false,
+                );
+            }
+        }
+        let label = if let Some((n, cancelled)) = progress {
+            let state = if cancelled {
+                "cancelling"
+            } else {
+                "converting"
+            };
+            ui.box_at(0., 39., w * n as f32 / count as f32, 2., ACCENT);
+            format!("{state}  {n} / {count}    {}", self.target)
+        } else {
+            if x < 390. {
+                self.target
+                    .strip_suffix(".scene.ron")
+                    .or_else(|| self.target.strip_suffix(".layer.ron"))
+                    .unwrap_or(&self.target)
+                    .to_owned()
+            } else {
+                format!("->  {}", self.target)
+            }
+        };
+        let target = ui.compact(&label, x - 132., 15., true);
+        ui.label(
+            117.,
+            20.,
+            x - 132.,
+            Mono,
+            15.,
+            &target,
+            if busy { GOLD } else { TEXT },
+        );
+        let bottom = ui.h - 34.;
+        let h = ((bottom - TOP) / self.page as f32).min(30.);
+        for (n, item) in self
+            .inputs
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(self.page)
+        {
+            let y = TOP + (n - self.offset) as f32 * h;
+            let cy = y + h * 0.5;
+            let selected = n == self.selected;
+            let hot = !busy
+                && ui.target(
+                    4.,
+                    y,
+                    w - 59.,
+                    h,
+                    Action::Project(Control::Batch(Select(n))),
+                );
+            let color = if selected {
+                ACTIVE
+            } else if hot {
+                HOVER
+            } else if n % 2 == 1 {
+                BASE
+            } else {
+                RAIL
+            };
+            ui.box_at(5., y, w - 10., h - 1., color);
+            ui.center(
+                8.,
+                cy,
+                60.,
+                Mono,
+                14.,
+                &(n + 1).to_string(),
+                if selected { ACCENT } else { DIM },
+            );
+            ui.label(78., cy, 72., Mono, 15., &item.kind, GOLD);
+            let path = ui.compact(&item.label, w - 213., 15., true);
+            ui.label(
+                154.,
+                cy,
+                w - 213.,
+                Mono,
+                15.,
+                &path,
+                if selected { WHITE } else { TEXT },
+            );
+            if !busy {
+                button(
+                    ui,
+                    w - 47.,
+                    cy,
+                    34.,
+                    "x",
+                    Control::Batch(Remove(n)),
+                    MUTED,
+                    false,
+                );
+            }
+        }
+        ui.box_at(0., bottom + 1., w, 1., EDGE);
+        let mut details = String::new();
+        if self.skipped > 0 {
+            details.push_str(&format!("{} skipped   ", self.skipped));
+        }
+        for (kind, n) in &self.kinds {
+            if *n > 0 {
+                details.push_str(&format!("{n} {kind}   "));
+            }
+        }
+        if w > 780. {
+            details.push_str("new sources only   duplicate names get suffixes   one undo group");
+        } else {
+            details.push_str("auto suffix   one undo");
+        }
+        let message = self.error.as_deref().unwrap_or(&details);
+        let message = ui.compact(message, w - 26., 14., self.error.is_some());
+        ui.label(
+            14.,
+            bottom + 17.,
+            w - 26.,
+            Mono,
+            14.,
+            &message,
+            if self.error.is_some() { GOLD } else { MUTED },
+        );
     }
 }

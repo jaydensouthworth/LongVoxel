@@ -273,6 +273,7 @@ impl Editor {
             && self.graphics.is_none()
             && self.browser.is_none()
             && s.input.is_none()
+            && !s.library.reviewing()
             && s.files.is_none()
             && s.menu.is_none()
             && s.route.is_none()

@@ -738,6 +738,9 @@ impl Editor {
         live: Option<&Live>,
     ) -> Result<Option<Request>> {
         use super::controls::Control as Field;
+        if self.studio.state.library.reviewing() {
+            return Ok(Some(Request::Handled));
+        }
         let Some(p) = self.cursor else {
             return Ok(None);
         };

@@ -308,9 +308,25 @@ after external changes. Use `:audit` for the dependency report.
 | Keep items handy | **Space** toggles a pin. Recent holds 40 items. Both are local to the project's editor cache and leave scene files unchanged. **y** copies the file path. |
 | Use a result | **Enter** or the row action starts placement, opens a document, fills in the import dialog, or follows references. **s** reveals a current asset in the scene gallery. **Shift+U** finds users. Opening another scene offers to save unsaved changes. |
 
+**Batch import.** Search for `is:unlinked path:"market square"`, then use
+**Ctrl+A** to mark every result, including those off screen. **v** or
+**Ctrl+click** toggles one item, **V** or **Shift+click** adds a range.
+Marks survive folder navigation, new searches and refresh. The **marked**
+collection shows the whole selection. **Esc** clears the marks.
+
+Press **i** or click **review** to inspect new sources. Linked files,
+definitions and missing files are skipped. Move with **j/k**, change the
+voxel fallback material with **h/l**, and drop unwanted entries from the
+batch with **x**. **Enter** converts all inputs on a worker. Duplicate names
+get suffixes. A failure or **Esc** during conversion discards the staged
+files and leaves the scene unchanged. On success **last import** lists the
+new assets. **[** returns to the previous search. **Ctrl+Z** undoes the
+whole group and **Ctrl+Y** restores it. The managed revisions stay on disk
+for redo. Save the scene to keep the definitions.
+
 To exercise large lists on CPU run
 `cargo test -p voxel-app --bin voxel large_project_search -- --ignored --nocapture`.
-It generates 20,000 extra model definitions and 12,000 source files in a
+It generates 20,000 extra model definitions and 84,000 source files in a
 temporary project, checks matches while typing and deleting query prefixes,
 and prints the scan and filter times. For definition updates and undo use
 `cargo test -p voxel-scene --lib large_asset_table -- --ignored --nocapture`.

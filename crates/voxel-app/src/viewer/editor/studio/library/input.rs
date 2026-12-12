@@ -67,6 +67,13 @@ impl Editor {
             KeyL | ArrowRight if plain => Side(false),
             KeyF if mods.control_key() => return Some(Action::Prompt(Prompt::Project)),
             Slash if plain => return Some(Action::Prompt(Prompt::Project)),
+            KeyA if mods == (Mods::CONTROL | Mods::SHIFT) => Control::ClearMarks,
+            KeyA if mods == Mods::CONTROL => Control::MarkAll,
+            KeyV if plain && !panel.view.left => Control::Toggle(panel.view.selected),
+            KeyV if mods == Mods::SHIFT && !panel.view.left => Control::Range(panel.view.selected),
+            KeyI if plain => Control::Review,
+            Enter | NumpadEnter if mods == Mods::CONTROL => Control::Review,
+            Escape if !panel.marks.is_empty() => Control::ClearMarks,
             Escape if !panel.query().is_empty() => return Some(Action::Clear(Prompt::Project)),
             Escape | KeyA if plain => Local,
             Backspace if plain => Parent,
@@ -174,7 +181,11 @@ impl Editor {
                 panel.view.left = false;
                 panel.view.selected = i;
                 panel.bound();
+                panel.anchor = Some(panel.view.selected);
             }
+            Toggle(_) | Range(_) | MarkAll | ClearMarks => panel.mark_selection(op),
+            Review => panel.review_import(scene)?,
+            Batch(op) => panel.batch_control(scene, op)?,
             Pin => panel.mark(true),
             Locate => {
                 if let Some(entry) = panel.selected() {

@@ -508,7 +508,8 @@ impl Editor {
     }
 
     pub(super) fn dock_text_input(&self) -> bool {
-        self.studio.state.input.is_some()
+        self.studio.state.library.reviewing()
+            || self.studio.state.input.is_some()
             || self.studio.state.files.is_some()
             || self.studio.state.menu.is_some()
             || self.studio.state.control.is_some()
