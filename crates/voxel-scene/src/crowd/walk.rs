@@ -32,7 +32,7 @@ struct Sample {
 /// of each cell come from the same immutable snapshot. Not a cave or
 /// multi-storey navigator. For stacked floors use voxel navigation.
 pub struct WalkMap {
-    origin: DVec2,
+    pub(super) origin: DVec2,
     pub(super) width: usize,
     rows: usize,
     heights: Vec<f64>,
@@ -94,53 +94,43 @@ impl WalkMap {
                     let mut mats = [0; 64];
                     if !cliff {
                         for y in (low - 0.55).floor() as i64..(high + MIN_HEADROOM).ceil() as i64 {
-                            let mut mask = voxels.sample_block(
-                                [wx as i64 * 16, y * 16, z as i64 * 16],
-                                4,
-                                &mut mats,
-                                &mut [0., 1., 0.],
-                            );
+                            let base = [wx as i64 * 16, y * 16, z as i64 * 16];
+                            // A 25 cm rendering sample can choose permeable needles
+                            // over the wood within them. Cull only with conservative
+                            // masks, then inspect the 6.25 cm cells as physics does.
+                            let mut mask = voxels.child_mask(base, 16);
                             while mask != 0 {
                                 let bit = mask.trailing_zeros() as usize;
                                 mask &= mask - 1;
-                                let phase = phases[mats[bit] as usize];
-                                if phase == Phase::Nothing {
+                                let corner = ((bit >> 1) & 1) | ((bit >> 4) & 2);
+                                let above =
+                                    y as f64 + ((bit >> 2) & 3) as f64 * 0.25 - floor[corner];
+                                if blocked[corner] || above >= MIN_HEADROOM || above + 0.25 < -0.45
+                                {
                                     continue;
                                 }
-                                let corner = ((bit >> 1) & 1) | ((bit >> 4) & 2);
-                                let above = y as f64 + ((bit >> 2) & 3) as f64 * 0.25 + 0.125
-                                    - floor[corner];
-                                if above > 0.25 && above < MIN_HEADROOM && !blocked[corner] {
-                                    // The coarse terrain deliberately overfills
-                                    // a cell to include grass blades. Resolve
-                                    // possible steps against its true voxels
-                                    // before deciding this patch is a wall.
-                                    if above > 0.90 {
+                                let block = [
+                                    base[0] + 4 * (bit as i64 & 3),
+                                    base[1] + 4 * ((bit as i64 >> 2) & 3),
+                                    base[2] + 4 * (bit as i64 >> 4),
+                                ];
+                                let mut bits =
+                                    voxels.sample_block(block, 1, &mut mats, &mut [0., 1., 0.]);
+                                while bits != 0 {
+                                    let n = bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let height = above + (((n >> 2) & 3) as f64 + 0.5) * 0.0625;
+                                    let phase = phases[mats[n] as usize];
+                                    if height > 0.38
+                                        && height < MIN_HEADROOM
+                                        && phase != Phase::Nothing
+                                    {
                                         blocked[corner] = true;
-                                        continue;
+                                        break;
                                     }
-                                    let base = [
-                                        wx as i64 * 16 + 4 * (bit as i64 & 3),
-                                        y * 16 + 4 * ((bit as i64 >> 2) & 3),
-                                        z as i64 * 16 + 4 * (bit as i64 >> 4),
-                                    ];
-                                    let mut exact = [0; 64];
-                                    let mut bits =
-                                        voxels.sample_block(base, 1, &mut exact, &mut [0., 1., 0.]);
-                                    while bits != 0 {
-                                        let n = bits.trailing_zeros() as usize;
-                                        bits &= bits - 1;
-                                        let height =
-                                            (base[1] as f64 + ((n >> 2) & 3) as f64 + 0.5) * 0.0625;
-                                        if height - floor[corner] > 0.38
-                                            && phases[exact[n] as usize] != Phase::Nothing
-                                        {
-                                            blocked[corner] = true;
-                                            break;
-                                        }
+                                    if phase == Phase::Solid && (-0.45..=0.15).contains(&height) {
+                                        support[corner] |= 1 << ((bit & 1) + ((bit >> 3) & 2));
                                     }
-                                } else if phase == Phase::Solid && (-0.45..=0.15).contains(&above) {
-                                    support[corner] |= 1 << ((bit & 1) + ((bit >> 3) & 2));
                                 }
                             }
                         }

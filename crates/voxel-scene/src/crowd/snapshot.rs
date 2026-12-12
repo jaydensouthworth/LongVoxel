@@ -1,0 +1,140 @@
+//! Camera-independent frames of a crowd. The game owns all mutable ECS
+//! storage. A renderer can reuse this compact copy for any number of views.
+use super::{Crowd, Unit};
+use anyhow::{ensure, Result};
+use glam::{DVec3, Vec2};
+use std::sync::Arc;
+use voxel_engine::{
+    crowd::{Frame, Instance, Model},
+    types::Camera,
+};
+
+struct Pose {
+    id: crate::Id,
+    previous: DVec3,
+    delta: DVec3,
+    facing: Vec2,
+    gradient: Vec2,
+    start: f32,
+    travel: f32,
+    model: u8,
+    uniform: [u8; 2],
+    selected: bool,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    models: Arc<[Model]>,
+    poses: Vec<Pose>,
+}
+
+impl Snapshot {
+    pub fn len(&self) -> usize {
+        self.poses.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.poses.is_empty()
+    }
+    pub fn models(&self) -> &[Model] {
+        &self.models
+    }
+
+    /// Capture after simulation, before starting the next tick.
+    pub fn capture(&mut self, crowd: &Crowd) {
+        self.models = Arc::clone(&crowd.models);
+        self.poses.clear();
+        let units = crowd.world.read::<Unit>();
+        self.poses.reserve(units.len());
+        for (_, u) in units.iter() {
+            let g = &crowd.groups[u.group as usize];
+            self.poses.push(Pose {
+                id: u.id(),
+                previous: u.previous,
+                delta: u.position() - u.previous,
+                facing: u.facing,
+                gradient: u.gradient,
+                start: u.phase,
+                travel: u.travel,
+                model: g.model as u8,
+                uniform: g.uniform,
+                selected: u.selected(),
+            });
+        }
+    }
+
+    pub fn frame(
+        &self,
+        camera: Camera,
+        viewport: [u32; 2],
+        alpha: f32,
+        out: &mut Frame,
+    ) -> Result<()> {
+        ensure!(
+            (0.0..=1.).contains(&alpha),
+            "invalid interpolation fraction"
+        );
+        let mut view = out.begin(&self.models, camera, viewport)?;
+        for p in &self.poses {
+            view.push_on_slope(
+                p.model as usize,
+                Instance {
+                    at: p.previous + p.delta * f64::from(alpha),
+                    facing: p.facing,
+                    phase: (p.start + p.travel * alpha).fract(),
+                    uniform: p.uniform,
+                    selected: p.selected,
+                },
+                p.gradient,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Crowd {
+    /// Fork a preview, sharing the read-only models, walk maps and routes.
+    /// Copies unit state and IDs only. Game-specific ECS components belong
+    /// to the original game world and are never moved to an editor worker.
+    pub fn fork_preview(&self) -> Self {
+        let mut other = Self {
+            groups: self.groups.clone(),
+            models: self.models.clone(),
+            walk_stats: self.walk_stats,
+            ..Default::default()
+        };
+        for (_, unit) in self.world.read::<Unit>().iter() {
+            other.world.spawn_id(unit.id(), (unit.clone(),));
+        }
+        other.enable_spacing(!self.spacing.is_empty());
+        other
+    }
+
+    /// Copy a preview's visible pose after seeking its source tick, e.g.
+    /// to pause in Edit with identical local separation and foot phases.
+    /// Preview membership must still match the authored world.
+    pub fn match_preview(&mut self, frame: &Snapshot) -> Result<()> {
+        ensure!(
+            Arc::ptr_eq(&self.models, &frame.models) && self.len() == frame.len(),
+            "preview membership changed"
+        );
+        let mut units = self.world.write::<Unit>();
+        // Despawn + respawn can reorder dense component storage while
+        // preserving its length. Validate the whole mapping before writes.
+        ensure!(
+            units
+                .iter()
+                .zip(&frame.poses)
+                .all(|((_, u), p)| u.id() == p.id),
+            "preview membership changed"
+        );
+        for ((_, u), p) in units.iter_mut().zip(&frame.poses) {
+            u.previous = p.previous;
+            u.shift = p.previous + p.delta - u.at;
+            u.facing = p.facing;
+            u.gradient = p.gradient;
+            u.phase = p.start;
+            u.travel = p.travel;
+        }
+        Ok(())
+    }
+}

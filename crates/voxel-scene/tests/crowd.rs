@@ -360,3 +360,121 @@ fn distant_disjoint_maps_and_diagonal_corners_are_safe() -> Result<()> {
     assert!(WalkMap::from_sampler(DVec2::ZERO, DVec2::splat(1e9), |_| (0., true)).is_err());
     Ok(())
 }
+
+#[test]
+fn preview_rejects_a_dense_reorder_before_copying_any_pose() -> Result<()> {
+    use voxel_scene::crowd::Snapshot;
+    let source = SOURCE.replace("(32, 64)", "(1, 1)");
+    let mut live = scene(&source)?.crowd()?;
+    let mut worker = live.fork_preview();
+    let mut snapshot = Snapshot::default();
+    worker.step(DT)?;
+    snapshot.capture(&worker);
+    let mut keys = live
+        .world()
+        .read::<Unit>()
+        .iter()
+        .map(|(_, u)| u.id())
+        .collect::<Vec<_>>();
+    let first = keys.remove(0);
+    let at = live.unit(first).unwrap().position();
+    let id = keys[0];
+    let moved = live.unit(id).unwrap().clone();
+    let entity = live.world().by_id(id).unwrap();
+    live.world_mut().despawn(entity);
+    live.world_mut().spawn_id(id, (moved,));
+    assert_eq!(live.len(), snapshot.len());
+    assert!(live.match_preview(&snapshot).is_err());
+    assert_eq!(live.unit(first).unwrap().position(), at);
+    Ok(())
+}
+
+#[test]
+fn custom_collision_can_stop_a_separated_walker_at_a_waypoint() -> Result<()> {
+    let source = SOURCE
+        .replacen("(32, 64)", "(2, 1)", 1)
+        .replace("(32, 64)", "(1, 1)")
+        .replacen("rig: \"worker\"", "grounded: true, rig: \"worker\"", 1);
+    let mut play = scene(&source)?.crowd()?;
+    let pair: Vec<_> = play
+        .world()
+        .read::<Unit>()
+        .iter()
+        .filter(|(_, u)| u.position().z < 380. && u.position().x < 400.)
+        .map(|(_, u)| (u.id(), u.position()))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    let (id, start) = pair[0];
+    let goal = pair[1].1;
+    play.unit_mut(pair[1].0).unwrap().halt();
+    play.unit_mut(id).unwrap().move_to(goal)?;
+    let mut saw_avoidance = false;
+    for _ in 0..120 {
+        let u = play.unit(id).unwrap();
+        if !u.on_patrol() && u.guide() != u.position() {
+            saw_avoidance = true;
+            break;
+        }
+        drop(u);
+        play.step(DT)?;
+    }
+    assert!(saw_avoidance);
+    let at = play.unit(id).unwrap().position();
+    let guide = play.unit(id).unwrap().guide();
+    assert!(at.distance(start) > 0.1);
+    let mut called = 0;
+    play.step_with(1., |who, from, to| {
+        if who != id {
+            return Some(to);
+        }
+        called += 1;
+        assert_eq!(from, at);
+        assert!(to.distance(goal) > 0.3);
+        None
+    })?;
+    assert_eq!(called, 1);
+    assert_eq!(play.unit(id).unwrap().position(), at);
+    assert_eq!(play.unit(id).unwrap().guide(), guide);
+    assert_eq!(play.unit(id).unwrap().destination(), goal);
+    let slide = at + DVec3::Z * 0.015;
+    play.step_with(DT, |who, _, to| Some(if who == id { slide } else { to }))?;
+    assert_eq!(play.unit(id).unwrap().position(), slide);
+    play.step_with(DT, |_, _, _| Some(DVec3::NAN))?;
+    assert_eq!(play.unit(id).unwrap().position(), slide);
+    Ok(())
+}
+
+#[test]
+fn walker_finishes_its_order_when_a_neighbour_vacates_the_destination() -> Result<()> {
+    let source = SOURCE
+        .replacen("(32, 64)", "(2, 1)", 1)
+        .replace("(32, 64)", "(1, 1)")
+        .replacen("rig: \"worker\"", "grounded: true, rig: \"worker\"", 1);
+    let mut play = scene(&source)?.crowd()?;
+    let pair: Vec<_> = play
+        .world()
+        .read::<Unit>()
+        .iter()
+        .filter(|(_, u)| u.position().z < 380. && u.position().x < 400.)
+        .map(|(_, u)| (u.id(), u.position()))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    let (first, _) = pair[0];
+    let (second, goal) = pair[1];
+    play.unit_mut(second).unwrap().halt();
+    play.unit_mut(first).unwrap().move_to(goal)?;
+    for _ in 0..160 {
+        play.step(DT)?;
+    }
+    assert_eq!(play.unit(first).unwrap().guide(), goal);
+    assert!(play.unit(first).unwrap().position().distance(goal) > 0.65);
+    assert_eq!(play.unit(second).unwrap().position(), goal);
+    play.unit_mut(second)
+        .unwrap()
+        .move_to(goal + DVec3::Z * 4.)?;
+    for _ in 0..400 {
+        play.step(DT)?;
+    }
+    assert_eq!(play.unit(first).unwrap().position(), goal);
+    Ok(())
+}

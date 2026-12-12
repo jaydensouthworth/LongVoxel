@@ -34,7 +34,9 @@ advances with accepted travel, so a blocked unit stops stepping.
   those outside the camera. `move_by` preserves the selection's spacing.
   `unit_mut(id)` lets a game order, halt or highlight a single unit.
   `seek_patrol` discards live orders and evaluates authored motion at a
-  tick without replaying the intervening frames.
+  tick without replaying the intervening frames. Seeking exactly reproduces
+  the route guide. Local spacing and animation phases depend on neighbours
+  during the intervening ticks and may differ after a seek.
 * Pass the same interpolation fraction to `frame`, `pick`, `select` and
   `formation_bounds`. Picking and box selection test animation envelopes.
   Limit ray reach to the nearest hit in the game world. Marquee selection
@@ -83,9 +85,32 @@ a `WalkMap::from_sampler` from a height and clearance query.
 `WalkMap::straight` tests the entire segment. Ground maps are snapshots.
 Rebuild after changing terrain or obstacles.
 
+The ground test uses conservative occupancy masks to skip empty space, then
+reads 6.25 cm voxels and their physics phases. Averaging into a 25 cm cell
+can conceal a solid branch among permeable leaves. Walkers favour paths
+with space on both sides when there are several routes around a tree.
+
+Grounded groups sharing a map also share a neighbourhood grid. Each tick
+resolves nearby pairs, checks the corrected steps against obstacles and
+tries to return each walker to its route. `Unit::position()` gives its feet.
+`Unit::guide()` gives the planned route position. This is soft separation.
+In dense traffic some bodies can still overlap. Use
+`crowd.enable_spacing(false)` before the first step for games that own local
+avoidance. A custom `step_with` resolver sees the proposed move after
+separation and can stop a step or return an alternative position.
+
+At 4,096 or more units, the viewer evaluates input-free patrols one fixed
+tick ahead on a worker. It waits for the requested tick if necessary.
+A reusable `Snapshot` holds the previous and current pose for interpolation.
+The worker shares immutable routes, maps and rig geometry. The game remains
+responsible for its own ECS and order timing. The viewer logs waits longer
+than 100 microseconds and any large time jumps.
+
 `cargo test -p voxel-app --test forest -- --ignored --nocapture` checks
-motion across the generated terrain, submitted counts, placement and
-preview seeking. It also prints CPU timings. The native viewer benchmark
+45 seconds on each of two generated slopes. It checks every swept step,
+counts neighbours within 35 cm once a second, probes collision and support
+voxels independently for every walker at staggered times, and checks route
+replay and submission counts. It also prints CPU timings. The native viewer benchmark
 measures the actual frame including the world and unit renderer.
 
 ## Forest cameras and terrain detail

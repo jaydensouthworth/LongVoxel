@@ -19,6 +19,7 @@ pub struct PathSearch {
     stamp: u32,
     queue: BinaryHeap<Reverse<(u32, u32, u32)>>,
     chain: Vec<usize>,
+    path: Vec<usize>,
 }
 
 impl WalkMap {
@@ -70,7 +71,7 @@ impl WalkMap {
     }
 
     #[inline]
-    pub(super) fn clear(&self, mut i: usize, end: usize) -> bool {
+    pub(super) fn clear(&self, mut i: usize, end: usize, wide: bool) -> bool {
         let w = self.width;
         let dx = (end % w) as i32 - (i % w) as i32;
         let dz = (end / w) as i32 - (i / w) as i32;
@@ -92,7 +93,7 @@ impl WalkMap {
                 i = add(i, 0, sz, w);
                 err -= 2 * dx;
             }
-            if self.edges[i] == 0 {
+            if self.edges[i] == 0 || (wide && self.edges[i] != u8::MAX && i != end) {
                 return false;
             }
         }
@@ -159,8 +160,9 @@ impl PathSearch {
             return false;
         }
         if !map.straight(from, to) {
-            let mut path = Vec::new();
-            if !self.between(map, start, end, &mut path) {
+            let mut path = std::mem::take(&mut self.path);
+            if !self.between(map, start, end, &mut path, false) {
+                self.path = path;
                 return false;
             }
             if let Some(&first) = path.first() {
@@ -168,7 +170,8 @@ impl PathSearch {
                     out.push(map.foot(start));
                 }
             }
-            out.extend(path.into_iter().map(|i| map.foot(i)));
+            out.extend(path.iter().map(|&i| map.foot(i)));
+            self.path = path;
             let before = out
                 .iter()
                 .rev()
@@ -191,6 +194,7 @@ impl PathSearch {
         start: usize,
         end: usize,
         out: &mut Vec<usize>,
+        wide: bool,
     ) -> bool {
         out.clear();
         if map.edges[start] == 0 || map.components[start] != map.components[end] {
@@ -199,7 +203,7 @@ impl PathSearch {
         if start == end {
             return true;
         }
-        if map.clear(start, end) {
+        if map.clear(start, end, wide) {
             out.push(end);
             return true;
         }
@@ -243,7 +247,7 @@ impl PathSearch {
                 let mut prev = start;
                 while remaining > 0 {
                     let mut next = remaining - 1;
-                    while next > 0 && map.clear(prev, self.chain[next - 1]) {
+                    while next > 0 && map.clear(prev, self.chain[next - 1], wide) {
                         next -= 1;
                     }
                     prev = self.chain[next];
@@ -263,7 +267,15 @@ impl PathSearch {
                 mask &= mask - 1;
                 let (dx, dz) = OFFSETS[j];
                 let next = add(current, dx, dz, w);
-                let cost = g + if j < 4 { 10 } else { 14 };
+                // Groups should prefer a slightly longer route that
+                // leaves room for their neighbours to pass on either
+                // side. A single unit can still take a narrow shortcut.
+                let penalty = if wide {
+                    map.edges[next].count_zeros() * 4
+                } else {
+                    0
+                };
+                let cost = g + penalty + if j < 4 { 10 } else { 14 };
                 let visit = self.record(next);
                 if visit.stamp == stamp && visit.cost <= cost {
                     continue;

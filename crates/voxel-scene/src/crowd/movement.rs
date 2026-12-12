@@ -6,21 +6,30 @@ use voxel_engine::crowd::Instance;
 
 /// A runtime component. An entity that receives an individual destination
 /// leaves its patrol. It keeps its team, appearance, and original slot.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Unit {
     id: Id,
     pub(super) group: u32,
     slot: u32,
-    at: DVec3,
-    previous: DVec3,
+    pub(super) at: DVec3,
+    pub(super) previous: DVec3,
+    pub(super) shift: DVec3,
     target: DVec3,
-    facing: Vec2,
-    phase: f32,
-    travel: f32,
+    pub(super) facing: Vec2,
+    pub(super) phase: f32,
+    pub(super) travel: f32,
     waypoint: Option<u32>,
     pending: Option<Box<std::vec::IntoIter<DVec3>>>,
     pub(super) gradient: Vec2,
     selected: bool,
+    redirected: bool,
+}
+
+pub(super) struct Prior {
+    guide: DVec3,
+    shift: DVec3,
+    facing: Vec2,
+    gradient: Vec2,
 }
 
 impl Unit {
@@ -36,9 +45,11 @@ impl Unit {
             slot,
             at,
             previous: at,
+            shift: DVec3::ZERO,
             phase,
             travel: 0.,
             selected: false,
+            redirected: false,
             target: at + group.patrol(slot).first().copied().unwrap_or_default(),
             waypoint: (!group.patrol(slot).is_empty()).then_some(0),
             pending: None,
@@ -58,6 +69,12 @@ impl Unit {
         self.slot
     }
     pub fn position(&self) -> DVec3 {
+        self.at + self.shift
+    }
+
+    /// The requested point along the route. Local spacing can move the
+    /// feet to a neighbouring clear spot while the unit follows the path.
+    pub fn guide(&self) -> DVec3 {
         self.at
     }
     pub fn destination(&self) -> DVec3 {
@@ -78,7 +95,7 @@ impl Unit {
 
     #[inline]
     pub fn interpolated(&self, alpha: f32) -> DVec3 {
-        self.previous + (self.at - self.previous) * f64::from(alpha)
+        self.previous + (self.position() - self.previous) * f64::from(alpha)
     }
 
     /// Override the authored patrol with a straight line. Grounded units
@@ -88,6 +105,8 @@ impl Unit {
             at.is_finite() && (at - self.at).length_squared().is_finite(),
             "invalid unit destination"
         );
+        self.at = self.position();
+        self.shift = DVec3::ZERO;
         self.target = at;
         self.waypoint = None;
         self.pending = None;
@@ -95,6 +114,8 @@ impl Unit {
     }
 
     pub fn halt(&mut self) {
+        self.at = self.position();
+        self.shift = DVec3::ZERO;
         self.target = self.at;
         self.waypoint = None;
         self.pending = None;
@@ -112,13 +133,8 @@ impl Unit {
     }
 
     #[inline]
-    fn advance(
-        &mut self,
-        g: &Group,
-        seconds: f64,
-        resolve: &mut impl FnMut(Id, DVec3, DVec3) -> Option<DVec3>,
-    ) {
-        self.previous = self.at;
+    fn advance(&mut self, g: &Group, seconds: f64) {
+        self.previous = self.position();
         self.phase = (self.phase + self.travel).fract();
         self.travel = 0.;
         let mut delta = self.target - self.at;
@@ -135,7 +151,9 @@ impl Unit {
             };
             let mut slope = self.gradient;
             if let Some(ground) = &g.ground {
-                if self.waypoint.is_none() && !ground.map.straight(self.at.xz(), proposed.xz()) {
+                if (self.waypoint.is_none() || self.redirected)
+                    && !ground.map.straight(self.at.xz(), proposed.xz())
+                {
                     return;
                 }
                 let Some(sample) = ground.map.surface(proposed.xz()) else {
@@ -144,39 +162,62 @@ impl Unit {
                 proposed.y = sample.height;
                 slope = sample.gradient;
             }
-            if let Some(mut next) = resolve(self.id, self.at, proposed) {
-                let mut movement = next - self.at;
-                if let Some(ground) = &g.ground {
-                    if next != proposed {
-                        if !ground.map.straight(self.at.xz(), next.xz()) {
-                            return;
-                        }
-                        let Some(sample) = ground.map.surface(next.xz()) else {
-                            return;
-                        };
-                        next.y = sample.height;
-                        slope = sample.gradient;
-                    }
-                    movement.y = 0.;
-                }
-                let moved = movement.length() as f32 * g.cycles_per_m;
-                if !moved.is_finite() {
-                    return;
-                }
-                self.at = next;
-                self.gradient = slope;
-                self.travel = moved;
-                let axis = Vec2::new(movement.x as f32, movement.z as f32);
-                if let Some(forward) = axis.try_normalize() {
-                    self.facing = forward;
-                }
-            }
+            self.accept(g, self.at, proposed, slope);
         }
+    }
+
+    #[inline]
+    fn accept(&mut self, g: &Group, from: DVec3, to: DVec3, gradient: Vec2) -> bool {
+        let mut movement = to - from;
+        if g.ground.is_some() {
+            movement.y = 0.;
+        }
+        let moved = movement.length() as f32 * g.cycles_per_m;
+        if !moved.is_finite() {
+            return false;
+        }
+        self.at = to;
+        self.gradient = gradient;
+        self.travel = moved;
+        let axis = Vec2::new(movement.x as f32, movement.z as f32);
+        if let Some(forward) = axis.try_normalize() {
+            self.facing = forward;
+        }
+        true
+    }
+
+    fn redirect(&mut self, g: &Group, mut at: DVec3) -> bool {
+        if !at.is_finite() {
+            return false;
+        }
+        let mut gradient = self.gradient;
+        if let Some(ground) = &g.ground {
+            if !ground.map.straight(self.previous.xz(), at.xz()) {
+                return false;
+            }
+            let Some(sample) = ground.map.surface(at.xz()) else {
+                return false;
+            };
+            at.y = sample.height;
+            gradient = sample.gradient;
+        }
+        if at == self.previous || !self.accept(g, self.previous, at, gradient) {
+            return false;
+        }
+        self.shift = DVec3::ZERO;
+        // Patrol segments are prevalidated only from their authored path.
+        self.redirected = true;
+        true
+    }
+
+    #[inline]
+    fn next_goal(&mut self, g: &Group) {
         let mut remaining = self.target - self.at;
         if g.ground.is_some() {
             remaining.y = 0.;
         }
         if remaining.length_squared() <= 1e-18 {
+            self.redirected = false;
             if let Some(waypoint) = self.waypoint {
                 let route = g.patrol(self.slot);
                 let index = (waypoint as usize + 1) % route.len();
@@ -224,7 +265,7 @@ impl Crowd {
         if let Some(ground) = &self.groups[u.group as usize].ground {
             let mut path = Vec::new();
             ensure!(
-                search.route(&ground.map, u.at.xz(), goal.xz(), &mut path),
+                search.route(&ground.map, u.position().xz(), goal.xz(), &mut path),
                 "unreachable destination"
             );
             let mut route = path.into_iter();
@@ -247,7 +288,10 @@ impl Crowd {
         let mut orders = Vec::with_capacity(ids.len());
         for &id in ids {
             let entity = self.world.by_id(id).context("unknown unit ID")?;
-            let current = units.get(entity).context("entity is not a unit")?.at;
+            let current = units
+                .get(entity)
+                .context("entity is not a unit")?
+                .position();
             let goal = current + offset;
             ensure!(
                 goal.is_finite() && (goal - current).length_squared().is_finite(),
@@ -262,23 +306,75 @@ impl Crowd {
     }
 
     pub fn step(&mut self, seconds: f64) -> Result<()> {
-        self.step_with(seconds, |_, _, to| Some(to))
+        self.propose::<false>(seconds)
     }
 
-    /// Advance all units once, including off-screen units. Resolve the
-    /// desired motion with game collision, or return None to block it.
-    /// Animation distance is based on the accepted step.
+    /// Advance all units once, including off-screen units. The callback
+    /// sees the actual previous position and the proposed position after
+    /// local avoidance. Return None to block the move or a point to slide
+    /// to. A blocked step consumes neither a waypoint nor an animation step.
     pub fn step_with(
         &mut self,
         seconds: f64,
         mut resolve: impl FnMut(Id, DVec3, DVec3) -> Option<DVec3>,
     ) -> Result<()> {
+        self.propose::<true>(seconds)?;
+        if seconds == 0. {
+            return Ok(());
+        }
+        let mut units = self.world.write::<Unit>();
+        for ((_, u), before) in units.iter_mut().zip(&self.prior) {
+            let group = &self.groups[u.group as usize];
+            let to = u.position();
+            if to != u.previous {
+                let answer = resolve(u.id, u.previous, to);
+                if answer != Some(to) && !answer.is_some_and(|at| u.redirect(group, at)) {
+                    u.at = before.guide;
+                    u.shift = before.shift;
+                    u.gradient = before.gradient;
+                    u.facing = before.facing;
+                    u.travel = 0.;
+                    continue;
+                }
+            }
+            u.next_goal(group);
+        }
+        Ok(())
+    }
+
+    fn propose<const DEFER: bool>(&mut self, seconds: f64) -> Result<()> {
         ensure!(seconds.is_finite() && seconds >= 0., "invalid crowd step");
-        if seconds > 0. {
-            for (_, u) in self.world.write::<Unit>().iter_mut() {
-                u.advance(&self.groups[u.group as usize], seconds, &mut resolve);
+        if seconds == 0. {
+            return Ok(());
+        }
+        if DEFER {
+            self.prior.clear();
+            self.prior.reserve(self.len());
+        }
+        for area in &mut self.spacing {
+            area.clear();
+        }
+        for (_, u) in self.world.write::<Unit>().iter_mut() {
+            let group = &self.groups[u.group as usize];
+            if DEFER {
+                self.prior.push(Prior {
+                    guide: u.at,
+                    shift: u.shift,
+                    gradient: u.gradient,
+                    facing: u.facing,
+                });
+            }
+            u.advance(group, seconds);
+            if !DEFER {
+                u.next_goal(group);
+            }
+            if !self.spacing.is_empty() {
+                if let Some(ground) = &group.ground {
+                    self.spacing[ground.area].add(u, seconds, &ground.map, group.cycles_per_m);
+                }
             }
         }
+        self.settle(seconds, false);
         Ok(())
     }
 }
@@ -367,6 +463,9 @@ impl Crowd {
     /// Cost is independent of the number of elapsed ticks.
     pub fn seek_patrol(&mut self, tick: u64, seconds: f64) -> Result<()> {
         ensure!(seconds.is_finite() && seconds > 0., "invalid patrol step");
+        for area in &mut self.spacing {
+            area.clear();
+        }
         let samples = self
             .groups
             .iter()
@@ -399,9 +498,16 @@ impl Crowd {
             u.phase = (u.phase + sample.phase).fract();
             u.facing = sample.facing;
             if tick > 0 {
-                u.advance(group, seconds, &mut |_, _, at| Some(at));
+                u.advance(group, seconds);
+                u.next_goal(group);
+            }
+            if !self.spacing.is_empty() {
+                if let Some(ground) = &group.ground {
+                    self.spacing[ground.area].add(u, seconds, &ground.map, group.cycles_per_m);
+                }
             }
         }
+        self.settle(seconds, true);
         Ok(())
     }
 }

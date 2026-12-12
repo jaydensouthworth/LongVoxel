@@ -2,7 +2,10 @@
 //! A Formation is an authored spawn description. A Crowd is the running
 //! ECS world. Game orders and selection use stable IDs, never draw indices.
 mod ground;
+mod snapshot;
+mod spacing;
 pub use ground::WalkStats;
+pub use snapshot::Snapshot;
 mod movement;
 mod path;
 mod walk;
@@ -87,6 +90,7 @@ pub(crate) fn register(reg: &mut Registry) {
     });
 }
 
+#[derive(Clone)]
 struct Group {
     id: Id,
     root: WorldTransform,
@@ -102,7 +106,7 @@ struct Group {
     files: u32,
     facing: Vec2,
     route: Vec<DVec3>,
-    ground: Option<ground::Ground>,
+    ground: Option<std::sync::Arc<ground::Ground>>,
 }
 
 impl Group {
@@ -132,8 +136,11 @@ impl Group {
 pub struct Crowd {
     world: Entities,
     groups: Vec<Group>,
-    models: Vec<Model>,
+    models: std::sync::Arc<[Model]>,
     walk_stats: WalkStats,
+    spacing: Vec<spacing::Neighbors>,
+    // Reused only for game-supplied collision resolution after separation.
+    prior: Vec<movement::Prior>,
 }
 
 impl Default for Crowd {
@@ -143,8 +150,10 @@ impl Default for Crowd {
         Self {
             world,
             groups: vec![],
-            models: vec![],
+            models: Default::default(),
             walk_stats: WalkStats::default(),
+            spacing: vec![],
+            prior: vec![],
         }
     }
 }
@@ -197,12 +206,14 @@ impl Scene {
             groups.push((group, n as u32));
         }
         let mut out = Crowd::default();
+        let mut models = Vec::with_capacity(sources.len());
         for (id, (rig, clip)) in sources {
-            out.models.push(
+            models.push(
                 self.crowd_model(id, &rig, &clip)
                     .with_context(|| format!("formation rig {rig:?} clip {clip:?}"))?,
             );
         }
+        out.models = models.into();
         out.walk_stats = ground::prepare(self, &mut groups)?;
         for (group, count) in groups {
             let index = out.groups.len() as u32;
@@ -213,6 +224,7 @@ impl Scene {
             }
             out.groups.push(group);
         }
+        out.enable_spacing(true);
         Ok(out)
     }
 

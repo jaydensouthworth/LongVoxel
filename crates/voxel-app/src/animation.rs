@@ -38,6 +38,9 @@ impl AnimatedDraw {
     }
 
     pub fn set_paused(&mut self, paused: bool) {
+        if paused {
+            if let Err(err) = self.formations.pause() { log::error!("formation pause failed {err:#}"); }
+        }
         self.resuming = self.paused && !paused;
         self.paused = paused;
     }
@@ -97,7 +100,7 @@ impl AnimatedDraw {
     }
 
     pub fn collect_units(&mut self, camera: voxel_engine::types::Camera, size: [u32; 2]) -> Result<()> {
-        self.formations.sample(camera, size, self.time_override.unwrap_or(self.played_seconds))
+        self.formations.sample(camera, size, self.time_override.unwrap_or(self.played_seconds), !self.paused && self.time_override.is_none())
     }
 
     pub fn bodies<'a>(
