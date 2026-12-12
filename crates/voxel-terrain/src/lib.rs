@@ -12,3 +12,5 @@ mod raster;
 pub use raster::RasterSearch;
 mod catchments;
 pub use catchments::{Catchments, Join};
+mod districts;
+pub use districts::{voronoi, Cell, Side};
