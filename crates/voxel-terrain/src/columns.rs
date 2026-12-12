@@ -185,6 +185,17 @@ impl Columns {
             .then(|| self.base[z as usize * self.side + x as usize])
     }
 
+    /// Exact material at one fine voxel, including the bed below the
+    /// surface. Returns None for air, gaps and coordinates off the grid.
+    #[inline]
+    pub fn material(&self, [x, y, z]: [i64; 3]) -> Option<u8> {
+        if !(0..i64::from(u16::MAX) + 2 * i64::from(u8::MAX)).contains(&y) {
+            return None;
+        }
+        let m = self.get(x, z)?.sample(self.bed, y, 1);
+        (m != 0).then_some(m)
+    }
+
     pub fn side(&self) -> usize {
         self.side
     }
@@ -308,6 +319,11 @@ mod tests {
         let occ = map.sample_block([0, 8, 0], 1, &mut m, &mut [0.; 3]);
         assert_eq!(occ, 1 << 4 | 1 << 8);
         assert_eq!(m[4], 3);
+        for (y, mat) in [(0, 1), (5, 2), (6, 0), (8, 0), (9, 3), (10, 3), (11, 0)] {
+            assert_eq!(map.material([0, y, 0]).unwrap_or(0), mat);
+        }
+        assert!(map.material([-1, 1, 0]).is_none());
+        assert!(map.material([0, i64::MAX, 0]).is_none());
         assert_eq!(tree.sample(1, 6, 3), 0);
         assert_eq!(tree.sample(1, 7, 3), 3);
         assert_eq!(tree.sample(1, 0, 6), 2);

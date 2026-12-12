@@ -6,3 +6,5 @@ mod grid;
 pub use grid::{Cover, Index};
 mod columns;
 pub use columns::{Column, Columns};
+mod raster;
+pub use raster::RasterSearch;
