@@ -308,3 +308,41 @@ fn only_authoring_builds_require_valid_import_metadata() -> Result<()> {
     assert!(!author.exists());
     Ok(())
 }
+
+#[test]
+fn cancelling_any_build_phase_leaves_no_partial_copy() -> Result<()> {
+    use crate::package::Phase::*;
+    let dir = Scratch::new("cancel-package");
+    let project = project(&dir)?;
+    let reg = Registry::core();
+    let out = dir.0.join("builds/test");
+    let opt = start();
+    for end in [Collect, Copy, Verify, Resolve, Open, Publish] {
+        let mut phases = Vec::new();
+        let error = project
+            .package_with(&out, &reg, &opt, |step| {
+                assert!(step.total > step.completed && !step.path.as_os_str().is_empty());
+                phases.push(step.phase);
+                anyhow::ensure!(step.phase != end, "stopped at {end:?}");
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("stopped at"));
+        assert_eq!(phases.last(), Some(&end));
+        assert!(!out.exists());
+        if let Ok(mut builds) = fs::read_dir(out.parent().unwrap()) {
+            assert!(builds.next().is_none(), "{end:?} left staging files");
+        }
+    }
+    let built = project.package(&out, &reg, &opt)?;
+    let mut checked = 0;
+    let verified = Manifest::verify_with(&out, &reg, |step| {
+        if step.phase == Verify {
+            checked += 1
+        }
+        Ok(())
+    })?;
+    assert_eq!(checked, verified.files.len());
+    assert_eq!(built, verified);
+    Ok(())
+}
