@@ -1,18 +1,37 @@
 //! Spatial mono sources mixed to a 48 kHz stereo listener.
 mod output;
 pub use output::Player;
+mod channel;
+use channel::Channel;
 mod wave;
-pub use wave::render_wave;
+pub use wave::{render_wave, render_wave_with};
 
 use anyhow::{ensure, Result};
 use glam::DVec3;
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    path::PathBuf,
+    sync::Arc,
+};
 
 pub const RATE: u32 = 48_000;
 
 pub struct Clip {
     rate: u32,
     samples: Vec<f32>,
+}
+
+/// Sources with a cue are preloaded and silent until triggered. Named
+/// cues let a host route its own events without involving the mixer in
+/// game logic.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Cue {
+    Manual,
+    Named {
+        owner: u64,
+        name: Arc<str>,
+        offset: DVec3,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -23,10 +42,24 @@ pub struct Source {
     pub gain: f32,
     pub range_m: f64,
     pub looping: bool,
+    pub cue: Option<Cue>,
 }
 
 impl Source {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.cue.is_none() || !self.looping,
+            "audio emitter {} cannot loop a cue",
+            self.id
+        );
+        if let Some(Cue::Named { name, offset, .. }) = &self.cue {
+            ensure!(offset.is_finite(), "invalid audio cue offset");
+            ensure!(
+                !name.trim().is_empty(),
+                "audio emitter {} needs an event name",
+                self.id
+            );
+        }
         ensure!(
             self.at.is_finite()
                 && self.gain.is_finite()
@@ -40,6 +73,26 @@ impl Source {
     }
 }
 
+/// Start an independent copy of a loaded sound. By default it plays at
+/// the source position at launch, even if the source moves afterwards.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OneShot {
+    pub id: u64,
+    pub at: Option<DVec3>,
+    /// Offset from the next output block, in 48 kHz stereo frames.
+    pub delay_frames: u32,
+}
+
+impl OneShot {
+    pub fn new(id: u64) -> Self {
+        Self {
+            id,
+            at: None,
+            delay_frames: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Listener {
     pub at: DVec3,
@@ -47,18 +100,33 @@ pub struct Listener {
 }
 
 struct Voice {
-    source: Source,
-    clip: Arc<Clip>,
-    // Fractional source frame in units of 1 / output sample rate.
-    phase: u64,
+    file: PathBuf,
+    cue: Option<Cue>,
+    channel: Channel,
 }
 
-#[derive(Default)]
 pub struct Mixer {
     voices: BTreeMap<u64, Voice>,
+    shots: VecDeque<Channel>,
+    limit: usize,
+}
+
+impl Default for Mixer {
+    fn default() -> Self {
+        Self::with_one_shot_limit(128)
+    }
 }
 
 impl Mixer {
+    /// Limit independent one-shots separately from persistent emitters.
+    /// At capacity, a new onset replaces the oldest queued copy.
+    pub fn with_one_shot_limit(limit: usize) -> Self {
+        Self {
+            voices: BTreeMap::new(),
+            shots: VecDeque::new(),
+            limit,
+        }
+    }
     /// Preserve playheads across gain and transform edits. A newly enabled
     /// source or a changed clip starts at its first sample.
     pub fn sync(&mut self, sources: &[Source]) -> Result<()> {
@@ -73,7 +141,7 @@ impl Mixer {
         let mut clips: BTreeMap<_, _> = self
             .voices
             .values()
-            .map(|v| (v.source.file.clone(), Some(v.clip.clone())))
+            .map(|v| (v.file.clone(), Some(v.channel.clip.clone())))
             .collect();
         let mut next = BTreeMap::new();
         for source in sources {
@@ -94,18 +162,19 @@ impl Mixer {
             let Some(clip) = clip.clone() else {
                 continue;
             };
-            let phase = self
-                .voices
-                .get(&source.id)
-                .filter(|v| Arc::ptr_eq(&v.clip, &clip))
-                .map_or(0, |v| v.phase);
+            let mut channel = Channel::new(source, clip);
+            if let Some(old) = self.voices.get(&source.id) {
+                if Arc::ptr_eq(&old.channel.clip, &channel.clip) && source.cue == old.cue {
+                    channel.phase = old.channel.phase;
+                }
+            }
             ensure!(
                 next.insert(
                     source.id,
                     Voice {
-                        source: source.clone(),
-                        clip,
-                        phase
+                        file: source.file.clone(),
+                        cue: source.cue.clone(),
+                        channel
                     }
                 )
                 .is_none(),
@@ -113,23 +182,45 @@ impl Mixer {
                 source.id
             );
         }
+        self.shots.retain(|shot| {
+            next.get(&shot.id)
+                .is_some_and(|v| Arc::ptr_eq(&v.channel.clip, &shot.clip))
+        });
         self.voices = next;
         Ok(())
     }
 
     pub fn playing(&self) -> bool {
-        self.voices
-            .values()
-            .any(|v| v.source.looping || v.phase < v.clip.samples.len() as u64 * u64::from(RATE))
+        !self.shots.is_empty() || self.voices.values().any(|v| v.channel.playing())
     }
 
     pub fn trigger(&mut self, id: u64) -> bool {
         if let Some(voice) = self.voices.get_mut(&id) {
-            voice.phase = 0;
+            voice.channel.phase = 0;
             true
         } else {
             false
         }
+    }
+
+    /// Play an independent copy without interrupting earlier copies
+    /// or changing the source's playhead. No files are opened here.
+    pub fn play_one_shot(&mut self, shot: OneShot) -> bool {
+        let Some(voice) = self.voices.get(&shot.id) else {
+            return false;
+        };
+        if self.limit == 0 || shot.at.is_some_and(|at| !at.is_finite()) {
+            return false;
+        }
+        if self.shots.len() == self.limit {
+            self.shots.pop_front();
+        }
+        self.shots.push_back(voice.channel.start(shot));
+        true
+    }
+
+    pub fn one_shots(&self) -> usize {
+        self.shots.len()
     }
 
     pub fn render(&mut self, listener: Listener, output: &mut [[f32; 2]]) {
@@ -137,63 +228,17 @@ impl Mixer {
         if !listener.at.is_finite() || !listener.right.is_finite() {
             return;
         }
-        let right = listener.right.normalize_or_zero();
+        let listener = Listener {
+            right: listener.right.normalize_or_zero(),
+            ..listener
+        };
         for voice in self.voices.values_mut() {
-            let clip = &voice.clip;
-            let end = clip.samples.len() as u64 * u64::from(RATE);
-            if voice.source.looping {
-                voice.phase %= end;
-            }
-            if voice.phase == end {
-                continue;
-            }
-            let offset = voice.source.at - listener.at;
-            let distance = offset.length();
-            let level = voice.source.gain
-                * ((1. - distance / voice.source.range_m).clamp(0., 1.) as f32).powi(2);
-            let advance = u64::from(clip.rate);
-            if level == 0. {
-                let next = voice.phase + output.len() as u64 * advance;
-                voice.phase = if voice.source.looping {
-                    next % end
-                } else {
-                    next.min(end)
-                };
-                continue;
-            }
-            let pan = if distance > 0. {
-                (offset.dot(right) / distance).clamp(-1., 1.) as f32
-            } else {
-                0.
-            };
-            let gains = [
-                level * ((1. - pan) * 0.5).sqrt(),
-                level * ((1. + pan) * 0.5).sqrt(),
-            ];
-            for frame in output.iter_mut() {
-                let i = (voice.phase / u64::from(RATE)) as usize;
-                let frac = (voice.phase % u64::from(RATE)) as f32 / RATE as f32;
-                let next = if i + 1 < clip.samples.len() {
-                    i + 1
-                } else if voice.source.looping {
-                    0
-                } else {
-                    i
-                };
-                let sample = clip.samples[i] + frac * (clip.samples[next] - clip.samples[i]);
-                frame[0] += sample * gains[0];
-                frame[1] += sample * gains[1];
-                voice.phase += advance;
-                if voice.phase >= end {
-                    if voice.source.looping {
-                        voice.phase %= end;
-                    } else {
-                        voice.phase = end;
-                        break;
-                    }
-                }
-            }
+            voice.channel.mix(listener, output);
         }
+        self.shots.retain_mut(|channel| {
+            channel.mix(listener, output);
+            channel.playing()
+        });
         for frame in output {
             for s in frame {
                 *s = s.clamp(-1., 1.);
@@ -217,6 +262,7 @@ mod tests {
             gain: 1.,
             range_m: 8.,
             looping,
+            cue: None,
         }
     }
     fn listener() -> Listener {

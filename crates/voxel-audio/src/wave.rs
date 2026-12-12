@@ -97,6 +97,18 @@ impl Clip {
 
 /// Render through the same mixer and sample clock used by the output worker.
 pub fn render_wave(path: &Path, mixer: &mut Mixer, listener: Listener, frames: u32) -> Result<()> {
+    render_wave_with(path, mixer, listener, frames, |_, _, _| Ok(()))
+}
+
+/// Before each output block a game can schedule one-shots or update
+/// sources. The callback receives the start frame and the block length.
+pub fn render_wave_with(
+    path: &Path,
+    mixer: &mut Mixer,
+    listener: Listener,
+    frames: u32,
+    mut prepare: impl FnMut(&mut Mixer, u32, u32) -> Result<()>,
+) -> Result<()> {
     let bytes = frames.checked_mul(4).context("output exceeds RIFF size")?;
     let riff = bytes.checked_add(36).context("output exceeds RIFF size")?;
     let mut out = BufWriter::new(File::create(path)?);
@@ -116,6 +128,7 @@ pub fn render_wave(path: &Path, mixer: &mut Mixer, listener: Listener, frames: u
     let mut block = [[0.; 2]; 1024];
     while left > 0 {
         let n = left.min(block.len());
+        prepare(mixer, frames - left as u32, n as u32)?;
         mixer.render(listener, &mut block[..n]);
         for frame in &block[..n] {
             for &sample in frame {

@@ -39,6 +39,11 @@ impl AnimatedDraw {
         self.paused = paused;
     }
 
+    /// Still captures and editor scrubbing do not replay past contacts.
+    pub fn sound_time(&self) -> Option<f64> {
+        (!self.paused && self.time_override.is_none()).then_some(self.played_seconds)
+    }
+
     /// The clock and admission count of the currently pickable pose. Camera,
     /// authored scene and physics frame changes are tracked by the viewport.
     pub fn editor_pose(&self) -> (u64, usize) {

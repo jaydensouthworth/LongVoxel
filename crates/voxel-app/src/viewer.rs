@@ -281,6 +281,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         env_version,
         emitter_ids,
         audio: voxel_audio::Player::default(),
+        marker_sounds: voxel_scene::audio::MarkerSounds::new(4096),
         all_cams: Vec::new(),
         latency: Vec::new(),
         last_submit: Instant::now(),
@@ -301,6 +302,7 @@ struct App {
     hud: Option<(crate::hud::Hud, voxel_engine::overlay::OverlayRenderer)>,
     low_fps: Option<f32>,
     audio: voxel_audio::Player,
+    marker_sounds: voxel_scene::audio::MarkerSounds,
     /// The guided tour has the camera (until a key is pressed).
     tour_on: bool,
     /// Which stop the window's title names.
@@ -1001,6 +1003,7 @@ impl App {
         }
 
         if !self.scene.audio().is_empty() || self.audio.started() {
+            self.marker_sounds.sync(self.scene.audio());
             self.audio.update(self.scene.audio(), voxel_audio::Listener {
                 at: self.cam.pos, right: self.cam.basis().x_axis.as_dvec3(),
             }, self.editor.active);
@@ -1198,9 +1201,24 @@ impl App {
         // eye the shaders have, with the trees' windows where this
         // frame's packets leave them)
         let eye = renderer.eye(&self.cam, &stream_writes).to_array();
+        let sound_from = live.animation.sound_time();
         let body_count = self.swap.as_mut().unwrap().bodies.upload_for_scene(
             renderer, eye, live.render_bodies(self.cam.pos, setup.time_s)?,
         );
+        if self.frame_idx > 0 && !self.marker_sounds.is_empty() {
+            if let (Some(from), Some(to)) = (sound_from, live.animation.sound_time()) {
+                if to > from {
+                    match self.marker_sounds.between(from, to, Some(&live.animation.actors), Some(&live.animation.meshes)) {
+                        Ok(shots) => {
+                            for &shot in shots {
+                                self.audio.play_one_shot(shot);
+                            }
+                        }
+                        Err(e) => log::warn!("skipping animation sounds for this interval: {e:#}"),
+                    }
+                }
+            }
+        }
         self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();

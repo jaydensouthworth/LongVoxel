@@ -1,0 +1,21 @@
+// One moving actor. Each foot has its own sound and local offset.
+(
+    format: 1, name: "footsteps", role: Scene,
+    layers: [File("../courier/courier.scene.ron")],
+    defs: {
+        "sound": {
+            "boot.left": (file: "left.wav"),
+            "boot.right": (file: "right.wav"),
+        },
+    },
+    entities: [
+        (id: "boot.left", parent: Some("courier"), parts: {
+            "Transform": (at: (0.1, 0.03, -0.12)),
+            "AudioEmitter": (sound: "boot.left", playback: OnMarker("foot.left"), range_m: 14.0),
+        }),
+        (id: "boot.right", parent: Some("courier"), parts: {
+            "Transform": (at: (0.1, 0.03, 0.12)),
+            "AudioEmitter": (sound: "boot.right", playback: OnMarker("foot.right"), range_m: 14.0),
+        }),
+    ],
+)

@@ -3312,7 +3312,20 @@ fn main() -> Result<()> {
         };
         let mut mixer = voxel_audio::Mixer::default();
         mixer.sync(scene.audio())?;
-        return voxel_audio::render_wave(path, &mut mixer, listener, length as u32);
+        let mut cues = voxel_scene::audio::MarkerSounds::new(4096);
+        cues.sync(scene.audio());
+        if cues.is_empty() {
+            return voxel_audio::render_wave(path, &mut mixer, listener, length as u32);
+        }
+        let actors = scene.animations()?;
+        let meshes = scene.meshes()?;
+        return voxel_audio::render_wave_with(path, &mut mixer, listener, length as u32, |mixer, start, len| {
+            let at = |i| f64::from(i) / f64::from(voxel_audio::RATE);
+            for &shot in cues.between(at(start), at(start + len), Some(&actors), Some(&meshes))? {
+                anyhow::ensure!(mixer.play_one_shot(shot), "cannot play audio emitter {}", shot.id);
+            }
+            Ok(())
+        });
     }
     // (the alpine scene's own source, for what is that scene's alone)
     let near_src = alpine::source(&scene)?;

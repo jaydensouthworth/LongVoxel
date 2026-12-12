@@ -564,6 +564,7 @@ impl Animations {
                 events::Player {
                     id: a.id,
                     kind: ActorKind::Voxel,
+                    root: a.root,
                     phase_s: a.phase_s,
                     speed: a.speed,
                     looping: a.looping.unwrap_or(clip.looping),

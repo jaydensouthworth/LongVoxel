@@ -87,7 +87,8 @@ game.advance(elapsed, |_, tick, _| {
 Pass `None` for an unused actor type. The result borrows reusable storage.
 It merges both sets by game time, then stable entity ID and actor type.
 Each crossing includes its clip, marker name, game and clip time,
-direction and signed cycle number. Collect once per fixed update.
+direction, signed cycle number and current actor root. See
+[footsteps](audio.md#overlapping-effects-and-footsteps) for spatial sounds. Collect once per fixed update.
 Rendering the same pose again cannot cause another sound or interaction.
 
 Use `between(from_s, to_s, voxels, meshes)` to query any interval. It
@@ -105,7 +106,7 @@ without collecting if the player is skipping ahead.
 
 Two release runs on the Ryzen 7 9800X3D queried 1,024 couriers over
 3,000 fixed ticks after 300 warm-up ticks. Collecting and ordering
-contacts took 21.5–26.1 µs p99 with staggered strides and 46.5–46.8 µs
+contacts took 22.0–36.3 µs p99 with staggered strides and 41.7–43.7 µs
 p99 with all feet landing together. These figures exclude posing,
 rendering and audio.
 

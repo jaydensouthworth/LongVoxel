@@ -3,7 +3,9 @@ use crate::{registry::RefTo, Cost, Part, Registry, Stage};
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use voxel_audio::Source;
+use voxel_audio::{Cue, Source};
+mod markers;
+pub use markers::MarkerSounds;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -14,11 +16,15 @@ impl Part for Sound {
     const NAME: &'static str = "sound";
 }
 
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Playback {
     #[default]
     Once,
     Loop,
+    /// Load the file without starting it, for game code to trigger.
+    Manual,
+    /// Listen to the nearest animated ancestor, including this row.
+    OnMarker(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -61,6 +67,22 @@ pub(crate) fn register(reg: &mut Registry) {
     part.bounds = Some(|_, t| crate::Bounds::about(t.at, 0.15, 0.15, 0.15));
 }
 
+fn actor_above(stage: &Stage, mut row: usize) -> Result<usize> {
+    loop {
+        let record = &stage.entities()[row];
+        if record.parts.get(crate::animation::Animated::NAME).is_some()
+            || record.parts.get(crate::mesh::MeshActor::NAME).is_some()
+        {
+            return Ok(row);
+        }
+        row = record
+            .parent
+            .as_ref()
+            .and_then(|p| stage.row(&p.0))
+            .context("OnMarker needs an Animated or MeshActor on the emitter or an ancestor")?;
+    }
+}
+
 pub(crate) fn sources(stage: &Stage) -> Result<Vec<Source>> {
     let mut result = Vec::new();
     for (row, entity) in stage.entities().iter().enumerate() {
@@ -95,6 +117,22 @@ pub(crate) fn sources(stage: &Stage) -> Result<Vec<Source>> {
             gain: emitter.gain,
             range_m: emitter.range_m,
             looping: emitter.playback == Playback::Loop,
+            cue: match emitter.playback {
+                Playback::Manual => Some(Cue::Manual),
+                Playback::OnMarker(name) => {
+                    let actor = actor_above(stage, row)
+                        .with_context(|| format!("audio emitter {}", entity.id))?;
+                    Some(Cue::Named {
+                        owner: stage.id(actor).0,
+                        offset: stage
+                            .placed(actor)
+                            .local_position(stage.placed(row).at)?
+                            .into(),
+                        name: name.into(),
+                    })
+                }
+                _ => None,
+            },
         };
         source.validate()?;
         result.push(source);

@@ -269,6 +269,7 @@ impl Meshes {
                 events::Player {
                     id: a.id,
                     kind: ActorKind::Mesh,
+                    root: a.root,
                     phase_s: a.phase_s,
                     speed: a.speed,
                     looping: a.looping,

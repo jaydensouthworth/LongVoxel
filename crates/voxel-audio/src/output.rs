@@ -1,8 +1,11 @@
 //! The device, asset decoding and mixing live on the audio worker.
-use super::{Listener, Mixer, Source};
+use super::{Listener, Mixer, OneShot, Source};
 use anyhow::Result;
 use std::{
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Arc, Mutex,
+    },
     thread,
     time::Duration,
 };
@@ -35,10 +38,12 @@ struct State {
 enum Command {
     Scene(State),
     Trigger(u64),
+    Play(OneShot),
 }
 
 struct Worker {
     sender: mpsc::Sender<Command>,
+    queued: Arc<AtomicUsize>,
     listener: Arc<Mutex<Listener>>,
     last_listener: Listener,
     sources: Arc<[Source]>,
@@ -61,6 +66,32 @@ impl Player {
         }
     }
 
+    /// Submit an overlapping sound to the worker. False means playback
+    /// is paused, the worker is absent or its burst budget is full.
+    /// The worker resolves the emitter against the last submitted scene.
+    pub fn play_one_shot(&self, shot: OneShot) -> bool {
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        if worker.paused || shot.at.is_some_and(|p| !p.is_finite()) {
+            return false;
+        }
+        if worker
+            .queued
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n < 512).then_some(n + 1)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        if worker.sender.send(Command::Play(shot)).is_err() {
+            worker.queued.fetch_sub(1, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     pub fn started(&self) -> bool {
         self.worker.is_some()
     }
@@ -72,9 +103,11 @@ impl Player {
             let (sender, receiver) = mpsc::channel();
             let shared = Arc::new(Mutex::new(listener));
             let audio_listener = shared.clone();
+            let queued = Arc::new(AtomicUsize::new(0));
+            let pending = queued.clone();
             let thread = thread::Builder::new()
                 .name("audio".into())
-                .spawn(move || run(receiver, audio_listener));
+                .spawn(move || run(receiver, audio_listener, pending));
             let thread = match thread {
                 Ok(t) => t,
                 Err(e) => {
@@ -84,6 +117,7 @@ impl Player {
             };
             self.worker = Some(Worker {
                 sender,
+                queued,
                 listener: shared,
                 last_listener: listener,
                 sources: Arc::from([]),
@@ -120,7 +154,11 @@ impl Drop for Player {
     }
 }
 
-fn run(receiver: mpsc::Receiver<Command>, listener: Arc<Mutex<Listener>>) {
+fn run(
+    receiver: mpsc::Receiver<Command>,
+    listener: Arc<Mutex<Listener>>,
+    queued: Arc<AtomicUsize>,
+) {
     let mut mixer = Mixer::default();
     let mut sink = None;
     let mut active = false;
@@ -128,8 +166,13 @@ fn run(receiver: mpsc::Receiver<Command>, listener: Arc<Mutex<Listener>>) {
     let mut loaded: Option<Arc<[Source]>> = None;
     let mut block = [[0.; 2]; 480];
     let mut failed_output = false;
+    let mut commands = 0;
     loop {
-        let state = if !active {
+        // Limit the work before the next block even if many actors
+        // trigger sounds while the worker is draining the queue.
+        let state = if active && commands >= 512 && !failed_output {
+            None
+        } else if !active {
             match receiver.recv() {
                 Ok(s) => Some(s),
                 Err(_) => return,
@@ -149,6 +192,18 @@ fn run(receiver: mpsc::Receiver<Command>, listener: Arc<Mutex<Listener>>) {
         };
         // Apply topology changes in order. A disable followed by re-enable
         // restarts a one-shot even when both arrive within one device block.
+        if state.is_some() {
+            commands = (commands + 1).min(512);
+        } else {
+            commands = 0;
+        }
+        if let Some(Command::Play(shot)) = state {
+            queued.fetch_sub(1, Ordering::Relaxed);
+            if !paused && mixer.play_one_shot(shot) {
+                active = true;
+            }
+            continue;
+        }
         if let Some(Command::Trigger(id)) = state {
             if mixer.trigger(id) && !paused {
                 active = true;

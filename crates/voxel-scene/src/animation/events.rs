@@ -26,6 +26,9 @@ pub enum ActorKind {
 pub struct Event {
     pub actor: Id,
     pub kind: ActorKind,
+    /// The actor's current transform at query time. This can differ
+    /// from the authored transform when a game moves its actors.
+    pub root: crate::WorldTransform,
     pub clip: Arc<str>,
     pub name: Arc<str>,
     /// Game time at which the crossing occurred.
@@ -140,6 +143,7 @@ pub(crate) struct Interval<'a> {
 pub(crate) struct Player {
     pub id: Id,
     pub kind: ActorKind,
+    pub root: crate::WorldTransform,
     pub phase_s: f64,
     pub speed: f64,
     pub looping: bool,
@@ -252,6 +256,7 @@ impl Track {
                 out.items.push(Event {
                     actor: actor.id,
                     kind: actor.kind,
+                    root: actor.root,
                     clip: self.clip.clone(),
                     name: name.clone(),
                     at_s: if game_s == 0. { 0. } else { game_s },
