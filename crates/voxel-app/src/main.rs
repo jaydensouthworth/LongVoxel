@@ -97,6 +97,7 @@ struct Args {
     exit_after_s: f32,
     view: bool,
     edit: bool,
+    profiler: bool,
     no_cb: bool,
     /// Trace a checkerboard (every pixel every 2nd frame) instead of one
     /// pixel of every 2x2 block.
@@ -204,6 +205,7 @@ struct Args {
     /// Keep the benchmark camera at the exact start, with the usual looking motion.
     bench_tripod: bool,
     bench_orders: bool,
+    bench_screenshot: bool,
     /// Install the formation example's input and in-game HUD.
     formation_demo: bool,
     /// Height the benchmark flight holds over the ground ahead, metres.
@@ -279,6 +281,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         exit_after_s: 0.0,
         view: false,
         edit: false,
+        profiler: false,
         no_cb: false,
         half: false,
         eighth: false,
@@ -332,6 +335,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         bench_lamp: false,
         bench_tripod: false,
         bench_orders: false,
+        bench_screenshot: false,
         formation_demo: false,
         bench_agl: None,
         vista: false,
@@ -388,6 +392,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--debug" => a.debug = val().parse().unwrap(),
             "--beam" => a.beam = true,
             "--view" => a.view = true,
+            "--profiler" => a.profiler = true,
             "--edit" => {
                 a.edit = true;
                 a.view = true;
@@ -469,6 +474,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--bench-lamp" => a.bench_lamp = true,
             "--bench-tripod" => a.bench_tripod = true,
             "--bench-orders" => a.bench_orders = true,
+            "--bench-screenshot" => a.bench_screenshot = true,
             "--formation-demo" => a.formation_demo = true,
             "--bench-agl" => a.bench_agl = Some(val().parse().unwrap()),
             "--vista" => {
@@ -3247,6 +3253,7 @@ fn main() -> Result<()> {
         return alpine::write_setting(&root, &reg);
     }
     let mut args = parse_args(std::env::args().skip(1));
+    anyhow::ensure!(!args.profiler || args.edit,"--profiler needs --edit");
     anyhow::ensure!(args.game.is_some() || args.game_load.is_some() || (args.game_save.is_none() && args.game_for_ms.is_none()),
         "--game-save and --game-for-ms require --game or --game-load");
     let game_slot = args.game_load.as_deref().map(|p| {
@@ -3469,6 +3476,8 @@ fn main() -> Result<()> {
     let tour = scene.tour()?;
     let vista = if args.vista { scene.view("vista")? } else { None };
     let spawns = scene.stage().carrying::<voxel_scene::kinds::Spawn>()?;
+    anyhow::ensure!(!args.bench_screenshot || (args.view && args.bench_secs > 0.),
+        "--bench-screenshot needs --view or --edit and --bench SECONDS");
     if args.bench_orders {
         anyhow::ensure!(args.view && !args.edit && args.bench_secs > 0., "--bench-orders requires --view --bench SECONDS");
         anyhow::ensure!(args.animation_time.is_none(), "--bench-orders needs a moving simulation, remove --animation-time");
@@ -3765,6 +3774,7 @@ fn main() -> Result<()> {
                 walk_step_m: args.walk_step_m,
                 hud: args.hud,
                 edit: args.edit,
+                profiler: args.profiler,
                 allow_follow: !args.no_follow,
                 allow_sim: !args.no_sim,
                 no_far: args.no_far,
@@ -3787,6 +3797,7 @@ fn main() -> Result<()> {
                 bench_lamp,
                 bench_tripod: args.bench_tripod,
                 bench_orders: args.bench_orders,
+                bench_screenshot: args.bench_screenshot,
                 formation_demo: args.formation_demo || args.bench_orders,
                 after_settle,
                 exit_after_s: args.exit_after_s,

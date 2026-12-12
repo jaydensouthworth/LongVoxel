@@ -228,6 +228,10 @@ pub(super) fn tabs(ui: &mut Ui, mut x: f32, state: &State, wide: bool) -> f32 {
 }
 
 impl Editor {
+    pub(in crate::viewer) fn open_profiler(&mut self) -> Result<()> {
+        self.diagnostic(Control::Open(Mode::Profile))?;
+        Ok(())
+    }
     pub(super) fn diagnostic(&mut self, control: Control) -> Result<Request> {
         use Control::*;
         if matches!(control, Handled) {

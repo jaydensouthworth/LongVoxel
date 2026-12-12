@@ -41,6 +41,9 @@ pub(super) struct Frame {
     pub gpu: Option<Gpu>,
     pub rate: &'static str,
     pub pixels: [u32; 2],
+    pub window: [u32; 2],
+    pub present: &'static str,
+    pub validation: bool,
     pub pending: usize,
     pub queued: usize,
     pub nodes: usize,
@@ -118,6 +121,9 @@ impl Editor {
         dt: f32,
         cpu: [f32; 6],
         pixels: [u32; 2],
+        window: [u32; 2],
+        present: &'static str,
+        validation: bool,
         rate: TraceRate,
         live: &Live,
     ) {
@@ -130,6 +136,9 @@ impl Editor {
             id,
             cpu,
             pixels,
+            window,
+            present,
+            validation,
             rate: match rate {
                 TraceRate::Full => "1:1",
                 TraceRate::Half => "1:2",
@@ -232,7 +241,7 @@ impl Capture {
 
     pub fn csv(&self) -> String {
         use std::fmt::Write;
-        let mut out=String::from("draw,view,width,height,trace_rate,wall_ms,wait_ms,prepare_ms,record_ms,pace_ms,submit_ms,present_ms,gpu_ms,setup_schedule_ms,trace_ms,light_ms,shade_ms,resolve_ms,effects_ms,hud_ms,copy_ms,pending,queued_bytes,nodes,material_bytes,detailed,distant,culled,tick,lag_ticks,orders\n");
+        let mut out=String::from("draw,view,width,height,trace_rate,wall_ms,wait_ms,prepare_ms,record_ms,pace_ms,submit_ms,present_ms,gpu_ms,setup_schedule_ms,trace_ms,light_ms,shade_ms,resolve_ms,effects_ms,hud_ms,copy_ms,pending,queued_bytes,nodes,material_bytes,detailed,distant,culled,tick,lag_ticks,orders,window_width,window_height,presentation,validation\n");
         let mode = if self.play { "game" } else { "scene" };
         for r in &self.rows {
             let _ = write!(
@@ -253,7 +262,7 @@ impl Capture {
             }
             let _ = writeln!(
                 out,
-                ",{},{},{},{},{},{},{},{},{},{}",
+                ",{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
                 r.pending,
                 r.queued,
                 r.nodes,
@@ -263,7 +272,11 @@ impl Capture {
                 r.culled,
                 r.tick,
                 r.lag,
-                r.paths
+                r.paths,
+                r.window[0],
+                r.window[1],
+                r.present,
+                r.validation
             );
         }
         out
@@ -276,6 +289,10 @@ mod tests {
     fn frame(id: u64) -> Frame {
         Frame {
             id,
+            pixels: [811, 663],
+            window: [1439, 960],
+            present: "Mailbox",
+            validation: true,
             ..Default::default()
         }
     }
@@ -334,7 +351,12 @@ mod tests {
         h.complete(190, gpu(1.));
         c.refresh(&h);
         let csv = c.csv();
-        assert!(csv.lines().all(|l| l.split(',').count() == 31));
+        assert!(csv.lines().all(|l| l.split(',').count() == 35));
         assert!(csv.lines().last().unwrap().contains(",1.0000,"));
+        assert!(csv
+            .lines()
+            .last()
+            .unwrap()
+            .ends_with(",1439,960,Mailbox,true"));
     }
 }

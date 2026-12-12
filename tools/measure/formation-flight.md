@@ -408,3 +408,26 @@ For a resize check with validation, run `cargo test -p voxel-engine
 --test wide_rays moving_viewport -- --ignored`. The test pans the lens
 through a sunlit horizon and checks depth and color against a dedicated
 259 by 147 target, including the edges after a same-aspect resize.
+
+### Capturing the profiler and game
+
+Repeat the docked flight with `--profiler --bench 40 --bench-screenshot`.
+For the standalone game use `--view --bench 60 --bench-speed 0.4
+--bench-orders --bench-screenshot` with the same fullscreen and startup
+flags. The screenshot copies the last frame, then encodes the PNG after
+the slot fence. The profiler in that image shows the rolling sample
+window. The table uses the whole measurement interval.
+
+| Scene and mode | Frames | Avg FPS | 1% low FPS | Wall p99 ms | Worst 4 s p99 ms | Over 4 ms | GPU p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ridge, edit, profiler, quarter 1818×990 | 19,395 | 485 | 371.90 | 2.6889 | 2.718 | 0.036% | 2.083 |
+| Ridge, moving rally, adaptive 2560×1440 | 26,097 | 435 | 337.42 | 2.9637 | 3.2532 | 0.119% | 2.726 |
+| Waystation, edit, profiler, tripod 12 s | 12,657 | 1,055 | 711.14 | 1.4062 | 1.569 | 0% | 0.641 |
+
+The rally gave 65,536 walkers routes in 783.9 ms of elapsed time
+while rendering continued. It ran at eighth rate for 93% of frames
+and sixteenth rate for 7%. Measure fixed rates independently. The
+tripod scene is a small instrument check. Nested Xwayland captures
+with Vulkan synchronization validation can show as little as 29 FPS.
+The panel and its CSV identify the presentation mode, dimensions,
+trace rate and validation state for that reason.

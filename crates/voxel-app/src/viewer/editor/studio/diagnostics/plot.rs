@@ -172,6 +172,32 @@ fn cpu_details(ui: &mut Ui, r: &Frame, x: f32, w: f32) {
 impl Capture {
     pub fn header(&self, ui: &mut Ui, x: f32, end: f32) {
         let mut pos = x;
+        // Draw capture conditions ahead of secondary actions. A synchronized
+        // window or validation layer can dominate the wall clock.
+        let mut end = end;
+        if let Some(r) = self.rows.get(self.index) {
+            let label = match (r.validation, end - pos) {
+                (true, w) if w > 370. => format!("validation on   {}", r.present),
+                (true, _) => "validation on".to_string(),
+                (false, w) if w > 590. => {
+                    format!("{}   window {}x{}", r.present, r.window[0], r.window[1])
+                }
+                _ => r.present.to_string(),
+            };
+            let span = ui.width(Mono, 14., &label) + 19.;
+            if end - pos >= span {
+                end -= span;
+                ui.label(
+                    end + 6.,
+                    20.,
+                    span - 8.,
+                    Mono,
+                    14.,
+                    &label,
+                    if r.validation { GOLD } else { MUTED },
+                );
+            }
+        }
         for (w, name, op) in [
             (
                 75.,
@@ -243,8 +269,11 @@ impl Capture {
         } else if right > 0. {
             details(ui, r, left, right);
         }
-        let bottom = h - 66.;
-        if bottom > 110. && left > 132. {
+        // Short docks still get a selectable graph. Merge the two
+        // footer rows before dropping the plot.
+        let compact = h < 191.;
+        let bottom = h - if compact { 40. } else { 66. };
+        if bottom > 93. && left > 132. {
             let top = 81.;
             let start = 60.;
             let span = left - start - 15.;
@@ -260,7 +289,7 @@ impl Capture {
                     1.,
                     if value == 4. { [102, 82, 53] } else { EDGE },
                 );
-                if value > 0. || bottom - scaled(4.) > 14. {
+                if value == 4. || (y - scaled(4.)).abs() > 14. {
                     ui.label(12., y, 45., Mono, 12., &format!("{value:>3.0}ms"), color);
                 }
             }
@@ -305,10 +334,18 @@ impl Capture {
                     prior = None;
                 }
             }
-            let y = h - 47.;
+            let y = if compact { h - 15. } else { h - 47. };
+            if compact {
+                ui.box_at(0., h - 31., w, 31., BAR);
+            }
             let mut x = 13.;
             for (width, key, v, c) in [
-                (109., "#", r.id.to_string(), TEXT),
+                (
+                    if compact { 86. } else { 109. },
+                    "#",
+                    r.id.to_string(),
+                    TEXT,
+                ),
                 (
                     123.,
                     "wall",
@@ -323,8 +360,8 @@ impl Capture {
                         .unwrap_or("--".into()),
                     BLUE,
                 ),
-                (130., "trace", r.rate.into(), TEXT),
-                (162., "px", format!("{}x{}", r.pixels[0], r.pixels[1]), TEXT),
+                (124., "px", format!("{}x{}", r.pixels[0], r.pixels[1]), TEXT),
+                (112., "trace", r.rate.into(), TEXT),
             ] {
                 if x + width > left {
                     break;
@@ -333,7 +370,7 @@ impl Capture {
                 x += width;
             }
         }
-        if h >= 106. {
+        if h >= 106. && !compact {
             ui.box_at(0., h - 31., w, 31., BAR);
             let mode = if self.play { "game" } else { "scene" };
             let mut info = format!(

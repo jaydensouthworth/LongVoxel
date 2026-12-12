@@ -11,6 +11,7 @@ mod input;
 mod latency;
 mod playtest;
 mod orders;
+mod screenshots;
 mod navigation;
 mod rebuild;
 mod mesh_preview;
@@ -47,6 +48,7 @@ pub struct ViewerConfig {
     pub walk_step_m: f64,
     pub hud: bool,
     pub edit: bool,
+    pub profiler: bool,
     pub allow_follow: bool,
     pub allow_sim: bool,
     pub no_far: bool,
@@ -68,6 +70,7 @@ pub struct ViewerConfig {
     pub bench_lamp: Option<voxel_scene::Id>,
     pub bench_tripod: bool,
     pub bench_orders: bool,
+    pub bench_screenshot: bool,
     pub formation_demo: bool,
     /// See [`AfterSettle`].
     pub after_settle: Option<AfterSettle>,
@@ -111,6 +114,7 @@ struct SurfaceImages {
     swapchain: vk::SwapchainKHR,
     format: vk::Format,
     present_mode: vk::PresentModeKHR,
+    capture: bool,
     fifo_ms: Option<f32>,
     extent: vk::Extent2D,
     images: Vec<vk::Image>,
@@ -260,6 +264,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         editor: editor::Editor::default(),
         formation_preview: Default::default(),
         orders:None,
+        shots: Default::default(),
         bench_order:0,
         deferred_input: Default::default(),
         speed: 40.0,
@@ -363,6 +368,7 @@ struct App {
     editor: editor::Editor,
     formation_preview: formation_preview::Queue,
     orders: Option<orders::Orders>,
+    shots: screenshots::Shots,
     bench_order:usize,
     deferred_input: std::collections::VecDeque<WindowEvent>,
     speed: f32, // m/s
@@ -644,6 +650,9 @@ impl App {
                 count = count.min(caps.max_image_count);
             }
             let loader = ash::khr::swapchain::Device::new(&gpu.instance, &gpu.device);
+            let capture = caps.supported_usage_flags.contains(vk::ImageUsageFlags::TRANSFER_SRC);
+            let mut usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT;
+            if capture { usage |= vk::ImageUsageFlags::TRANSFER_SRC; }
             let swapchain = loader.create_swapchain(
                 &vk::SwapchainCreateInfoKHR::default()
                     .surface(self.surface)
@@ -653,9 +662,7 @@ impl App {
                     .image_color_space(format.color_space)
                     .image_extent(extent)
                     .image_array_layers(1)
-                    .image_usage(
-                        vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::COLOR_ATTACHMENT,
-                    )
+                    .image_usage(usage)
                     .image_sharing_mode(vk::SharingMode::EXCLUSIVE)
                     .pre_transform(caps.current_transform)
                     .composite_alpha(vk::CompositeAlphaFlagsKHR::OPAQUE)
@@ -665,7 +672,7 @@ impl App {
             )?;
             let mut surface = SurfaceImages {
                 device: gpu.device.clone(), loader, swapchain, format: format.format,
-                present_mode, fifo_ms: graphics::fifo_period(present_mode, window),
+                present_mode, capture, fifo_ms: graphics::fifo_period(present_mode, window),
                 extent, images: Vec::new(), views: Vec::new(),
                 render_done: Vec::new(), two_held: false,
             };
@@ -945,6 +952,10 @@ impl App {
         let device = &self.gpu.as_ref().unwrap().device;
         unsafe { device.wait_for_fences(&[fence], true, u64::MAX)?; }
         let t_fence = Instant::now();
+        if let Some(result) = self.shots.ready(self.gpu.as_mut().unwrap(), Some(slot)) {
+            let message = screenshots::report(result);
+            if self.editor.docked() { self.editor.status(Some(message)); }
+        }
         let surface = &self.swap.as_ref().unwrap().surface;
         let fifo_ms = surface.fifo_ms;
         let (img_idx, suboptimal) = match unsafe {
@@ -1025,6 +1036,7 @@ impl App {
             }
             if self.cfg.bench_orders { self.exercise_orders(t-BENCH_WARMUP_S,view_size)?; }
             if t > BENCH_WARMUP_S + self.cfg.bench_secs {
+                if self.cfg.bench_screenshot { self.shots.request(true)?; }
                 self.exit_requested = true;
             }
         } else {
@@ -1206,6 +1218,15 @@ impl App {
                     )?);
                 }
                 ghost = Some(swap.ghost.as_mut().unwrap().prepare(gpu, slot, instance)?);
+            }
+        }
+        if self.shots.wanted() {
+            let surface = &self.swap.as_ref().unwrap().surface;
+            let renderer = self.renderer.as_ref().unwrap();
+            let area = self.editor.viewport(renderer.width, renderer.height, surface.extent);
+            if let Err(e) = self.shots.prepare(self.gpu.as_mut().unwrap(), surface, area, &self.scene, slot) {
+                if self.cfg.bench_screenshot { return Err(e); }
+                self.editor.status(Some(screenshots::report(Err(e))));
             }
         }
         let gpu = self.gpu.as_ref().unwrap();
@@ -1618,6 +1639,7 @@ impl App {
                     vk::AccessFlags2::TRANSFER_WRITE,
                 );
             }
+            self.shots.record(d, cb, swap_img, &mut shown);
             let to_present = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(shown.1)
                 .src_access_mask(shown.2)
@@ -1774,6 +1796,7 @@ impl App {
                     .signal_semaphore_infos(signal.as_slice())],
                 fence,
             )?;
+            self.shots.submitted(slot);
             swap.bodies.mesh_frame_submitted(parity);
             self.last_submit = Instant::now();
             self.frames[slot].timings = Some((frame_no, parity));
@@ -1807,7 +1830,8 @@ impl App {
                     self.editor.profile_frame(frame_no,dt,[
                         ms(t_begin,t_acquire),ms(t_acquire,t_prepared),ms(t_prepared,t_recorded),
                         pacing.max(0.),ms(t_presented,self.last_submit),present,
-                    ],[renderer.width,renderer.height],rate,live);
+                    ], [renderer.width, renderer.height], [extent.width, extent.height],
+                        graphics::actual_mode(swap.surface.present_mode), gpu.validation_enabled, rate, live);
                 }
             }
             if timed && self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
@@ -1954,7 +1978,10 @@ impl App {
         self.gamepads.invalidate();
         self.tour_on = false;
         self.editor.toggle(on);
-        if on { self.editor.mount(&self.scene, self.live.as_ref())?; }
+        if on {
+            self.editor.mount(&self.scene, self.live.as_ref())?;
+            if self.cfg.profiler { self.editor.open_profiler()?; }
+        }
         if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
         self.sync_editor_camera()?;
         if let Some(live) = &mut self.live {
@@ -2160,6 +2187,7 @@ impl App {
             }
         }
         if let Some(gpu) = &mut self.gpu {
+            if let Some(result) = self.shots.ready(gpu, None) { screenshots::report(result); }
             if let Some(task) = self.rebuild.take() { task.destroy(gpu); }
             self.editor.destroy(gpu);
             if let Some((_, hud)) = self.hud.take() { hud.destroy(gpu); }
@@ -2318,6 +2346,18 @@ impl App {
                     match event.state {
                         ElementState::Pressed => {
                             if restored_press(&mut self.restored_keys, code, is_synthetic) { return; }
+                            if code == KeyCode::F12
+                                && !self.editor.graphics_open()
+                                && !self.modifiers.intersects(ModifiersState::ALT | ModifiersState::SUPER | ModifiersState::CONTROL)
+                                && (self.editor.active || !self.input.bindings().iter().flatten().any(|c| *c == Control::Key(code)))
+                            {
+                                if !event.repeat {
+                                    if let Err(e) = self.shots.request(self.modifiers.shift_key()) {
+                                        self.editor.status(Some(e.to_string()));
+                                    }
+                                }
+                                return;
+                            }
                             if self.navigation.key(code, true) {
                                 if code == KeyCode::Escape { self.end_navigation(None); }
                                 return;

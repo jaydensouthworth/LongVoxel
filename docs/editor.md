@@ -26,6 +26,7 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 | Place and edit | Select an asset and click a surface. **I** imports a file and **R** reimports the selected asset. In the scene **W E R** select move, rotate or uniform scale. **Ctrl** snaps a drag. **Esc** cancels. In the viewport arrow keys and **Page Up/Down** move by one voxel, **Shift** by one metre. |
 | Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. **Shift+A** switches between the active entity and the fields shared by a selection. |
 | Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture mouse and keyboard input, **Esc** to release. The status line shows who has control. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
+| Capture | **F12** saves the viewport, including visible guides or game UI. **Shift+F12** includes the docks. The PNG goes in `screenshots/<scene>/` in the project. |
 | [Console and profiler](#console-and-profiler) | **Ctrl+5** console, **Ctrl+6** profiler. Use **Space** to hold or resume and **Esc** to close. In Play release the pointer first. |
 | History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
 
@@ -58,6 +59,22 @@ a row. Very long messages are truncated within 4,096 bytes.
   in-memory list.
 
 ### Profiler
+
+Use `--edit --profiler` to open the profiler at launch. The header
+identifies the swapchain's presentation mode and flags Vulkan validation
+when the engine enabled it. Validation, a synchronized display and a
+nested compositor can change wall time considerably. The window size
+and the selected draw's trace area can differ. **px** is the trace area.
+Resizing docks changes the working area without rebuilding the renderer.
+The exported CSV includes both sizes, the presentation mode and whether
+validation is enabled.
+
+For a comparable native capture, add `--bench-screenshot` to a
+`--bench` run. It copies the final window after the last interval starts,
+before presentation, and encodes it after GPU completion. For example,
+`voxel --edit --profiler --scene ridgeline64 --fullscreen --width 2560
+--height 1440 --full-start --bench-speed 0.4 --bench 24 --bench-screenshot`.
+See [measured viewport times](../tools/measure/formation-flight.md#docked-editor-viewport).
 
 Use **Ctrl+6** or `:profiler` and enlarge the bottom dock for the pass
 breakdown. Each graph column retains its slowest frame. The blue line

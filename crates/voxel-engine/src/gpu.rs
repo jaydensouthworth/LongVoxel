@@ -13,6 +13,8 @@ mod pipeline_cache;
 pub struct Gpu {
     /// The device says how much memory it has left (VK_EXT_memory_budget).
     has_budget: bool,
+    /// True when this instance explicitly enabled the Vulkan validation layer.
+    pub validation_enabled: bool,
     /// A primitive can say how coarsely its fragments are to be shaded
     /// (VK_KHR_fragment_shading_rate, by pipeline and by primitive, with
     /// a fragment shader that writes its own depth): see `bodies.rs`.
@@ -232,6 +234,7 @@ impl Gpu {
                 pipelines: pipeline_cache::Cache::new(&device, &props),
                 mesh_programs: Default::default(),
                 has_budget,
+                validation_enabled: !layers.is_empty(),
                 triangle_queries: query_supported.then(|| ash::khr::acceleration_structure::Device::new(&instance, &device)),
                 coarse_shading,
                 entry,
