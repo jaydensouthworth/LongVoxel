@@ -581,3 +581,40 @@ distances and ground shadows matched. Across 48-frame full-rate stills at
 the lake, in low sun and above the lake, 0.0466%, 0.0122% and 0.0023% of
 pixels respectively differed by more than 8/255 from the CPU build. These
 stills include stochastic terrain lighting.
+
+### Moving sun with verified shadows
+
+Build `868216d` advances the lighting cache's eviction clock on a hard
+invalidation. In a 384×240 regression the centre of a floor in full
+shadow brightened from 1 to 172/255 after 720 changes before the fix.
+It then measured 0 throughout the turn and 255 after the sun crossed to
+the other side. Recomputing all lighting on every step kept those shadows,
+at a 12-second 1% low of 170.04 FPS at eighth and 220.68 adaptive.
+
+Build `fcdc30e` keeps the converged sky and local light for small turns,
+refreshing sun visibility in the ordinary refinement queue. Large turns
+and disc changes still invalidate the cache immediately. The temporal
+resolve also responds to changing illumination when the camera is still.
+With only 16,384 refinement samples allowed per frame, the centre of the
+floor read 0, 254.82, 255, 2 and 2/255 during an out-and-back shadow sweep.
+The previous history weight gave 0, 223.45, 237.80, 8.29 and 5.20. Run
+the Vulkan test `continuous_sun_changes_cannot_exhaust_the_shadow_cache`
+in `voxel-scene --test local_lights` to repeat both tests.
+
+Six 40-second 2560×1440 Alpine flights used all 42 verified shader modules,
+full starting trees, simulation, streaming and effects on the RTX 2080 SUPER.
+Every viewer exited successfully. The private Gamescope process reported
+139 during teardown each time.
+
+| Sun | Rate | Frames | Avg FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst four seconds p99 ms | Over 4 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rotating | Eighth | 12,838 | 320.93 | 3.625 | 4.4833 | 223.05 | 4.6793 | 6.208% |
+| Rotating | Adaptive | 16,518 | 412.91 | 3.148 | 3.8774 | 257.90 | 4.0804 | 0.521% |
+| Fixed | Eighth | 17,181 | 429.50 | 3.158 | 3.7808 | 264.49 | 4.1299 | 0.442% |
+| Fixed | Quarter | 13,171 | 329.26 | 3.672 | 4.4907 | 222.68 | 4.7546 | 5.353% |
+| Fixed | Adaptive | 21,178 | 529.41 | 2.292 | 3.0725 | 325.47 | 3.3155 | 0.090% |
+| Fixed | Full | 6,502 | 162.52 | 7.986 | 8.6368 | 115.78 | 10.2547 | 99.985% |
+
+The default governor traced an eighth in 6% of frames during rotation
+and 9% with the sun still. It traced a sixteenth in the remaining frames.
+Only the still-sun adaptive run passed 250 FPS in every four-second slice.
