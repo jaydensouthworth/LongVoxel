@@ -31,21 +31,6 @@ fn part<T: Part>(cx: Inspection<'_>) -> Result<T> {
         .with_context(|| format!("Missing {}", T::NAME))
 }
 
-fn first_clip(scene: &Scene, name: &str, formation: bool) -> Result<String> {
-    let rig = definition::<Rig>(scene, name)?;
-    let order = if formation {
-        ["march", "walk", "run"]
-    } else {
-        ["idle", "stand", "rest"]
-    };
-    order
-        .into_iter()
-        .find(|n| rig.clips.contains_key(*n))
-        .map(str::to_owned)
-        .or_else(|| rig.clips.keys().next().cloned())
-        .with_context(|| format!("Rig {name} has no clips"))
-}
-
 pub(super) fn register(reg: &mut Registry) {
     reg.part_kind_mut(MeshActor::NAME).unwrap().from_asset = Some(ComponentAsset {
         kind: Mesh::NAME,
@@ -61,33 +46,11 @@ pub(super) fn register(reg: &mut Registry) {
     });
     reg.part_kind_mut(Animated::NAME).unwrap().from_asset = Some(ComponentAsset {
         kind: Rig::NAME,
-        build: |scene, _, name| {
-            Fields::of(&Animated {
-                rig: name.into(),
-                clip: first_clip(scene, name, false)?,
-                phase_s: 0.,
-                speed: 1.,
-                grounded: true,
-            })
-        },
+        build: |scene, _, name| Fields::of(&scene.new_actor(name)?),
     });
     reg.part_kind_mut(Formation::NAME).unwrap().from_asset = Some(ComponentAsset {
         kind: Rig::NAME,
-        build: |scene, _, name| {
-            Fields::of(&Formation {
-                rig: name.into(),
-                clip: first_clip(scene, name, true)?,
-                size: [4, 4],
-                spacing_m: [1.8, 1.5],
-                team: 0,
-                uniform: None,
-                speed_mps: 1.5,
-                stride_m: 1.5,
-                patrol: Vec::new(),
-                grounded: false,
-                march: None,
-            })
-        },
+        build: |scene, _, name| Fields::of(&scene.new_formation(name)?),
     });
     reg.part_kind_mut(AudioEmitter::NAME).unwrap().from_asset = Some(ComponentAsset {
         kind: audio::Sound::NAME,

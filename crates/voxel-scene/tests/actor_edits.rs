@@ -128,3 +128,20 @@ fn formation_limits_and_incremental_poses_use_the_same_checks_as_spawn() -> Resu
     assert!(s.stack().dirty().is_empty());
     Ok(())
 }
+
+#[test]
+fn grounded_rig_preview_uses_the_real_animation_and_a_bounded_volume() -> Result<()> {
+    let s = read("walker")?;
+    let actor = s.new_actor("worker")?;
+    let budget = 8 << 20;
+    let a = s.bake_rig_pose(&actor, 0., budget)?;
+    let b = s.bake_rig_pose(&actor, 0.3, budget)?;
+    let grid = a.grid();
+    assert_eq!(grid.pivot[1], 0.);
+    assert!(grid.size[1] >= 26 && grid.size[1] <= 32, "{grid:?}");
+    assert_ne!(a.voxels(), b.voxels());
+    assert!(a.voxels().contains(&s.material("visor").unwrap()));
+    assert!(s.bake_rig_pose(&actor, 0., a.voxels().len() - 1).is_err());
+    assert!(s.stack().dirty().is_empty());
+    Ok(())
+}

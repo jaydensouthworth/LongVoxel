@@ -3,6 +3,7 @@ pub(crate) mod events;
 pub(crate) mod playback;
 pub(crate) mod root_motion;
 mod timeline;
+mod preview;
 pub use timeline::{Channel, ClipPreview, Timeline};
 pub(crate) use timeline::markers_only;
 pub use root_motion::{MotionChannels, RootDelta, RootMotion};
