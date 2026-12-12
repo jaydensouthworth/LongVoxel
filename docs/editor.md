@@ -270,6 +270,22 @@ to commit pending edits to disk first.
 The [packaging guide](project-packages.md) covers system dependencies,
 extra game inputs, the manifest and command-line builds.
 
+## Browsing scene assets
+
+Focus Assets with **A** and switch between tiles and a compact list with
+**Shift+L**. A list row selects without starting placement. The action at
+its right or **Enter** starts placement or painting. **Page Up/Down**
+moves a page, **gg** and **G** jump to either end and **24gg** goes to
+result 24. Drag a scrollbar to move through long lists. An `@` before the
+position means the selection is outside the visible rows. Click the counter
+to show it again.
+
+Press **/** to search. Terms can appear in any order. Try
+`t:model -rail path:waystation` or `"yard:post"`. Use **Enter** to keep
+a filter and **Esc** while typing to recover the previous filter, selection
+and scroll position. Outside the text field **Esc** clears an active filter.
+The list shows the defining layer. A shortened name keeps its suffix visible.
+
 ## Following asset references
 
 Select a card in Assets and press **Shift+U**, or right-click it and

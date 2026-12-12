@@ -10,7 +10,9 @@ mod controls;
 mod diagnostics;
 mod draw;
 mod files;
+mod asset_search;
 mod gallery;
+mod scroll;
 mod icons;
 mod input;
 mod inspector;
@@ -117,6 +119,9 @@ enum Action {
     Asset(usize),
     Listen(usize),
     Filter(Filter),
+    AssetList,
+    Scroll(scroll::Track),
+    InspectAsset(usize),
     Toggle(usize),
     EditShared,
     Enabled,
@@ -146,6 +151,7 @@ struct Input {
     prompt: Prompt,
     line: EditLine,
     original: String,
+    asset_position: Option<(usize, usize)>,
     target: Option<(Id, u64, usize)>,
     field_target: Option<inspector::EditTarget>,
     generation: Option<u64>,
@@ -207,6 +213,7 @@ struct State {
     mesh: PreviewStatus,
     formation: PreviewStatus,
     resize: Option<Split>,
+    scroll_drag: Option<scroll::Drag>,
     dirty: bool,
     modified: bool,
     placing: bool,
@@ -483,6 +490,7 @@ impl Editor {
         self.studio.state.dirty = true;
         self.studio.state.hover = None;
         self.studio.state.resize = None;
+        self.studio.state.scroll_drag = None;
         self.studio.state.cancel_motion();
         self.invalidate_handles();
         self.status(None);
@@ -568,6 +576,7 @@ impl Editor {
             && !self.rebuilding()
             && !self.drawing_slab()
             && self.studio.state.resize.is_none()
+            && self.studio.state.scroll_drag.is_none()
             && self.studio.state.row_drag.is_none()
             && self.studio.state.asset_drag.is_none()
             && !self.importing()

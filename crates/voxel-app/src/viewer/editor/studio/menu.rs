@@ -474,6 +474,15 @@ impl Editor {
             }
             Tab::Assets => {
                 m.action("Search assets...", "/", A::Prompt(Prompt::Assets));
+                m.action(
+                    if s.gallery.list {
+                        "Show thumbnails"
+                    } else {
+                        "Show asset list"
+                    },
+                    "L",
+                    A::AssetList,
+                );
                 m.command("Find references", "U", "uses").enabled = s.gallery.get().is_some();
                 m.command("Definitions", "", "definitions");
                 m.command("Project inputs", "", "inputs");
@@ -760,7 +769,11 @@ impl Editor {
                 }
                 Tab::Selection
             }
-            Some(Action::Asset(i) | Action::Material(material::Control::Edit(i))) => {
+            Some(
+                Action::Asset(i)
+                | Action::InspectAsset(i)
+                | Action::Material(material::Control::Edit(i)),
+            ) => {
                 self.focus_dock(Focus::Assets);
                 self.studio.state.gallery.choose(i);
                 Tab::Asset

@@ -399,7 +399,8 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, world: &World) {
             }
         }
     }
-    ui.scroll(
+    ui.rail(
+        super::scroll::Pane::World,
         TOP,
         ui.h - TOP - 42.,
         world.offset,

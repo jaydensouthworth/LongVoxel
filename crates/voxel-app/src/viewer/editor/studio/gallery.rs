@@ -1,5 +1,6 @@
 //! Virtualized asset tiles. Keep previews of recently visible models only.
 use super::{
+    asset_search::{Key, Query, Results},
     draw::*,
     icons::Icon,
     thumbnail::{self, Thumbnail},
@@ -27,6 +28,39 @@ impl Filter {
             _ => None,
         }
     }
+    pub fn definition(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Models => "model",
+            Self::Prefabs => "template",
+            Self::Rigs => "rig",
+            Self::Meshes => "mesh",
+            Self::Sounds => "sound",
+            Self::Materials => "material",
+        }
+    }
+    pub fn aliases(self) -> &'static str {
+        match self {
+            Self::All => "",
+            Self::Models => "model models voxel",
+            Self::Prefabs => "prefab prefabs template",
+            Self::Rigs => "rig rigs",
+            Self::Meshes => "mesh meshes",
+            Self::Sounds => "sound sounds audio",
+            Self::Materials => "material materials",
+        }
+    }
+    pub fn icon(self) -> (Icon, Color) {
+        match self {
+            Self::All => (Icon::Folder, TEXT),
+            Self::Models => (Icon::Cube, BLUE),
+            Self::Prefabs => (Icon::Layers, ACCENT),
+            Self::Rigs => (Icon::Walker, PURPLE),
+            Self::Meshes => (Icon::Group, BLUE),
+            Self::Sounds => (Icon::Sound, GOLD),
+            Self::Materials => (Icon::Grid, GOLD),
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::All => "all",
@@ -40,9 +74,30 @@ impl Filter {
     }
 }
 
+struct Entry {
+    item: (Filter, String),
+    owner: String,
+    key: Key,
+}
+
+impl Entry {
+    fn new(kind: Filter, name: &str, owner: String) -> Self {
+        Self {
+            item: (kind, name.to_owned()),
+            key: Key::new(name, &owner),
+            owner,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Gallery {
-    items: Vec<(Filter, String)>,
+    index: Vec<Entry>,
+    results: Results,
+    items: Vec<usize>,
+    refilter: bool,
+    pub restore: Option<(usize, usize)>,
+    pub list: bool,
     pub query: String,
     pub filter: Filter,
     pub offset: usize,
@@ -99,17 +154,20 @@ impl Gallery {
         self.query.clear();
         self.filter(Filter::Models);
         self.set = Some((name, members));
+        self.revision = None;
     }
     pub fn search(&mut self, value: String) {
         self.query = value;
-        self.revision = None;
+        self.refilter = true;
         self.offset = 0;
         self.selected = 0;
     }
     pub fn filter(&mut self, filter: Filter) {
         self.filter = filter;
-        self.set = None;
-        self.revision = None;
+        if self.set.take().is_some() {
+            self.revision = None;
+        }
+        self.refilter = true;
         self.offset = 0;
         self.selected = 0;
     }
@@ -118,59 +176,99 @@ impl Gallery {
             self.material_version = scene.materials_version();
             self.invalidate();
         }
-        if self.revision != Some(scene.inspection_revision()) {
-            let term = self.query.to_lowercase();
-            let old = self.items.get(self.selected).cloned();
-            self.items.clear();
-            if let Some((_, members)) = &self.set {
-                for (key, _) in members {
-                    if term.is_empty() || key.to_lowercase().contains(&term) {
-                        self.items.push((Filter::Models, key.clone()));
-                    }
-                }
+        let rebuild = self.revision != Some(scene.definitions_revision());
+        if rebuild || self.refilter {
+            let prior = if self.refilter {
+                None
             } else {
-                for (kind, name) in [
-                    (Filter::Rigs, "rig"),
-                    (Filter::Models, "model"),
-                    (Filter::Prefabs, "template"),
-                    (Filter::Meshes, "mesh"),
-                    (Filter::Sounds, "sound"),
-                    (Filter::Materials, "material"),
-                ] {
-                    if !matches!(self.filter, Filter::All) && kind != self.filter {
-                        continue;
-                    }
-                    for (key, _) in scene.defs(name) {
-                        if term.is_empty() || key.to_lowercase().contains(&term) {
-                            self.items.push((kind, key.to_owned()));
+                self.get().cloned()
+            };
+            if rebuild {
+                self.index.clear();
+                if let Some((set, members)) = &self.set {
+                    self.index.extend(
+                        members
+                            .iter()
+                            .map(|(name, _)| Entry::new(Filter::Models, name, set.clone())),
+                    );
+                } else {
+                    let root = scene.root_file();
+                    let base = root
+                        .ancestors()
+                        .find(|p| p.ends_with("assets"))
+                        .or_else(|| root.parent());
+                    for kind in [
+                        Filter::Rigs,
+                        Filter::Models,
+                        Filter::Prefabs,
+                        Filter::Meshes,
+                        Filter::Sounds,
+                        Filter::Materials,
+                    ] {
+                        let table = kind.definition();
+                        for (key, _) in scene.defs(table) {
+                            let source = scene.stage().def_defined_in(table, key).unwrap_or(root);
+                            let path = base
+                                .and_then(|base| source.strip_prefix(base).ok())
+                                .unwrap_or(source);
+                            self.index.push(Entry::new(
+                                kind,
+                                key,
+                                path.to_string_lossy().into_owned(),
+                            ));
                         }
                     }
                 }
+                self.revision = Some(scene.definitions_revision());
             }
-            self.revision = Some(scene.inspection_revision());
-            self.selected = old
-                .and_then(|item| self.items.iter().position(|o| o == &item))
+            let query = Query::parse(&self.query);
+            let filter = self.filter;
+            self.results.collect(
+                &mut self.items,
+                self.index.iter().enumerate().filter_map(|(i, entry)| {
+                    let kind = entry.item.0;
+                    if filter != Filter::All && kind != filter {
+                        return None;
+                    }
+                    query
+                        .rank(&entry.key, kind.aliases(), "scene", false)
+                        .map(|rank| (i, rank))
+                }),
+            );
+            self.refilter = false;
+            self.selected = prior
+                .and_then(|item| self.items.iter().position(|&i| self.index[i].item == item))
                 .unwrap_or(0);
+            self.ensure_visible();
         }
-        let available = (h - 55.).max(64.);
-        let cols = (((w - 20.) / 111.).floor() as usize).max(1);
-        self.rows = ((available / 102.).floor() as usize).max(1);
-        self.height = (available / self.rows as f32).min(137.);
-        if cols != self.columns {
+        let available = (h - 55.).max(24.);
+        let cols = if self.list {
+            1
+        } else {
+            (((w - 20.) / 111.).floor() as usize).max(1)
+        };
+        let rows = ((available / if self.list { 25. } else { 102. }).floor() as usize).max(1);
+        self.height = (available / rows as f32).min(if self.list { 29. } else { 137. });
+        if cols != self.columns || rows != self.rows {
+            self.rows = rows;
             self.columns = cols;
             self.ensure_visible();
         }
+        if let Some((selection, offset)) = self.restore.take() {
+            self.offset = offset;
+            self.selected = selection.min(self.items.len().saturating_sub(1));
+        }
         if let Some(name) = self.reveal.take() {
-            if self.filter == Filter::Materials {
-                if let Some(i) = self.items.iter().position(|(_, n)| *n == name) {
-                    self.choose(i);
-                }
-            } else {
-                self.find(&name);
+            if let Some(i) = self
+                .items
+                .iter()
+                .position(|&i| self.index[i].item.1 == name)
+            {
+                self.choose(i);
             }
         }
         self.scroll(0);
-        if h <= 0. || w <= 0. {
+        if h <= 0. || w <= 0. || self.list {
             return;
         }
         self.media.shrink(cols * self.rows);
@@ -184,6 +282,7 @@ impl Gallery {
             .iter()
             .skip(self.offset * cols)
             .take(cols * self.rows)
+            .map(|&i| &self.index[i].item)
         {
             if *kind == Filter::Models && !self.thumbs.contains_key(name) {
                 let thumb = if let Some((_, members)) = &self.set {
@@ -214,21 +313,23 @@ impl Gallery {
         self.offset = self.offset.saturating_add_signed(n).min(end);
     }
     pub fn get(&self) -> Option<&(Filter, String)> {
-        self.items.get(self.selected)
+        self.items.get(self.selected).map(|&i| &self.index[i].item)
     }
     pub fn choose(&mut self, n: usize) {
         self.selected = n.min(self.items.len().saturating_sub(1));
         self.ensure_visible();
     }
+    pub fn page(&mut self, pages: isize) {
+        let size = (self.rows.max(1) * self.columns.max(1)) as isize;
+        self.step(pages.saturating_mul(size));
+    }
     pub fn step(&mut self, n: isize) {
         self.choose(self.selected.saturating_add_signed(n));
     }
     pub fn find(&mut self, name: &str) -> bool {
-        if let Some(i) = self
-            .items
-            .iter()
-            .position(|(kind, key)| *kind != Filter::Materials && key == name)
-        {
+        if let Some(i) = self.items.iter().position(|&i| {
+            self.index[i].item.0 != Filter::Materials && self.index[i].item.1 == name
+        }) {
             self.choose(i);
             true
         } else {
@@ -261,7 +362,21 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
         "assets",
         118.,
     );
-    let mut x = 129.;
+    let mut x = 123.;
+    if w > 252. {
+        let hot = ui.target(x, 5., 33., 30., Action::AssetList);
+        if hot || gallery.list {
+            ui.box_at(x, 6., 33., 28., if hot { HOVER } else { ACTIVE });
+        }
+        ui.icon(
+            if gallery.list { Icon::Grid } else { Icon::List },
+            x + 16.5,
+            20.,
+            16.,
+            if hot || gallery.list { ACCENT } else { MUTED },
+        );
+        x += 39.;
+    }
     if let Some((set, _)) = &gallery.set {
         let width = (w - 242.).clamp(60., 318.);
         let hot = ui.target(x, 6., width, 28., Action::Filter(Filter::Models));
@@ -278,7 +393,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
             ACCENT,
         );
         x += width;
-    } else if w > 656. {
+    } else if w - x > 743. {
         for (filter, width) in [
             (Filter::All, 42.),
             (Filter::Models, 66.),
@@ -310,8 +425,16 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
             );
             x += width + 2.;
         }
+    } else if w - x > 311. {
+        let hot = ui.target(x, 5., 114., 30., Action::Menu(super::menu::Tab::Assets));
+        if hot || gallery.filter != Filter::All {
+            ui.box_at(x, 6., 114., 28., if hot { HOVER } else { ACTIVE });
+        }
+        ui.label(x + 8., 20., 88., Mono, 15., gallery.filter.label(), ACCENT);
+        ui.icon(Icon::Down, x + 101., 20., 13., MUTED);
+        x += 120.;
     }
-    if w - x > 238.
+    if w - x > 334.
         && selected
             .and_then(|id| super::timeline::kind(scene, id))
             .is_some()
@@ -345,10 +468,10 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
             k.media().is_some()
                 || (*k == Filter::Models && scene.model_file(n).ok().flatten().is_some())
         });
-    let add_material = !reimport && w - x > 208.;
+    let add_material = !reimport && w - x > 351.;
     let right = if reimport || add_material { 216. } else { 110. };
     let changed = state.watch.count();
-    if changed > 0 && w - right - x > 111. {
+    if changed > 0 && w - right - x > 219. {
         let hot = ui.target(
             x,
             5.,
@@ -370,13 +493,41 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
         );
         x += 111.;
     }
-    let search_w = (w - right - 10. - x).min(240.);
+    if w - right - x > 245. {
+        let count = gallery.items.len();
+        let first = gallery.columns * gallery.offset;
+        let last = first + gallery.columns * gallery.rows;
+        let caption = if count == 0 {
+            "0".to_string()
+        } else if (first..last).contains(&gallery.selected) {
+            format!("{}/{count}", gallery.selected + 1)
+        } else {
+            format!("@{}/{count}", first + 1)
+        };
+        let span = ui.width(Mono, 14., &caption) + 18.;
+        let hot = count > 0 && ui.target(x, 6., span, 28., Action::InspectAsset(gallery.selected));
+        ui.center(
+            x,
+            20.,
+            span,
+            Mono,
+            14.,
+            &caption,
+            if hot { ACCENT } else { MUTED },
+        );
+        x += span;
+    }
+    let search_w = (w - right - 10. - x).min(340.);
     if search_w > 78. {
         ui.search(
             w - right - search_w,
             7.,
             search_w,
-            "filter assets",
+            if search_w > 216. {
+                "name  t:type  path:"
+            } else {
+                "filter"
+            },
             &gallery.query,
             Prompt::Assets,
             state,
@@ -423,9 +574,14 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
             MUTED,
         );
     }
+    if gallery.list {
+        list(ui, state);
+        return;
+    }
     for (idx, (kind, key)) in gallery
         .items
         .iter()
+        .map(|&i| &gallery.index[i].item)
         .skip(i)
         .take(columns * gallery.rows)
         .enumerate()
@@ -545,17 +701,19 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
             }
         }
         let name = key.rsplit('/').next().unwrap_or(key);
+        let name = ui.compact(name, width - 12., 14., false);
         ui.center(
             x + 3.,
             y + h - 18.,
             width - 12.,
             Mono,
             14.,
-            name,
+            &name,
             if active { ACCENT } else { TEXT },
         );
     }
-    ui.scroll(
+    ui.rail(
+        super::scroll::Pane::Assets,
         48.,
         ui.h - 55.,
         gallery.offset,
@@ -717,4 +875,99 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
             MUTED,
         );
     }
+}
+
+fn list(ui: &mut Ui, state: &State) {
+    let g = &state.gallery;
+    let w = ui.w;
+    let h = g.height;
+    let right = w - 82.;
+    let show_type = w > 422.;
+    let show_source = w > 637.;
+    let source = right - ((right - 40.) * 0.39).max(221.);
+    let class = if show_source {
+        source - 95.
+    } else {
+        right - 95.
+    };
+    let label_end = if show_type { class } else { right };
+    for (row, &index) in g.items.iter().skip(g.offset).take(g.rows).enumerate() {
+        let entry = &g.index[index];
+        let (kind, name) = &entry.item;
+        let (icon, tint) = kind.icon();
+        let i = g.offset + row;
+        let y = 48. + h * row as f32;
+        let cy = y + h * 0.5;
+        let active = g.selected == i;
+        let hot = ui.target(5., y, right - 5., h, Action::InspectAsset(i));
+        if hot || active {
+            let focused = active && state.focus == Focus::Assets;
+            ui.box_at(5., y, w - 15., h - 1., if focused { ACTIVE } else { HOVER });
+            if active {
+                ui.box_at(5., y, 2., h - 1., ACCENT);
+            }
+        } else if i % 2 == 1 {
+            ui.box_at(5., y, w - 15., h - 1., BASE);
+        }
+        ui.icon(icon, 23., cy, 15., tint);
+        let display = ui.compact(name, label_end - 48., 15., false);
+        ui.label(
+            40.,
+            cy,
+            label_end - 48.,
+            Mono,
+            15.,
+            &display,
+            if active { WHITE } else { TEXT },
+        );
+        if show_type {
+            ui.label(
+                class,
+                cy,
+                90.,
+                Mono,
+                14.,
+                if *kind == Filter::Prefabs {
+                    "prefab"
+                } else {
+                    kind.definition()
+                },
+                tint,
+            );
+        }
+        if show_source {
+            let path = ui.compact(&entry.owner, right - source - 8., 14., true);
+            ui.label(source, cy, right - source - 8., Mono, 14., &path, MUTED);
+        }
+        let modified = state.watch.changed(kind.definition(), name);
+        let action = if *kind == Filter::Materials {
+            "paint"
+        } else {
+            "place"
+        };
+        let go = ui.target(right, y, 70., h, Action::Asset(i));
+        if go {
+            ui.box_at(right, y, 70., h - 1., ACTIVE);
+        }
+        if modified {
+            ui.center(right - 14., cy, 14., Mono, 16., "~", GOLD);
+        }
+        ui.center(
+            right,
+            cy,
+            70.,
+            Mono,
+            14.,
+            action,
+            if go || active || hot { ACCENT } else { MUTED },
+        );
+    }
+    ui.rail(
+        super::scroll::Pane::Assets,
+        48.,
+        ui.h - 55.,
+        g.offset,
+        g.items.len(),
+        g.rows,
+    );
 }

@@ -403,7 +403,8 @@ pub(super) fn draw(
             MUTED,
         );
     }
-    ui.scroll(
+    ui.rail(
+        super::scroll::Pane::Tree,
         TOP,
         ui.h - TOP - 30.,
         tree.offset,

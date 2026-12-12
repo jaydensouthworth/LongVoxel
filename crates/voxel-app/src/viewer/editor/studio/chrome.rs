@@ -671,7 +671,7 @@ pub(super) fn status(
             Focus::Inspector => {
                 "j k  Field   /  Find   i  Type   Enter  Edit   < >  Adjust   Backspace  Reset"
             }
-            Focus::Assets => "h j k l  Browse    Enter  Place    /  Search    I  Import",
+            Focus::Assets => "h j k l  Browse    Enter  Place    /  Search    L  List/grid    U  Uses    I  Import",
             Focus::Viewport if w > 1370. => {
                 "RMB  Fly    MMB  Pan    Shift+MMB  Orbit    F  Frame    ^W  Panels    :  Command"
             }

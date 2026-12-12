@@ -284,6 +284,39 @@ impl Ui<'_> {
         self.fonts.get(face).width(Fonts::pixels(self.s, px), text) / self.s
     }
 
+    /// Keep the end of a path or a distinguishing numeric suffix visible
+    /// even in a compact column. The UI uses a fixed pitch for asset labels.
+    pub fn compact<'a>(
+        &mut self,
+        text: &'a str,
+        w: f32,
+        px: f32,
+        path: bool,
+    ) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        let room = (w / self.width(Mono, px, "0").max(1.)).floor() as usize;
+        if room >= text.len() {
+            return Cow::Borrowed(text);
+        }
+        let count = text.chars().count();
+        if room >= count {
+            return Cow::Borrowed(text);
+        }
+        let dots = if room > 4 { ".." } else { "" };
+        let start = if path {
+            0
+        } else {
+            room.saturating_sub(dots.len()) / 3
+        };
+        let keep = room - start - dots.len();
+        let head = text.char_indices().nth(start).map_or(0, |(i, _)| i);
+        let tail = text
+            .char_indices()
+            .nth(count - keep)
+            .map_or(text.len(), |(i, _)| i);
+        Cow::Owned(format!("{}{dots}{}", &text[..head], &text[tail..]))
+    }
+
     /// Text at the vertical centre of a row, clipped to its allocated column.
     pub fn label(&mut self, x: f32, cy: f32, w: f32, face: Font, px: f32, text: &str, c: Color) {
         if w <= 0. || text.is_empty() {

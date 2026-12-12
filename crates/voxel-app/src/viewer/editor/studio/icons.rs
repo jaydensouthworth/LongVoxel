@@ -39,6 +39,7 @@ pub enum Icon {
     Link,
     Eye,
     Grid,
+    List,
     Command,
     Tree,
 }
@@ -246,6 +247,12 @@ impl Ui<'_> {
             Eye => {
                 p!(1 8,4 5,8 4,12 5,15 8,12 11,8 12,4 11,1 8);
                 ring!(8., 8., 2.);
+            }
+            List => {
+                for y in [3., 8., 13.] {
+                    path(&[[1., y], [3., y]]);
+                    path(&[[5., y], [15., y]]);
+                }
             }
             Grid => {
                 for x in [2., 9.] {

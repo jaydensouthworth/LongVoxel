@@ -35,6 +35,7 @@ impl Input {
         Self {
             prompt,
             original: text.clone(),
+            asset_position: None,
             target: None,
             field_target: None,
             generation: None,
@@ -74,10 +75,12 @@ impl Editor {
                 Focus::Tree,
                 Input::new(p, self.studio.state.tree.query.clone(), true),
             ),
-            Prompt::Assets => (
-                Focus::Assets,
-                Input::new(p, self.studio.state.gallery.query.clone(), true),
-            ),
+            Prompt::Assets => {
+                let g = &self.studio.state.gallery;
+                let mut input = Input::new(p, g.query.clone(), true);
+                input.asset_position = Some((g.selected, g.offset));
+                (Focus::Assets, input)
+            }
             Prompt::Log => (
                 Focus::Assets,
                 Input::new(
@@ -214,6 +217,9 @@ impl Editor {
                 self.focus_dock(Focus::Viewport);
             }
             self.filter_dock(input.prompt, &input.original);
+            if input.prompt == Prompt::Assets {
+                self.studio.state.gallery.restore = input.asset_position;
+            }
             self.status(None);
             return Ok(Request::Handled);
         }
@@ -420,6 +426,8 @@ impl Editor {
         if matches!(
             action,
             Action::Filter(_)
+                | Action::AssetList
+                | Action::InspectAsset(_)
                 | Action::Asset(_)
                 | Action::Import
                 | Action::Reimport
@@ -458,7 +466,7 @@ impl Editor {
             Action::Menu(t) => self.show_menu(t, None),
             Action::MenuRow(i) => return self.choose_menu(scene, live, i),
             Action::MenuDismiss => self.dismiss_menu(),
-            Action::Caret(_) | Action::MenuInside => {}
+            Action::Caret(_) | Action::Scroll(_) | Action::MenuInside => {}
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Prefab(op) => return self.prefab_control(scene, live, op),
             Action::Package(op) => return self.package_control(scene, op),
@@ -602,6 +610,15 @@ impl Editor {
             Action::Filter(filter) => {
                 self.focus_dock(Focus::Assets);
                 self.studio.state.gallery.filter(filter);
+            }
+            Action::AssetList => {
+                self.focus_dock(Focus::Assets);
+                let gallery = &mut self.studio.state.gallery;
+                gallery.list = !gallery.list;
+            }
+            Action::InspectAsset(i) => {
+                self.focus_dock(Focus::Assets);
+                self.studio.state.gallery.choose(i);
             }
             Action::Asset(i) => {
                 self.focus_dock(Focus::Assets);
@@ -1343,6 +1360,16 @@ impl Editor {
             } else {
                 Prompt::Tree
             }),
+            KeyL if mods == Mods::SHIFT
+                && focus == Focus::Assets
+                && self.studio.state.detail.is_none()
+                && self.studio.state.timeline.is_none() =>
+            {
+                if repeat {
+                    return Ok(handle);
+                }
+                Action::AssetList
+            }
             KeyU if mods == Mods::SHIFT
                 && focus == Focus::Assets
                 && self.studio.state.detail.is_none()
@@ -1505,6 +1532,10 @@ impl Editor {
                     }
                     Focus::Assets => {
                         let g = &mut state.gallery;
+                        if matches!(key, PageUp | PageDown) {
+                            g.page(if key == PageDown { by } else { -by });
+                            return Ok(handle);
+                        }
                         if is_first || is_last {
                             g.choose(count.map_or(if is_first { 0 } else { usize::MAX }, |n| {
                                 n.saturating_sub(1)
@@ -1734,6 +1765,10 @@ impl Editor {
             }
             return self.control(scene, controls::Control::Cancel).map(Some);
         }
+        if let Some(&Action::Scroll(track)) = self.studio.action(p) {
+            self.studio.state.grab_scroll(track, p[1]);
+            return Ok(Some(Request::Handled));
+        }
         let state = &mut self.studio.state;
         if let Some(split) = state.layout.divider(p) {
             state.resize = Some(split);
@@ -1796,7 +1831,7 @@ impl Editor {
         if let Some(input) = state.input.take() {
             // A property hit is indexed in the currently filtered list.
             // Commit that search on click. Esc still restores the old one.
-            if input.prompt != Prompt::Fields {
+            if !matches!(input.prompt, Prompt::Fields | Prompt::Assets) {
                 self.filter_dock(input.prompt, &input.original);
             }
         }
@@ -1848,6 +1883,9 @@ impl Editor {
 
     pub fn dock_motion(&mut self, p: [f64; 2]) {
         if !self.docked() || self.graphics_open() {
+            return;
+        }
+        if self.studio.state.drag_scroll(p[1]) {
             return;
         }
         let (region, action) = self.studio.hit(p);
@@ -1937,6 +1975,7 @@ impl Editor {
             d.release();
         }
         self.studio.state.resize = None;
+        self.studio.state.scroll_drag = None;
     }
 
     pub fn scroll_docks(&mut self, lines: isize) -> bool {
@@ -2008,7 +2047,11 @@ impl Editor {
             } else if let Some(panel) = &mut state.detail {
                 panel.scroll(lines, state.package.as_deref_mut());
             } else {
-                state.gallery.scroll(lines.signum());
+                state.gallery.scroll(if state.gallery.list {
+                    lines
+                } else {
+                    lines.signum()
+                });
             }
         } else {
             return false;

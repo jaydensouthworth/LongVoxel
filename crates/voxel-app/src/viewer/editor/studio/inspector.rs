@@ -1059,7 +1059,8 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             }
         }
     }
-    ui.scroll(
+    ui.rail(
+        super::scroll::Pane::Inspector,
         TOP,
         ui.h - TOP - 60.,
         inspection.offset,

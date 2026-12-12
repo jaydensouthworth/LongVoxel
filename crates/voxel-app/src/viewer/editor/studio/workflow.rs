@@ -2614,3 +2614,51 @@ fn shared_fields_intersect_types_and_keep_individual_override_history() -> Resul
     assert_eq!(lamps(&s), before);
     Ok(())
 }
+
+#[test]
+fn search_assets_directly_click_a_filtered_row_and_switch_views() -> Result<()> {
+    let (mut e, mut s, cam) = scene_dock("waystation")?;
+    let (e, s) = (&mut e, &mut s);
+    keys(e, s, &[KeyA])?;
+    send(e, s, KeyL, None, Mods::SHIFT)?;
+    e.paint_docks(s, &cam);
+    assert!(e.studio.state.gallery.list);
+    assert_eq!(e.studio.state.gallery.columns, 1);
+    keys(e, s, &[PageDown])?;
+    assert!(e.studio.state.gallery.selected > 1);
+    keys(e, s, &[PageUp, Slash])?;
+    let search = "t:model -rail path:waystation";
+    send(e, s, KeyT, Some(search), Mods::empty())?;
+    e.paint_docks(s, &cam);
+    let point = (0..1050)
+        .map(|y| [415., y as f64])
+        .find(|&p| matches!(e.studio.action(p), Some(Action::InspectAsset(2))))
+        .context("list row not visible")?;
+    e.cursor = Some(point);
+    let count = s.stage().entities().len();
+    assert_eq!(
+        e.dock_pointer(s, None, Mods::empty())?,
+        Some(Request::Handled)
+    );
+    e.dock_release();
+    e.paint_docks(s, &cam);
+    let g = &e.studio.state.gallery;
+    assert_eq!(g.query, search);
+    assert_eq!(g.get(), Some(&(Filter::Models, "beam".to_owned())));
+    assert_eq!(e.studio.state.focus, Focus::Assets);
+    assert_eq!(s.stage().entities().len(), count);
+    send(e, s, KeyL, None, Mods::SHIFT)?;
+    e.paint_docks(s, &cam);
+    let g = &e.studio.state.gallery;
+    assert!(!g.list);
+    assert_eq!(g.get().unwrap().1, "beam");
+    keys(e, s, &[Slash])?;
+    send(e, s, KeyT, Some("t:sound"), Mods::empty())?;
+    e.paint_docks(s, &cam);
+    assert!(e.studio.state.gallery.get().is_none());
+    keys(e, s, &[Escape])?;
+    e.paint_docks(s, &cam);
+    assert_eq!(e.studio.state.gallery.query, search);
+    assert_eq!(e.studio.state.gallery.get().unwrap().1, "beam");
+    Ok(())
+}
