@@ -820,7 +820,8 @@ pub struct OverFrame<'a> {
 impl OverFrame<'_> {
     /// Is there anything to draw over the frame of `parity`?
     pub fn any(&self, parity: usize) -> bool {
-        !self.draws.is_empty() || self.body_count > 0 || self.bodies.has_meshes(parity) || self.gas.any(parity)
+        !self.draws.is_empty() || self.body_count > 0 || self.bodies.has_meshes(parity)
+            || self.bodies.has_crowd(parity) || self.gas.any(parity)
     }
 
     /// The gases' picture for the frame, if it is to be made with the

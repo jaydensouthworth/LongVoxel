@@ -1,0 +1,280 @@
+//! Opt-in Vulkan checks covering both unit detail levels and frame parity.
+use anyhow::Result;
+use glam::{DVec3, Vec2, Vec3};
+use std::path::Path;
+use voxel_engine::{
+    crowd::{Frame, Instance, Model},
+    gpu::Gpu,
+    gpu_world::GpuWorld,
+    headless::{save_png, HeadlessRenderer},
+    local_light::PointLight,
+    types::{Camera, FrameSetup},
+};
+use voxel_scene::{OpenOptions, Overrides, Registry, Scene};
+
+fn scene(site: DVec3) -> Result<Scene> {
+    let file =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes/muster/muster.scene.ron");
+    Scene::read(
+        &file,
+        &Registry::core(),
+        &Overrides {
+            anchor: Some(site.to_array()),
+            ..Default::default()
+        },
+    )
+}
+
+fn world(scene: &Scene, gpu: &mut Gpu, r: &mut HeadlessRenderer) -> Result<GpuWorld> {
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: std::env::temp_dir().join("lv-formation-tests"),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let gpu_world = GpuWorld::new(gpu, &built.world, 64, 256)?;
+    r.inner.bind_world(
+        gpu,
+        &gpu_world.nodes,
+        &gpu_world.mats,
+        &gpu_world.normals,
+        built.info,
+    );
+    r.inner.set_materials(gpu, scene.materials())?;
+    r.inner.set_environment(scene.env());
+    Ok(gpu_world)
+}
+
+fn setup(camera: Camera) -> FrameSetup {
+    FrameSetup {
+        camera,
+        lod_bias: 1.,
+        debug: 0.,
+        beam: false,
+        checkerboard: false,
+        quarter: true,
+        eighth: false,
+        sixteenth: false,
+        temporal_start: true,
+        eye_submerged: false,
+        clearance_vox: 12.,
+        time_s: 0.,
+    }
+}
+
+fn draw(
+    r: &mut HeadlessRenderer,
+    gpu: &Gpu,
+    camera: Camera,
+    frame: Option<&Frame>,
+    name: &str,
+) -> Result<Vec<u8>> {
+    for _ in 0..6 {
+        if let Some(f) = frame {
+            r.set_crowd_frame(f)?;
+        }
+        r.render(gpu, &setup(camera))?;
+    }
+    let pixels = r.read_pixels(gpu)?;
+    if let Some(dir) = std::env::var_os("LV_MUSTER_IMAGES") {
+        std::fs::create_dir_all(&dir)?;
+        save_png(
+            &Path::new(&dir).join(format!("{}-{name}.png", camera.pos.x as i64)),
+            r.inner.width,
+            r.inner.height,
+            &pixels,
+        )?;
+    }
+    Ok(pixels)
+}
+
+fn mask(a: &[u8], b: &[u8]) -> Vec<bool> {
+    a.chunks_exact(4)
+        .zip(b.chunks_exact(4))
+        .map(|(p, q)| p.iter().zip(q).any(|(&x, &y)| x.abs_diff(y) > 30))
+        .collect()
+}
+fn diff(a: &[u8], b: &[u8]) -> usize {
+    mask(a, b).into_iter().filter(|x| *x).count()
+}
+
+const SMALL: [u32; 2] = [641, 407];
+fn view(models: &[Model], camera: Camera, units: &[Instance]) -> Result<Frame> {
+    let mut frame = Frame::default();
+    let mut out = frame.begin(models, camera, SMALL)?;
+    for &u in units {
+        out.push(0, u);
+    }
+    Ok(frame)
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn geometry_depth_lighting_and_clearing_at_both_world_signs() -> Result<()> {
+    let mut gpu = Gpu::new(false)?;
+    let crowd = scene(DVec3::ZERO)?.crowd()?;
+    let mut silhouettes = Vec::new();
+    let models = crowd.models();
+    for x in [-2_000_000., 2_000_000.] {
+        let root = DVec3::new(x, 8., -x);
+        let eye = root + DVec3::new(3.75, 1., 0.);
+        let scene = scene(eye)?;
+        let mut r = HeadlessRenderer::new(&mut gpu, SMALL[0], SMALL[1])?;
+        let terrain = world(&scene, &mut gpu, &mut r)?;
+        let camera = Camera {
+            pos: eye,
+            yaw: std::f32::consts::PI,
+            pitch: 0.,
+            fov_y: 38f32.to_radians(),
+        };
+        let actor = Instance {
+            at: root,
+            facing: Vec2::X,
+            phase: 0.,
+            uniform: [0, 0],
+            selected: false,
+        };
+        let near = view(models, camera, &[actor])?;
+        assert_eq!(near.counts().geometry, 1);
+        assert!(r.set_crowd_frame(&near).is_err());
+        r.set_crowd(&mut gpu, models, 1)?;
+        let over = view(models, camera, &[actor; 100])?;
+        assert!(r.set_crowd_frame(&over).is_err());
+        let blank = draw(&mut r, &gpu, camera, None, "empty")?;
+        let first = draw(&mut r, &gpu, camera, Some(&near), "near")?;
+        let step = view(
+            models,
+            camera,
+            &[Instance {
+                phase: 0.25,
+                ..actor
+            }],
+        )?;
+        let moved = draw(&mut r, &gpu, camera, Some(&step), "moved")?;
+        let blue = Instance {
+            uniform: [
+                scene.material("shell").unwrap(),
+                scene.material("indigo").unwrap(),
+            ],
+            ..actor
+        };
+        let tint = view(models, camera, &[blue])?;
+        let tinted = draw(&mut r, &gpu, camera, Some(&tint), "tinted")?;
+        let hidden = view(
+            models,
+            camera,
+            &[Instance {
+                at: root - DVec3::Y * 2.5,
+                ..actor
+            }],
+        )?;
+        let below = draw(&mut r, &gpu, camera, Some(&hidden), "below")?;
+        let cleared = draw(&mut r, &gpu, camera, None, "clear")?;
+        eprintln!(
+            "site {x}: visible {} moved {} tint {} buried {} clear {}",
+            diff(&first, &blank),
+            diff(&moved, &first),
+            diff(&first, &tinted),
+            diff(&blank, &below),
+            diff(&blank, &cleared)
+        );
+        assert!(diff(&first, &blank) > 10_000);
+        assert!(diff(&moved, &first) > 1_000);
+        assert!(diff(&first, &tinted) > 2_000);
+        assert!(diff(&blank, &below) < 100);
+        assert!(diff(&blank, &cleared) < 100);
+        silhouettes.push(mask(&first, &blank));
+
+        let mut night = scene.env();
+        night.sun_dir = -Vec3::Y;
+        night.haze = 0.;
+        r.inner.set_environment(night);
+        let night_background = draw(&mut r, &gpu, camera, None, "night")?;
+        let unlit = draw(&mut r, &gpu, camera, Some(&near), "dark")?;
+        r.inner.set_local_lights(
+            &mut gpu,
+            &[PointLight {
+                position: (root + DVec3::new(1., 1.5, 0.)).to_array(),
+                color: [1., 0.9, 0.2],
+                intensity: 14.,
+                radius_m: 3.,
+            }],
+        )?;
+        let lit = draw(&mut r, &gpu, camera, Some(&near), "lit")?;
+        let changed = mask(&lit, &unlit)
+            .into_iter()
+            .zip(mask(&unlit, &night_background))
+            .zip(silhouettes.last().unwrap())
+            .filter(|((a, b), day)| *a && *b && **day)
+            .count();
+        eprintln!("night lit {changed}");
+        assert!(changed > 500);
+        r.set_crowd(&mut gpu, &[], 0)?;
+        assert!(r.set_crowd_frame(&near).is_err());
+        r.destroy(&mut gpu);
+        terrain.destroy(&mut gpu);
+    }
+    let disagree = silhouettes[0]
+        .iter()
+        .zip(&silhouettes[1])
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(disagree < 80, "signed site silhouette mismatch: {disagree}");
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn overview_changes_every_company_and_restores_the_ground() -> Result<()> {
+    let mut gpu = Gpu::new(false)?;
+    let camera = Camera {
+        pos: DVec3::new(366., 274., 512.),
+        yaw: 0.,
+        pitch: (-66.5_f32).to_radians(),
+        fov_y: 60_f32.to_radians(),
+    };
+    let scene = scene(camera.pos)?;
+    let mut units = scene.crowd()?;
+    let mut r = HeadlessRenderer::new(&mut gpu, 2560, 1440)?;
+    let terrain = world(&scene, &mut gpu, &mut r)?;
+    r.set_crowd(&mut gpu, units.models(), units.len())?;
+    let mut frame = Frame::default();
+    let background = draw(&mut r, &gpu, camera, None, "empty")?;
+    units.frame(camera, [2560, 1440], 1., &mut frame)?;
+    assert_eq!(frame.counts().distant, 32768);
+    let start = draw(&mut r, &gpu, camera, Some(&frame), "overview")?;
+    // Retain a deterministic sample of feet to verify every formation
+    // made it to pixels, including the last instance of each draw.
+    let feet: Vec<_> = units
+        .world()
+        .read::<voxel_scene::crowd::Unit>()
+        .iter()
+        .filter(|(_, u)| u.slot() % 17 == 0 || u.slot() == 2047)
+        .map(|(_, u)| u.position())
+        .collect();
+    units.seek_patrol(129, 1. / 60.)?;
+    units.frame(camera, [2560, 1440], 0.7, &mut frame)?;
+    let marched = draw(&mut r, &gpu, camera, Some(&frame), "marched")?;
+    let cleared = draw(&mut r, &gpu, camera, None, "removed")?;
+    r.destroy(&mut gpu);
+    terrain.destroy(&mut gpu);
+    let shape = mask(&start, &background);
+    let motion = diff(&start, &marched);
+    let residual = diff(&background, &cleared);
+    let visible = shape.iter().filter(|c| **c).count();
+    eprintln!("overview {visible} visible, {motion} changed, {residual} residual");
+    assert!(visible > 150_000 && motion > 100_000 && residual < 500);
+    let basis = camera.basis();
+    let mut covered = 0;
+    for foot in &feet {
+        let center = (*foot - camera.pos + DVec3::Y).as_vec3();
+        let scale = 720. / ((camera.fov_y * 0.5).tan() * center.dot(basis.z_axis));
+        let x = (1280. + scale * center.dot(basis.x_axis)) as usize;
+        let y = (720. - scale * center.dot(basis.y_axis)) as usize;
+        if (y - 2..=y + 2).any(|j| (x - 2..=x + 2).any(|i| shape[i + j * 2560])) {
+            covered += 1;
+        }
+    }
+    eprintln!("covered {covered} / {}", feet.len());
+    assert!(covered * 100 >= feet.len() * 99);
+    Ok(())
+}

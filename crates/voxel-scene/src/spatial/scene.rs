@@ -1,6 +1,7 @@
 use super::{Bounds, SpatialIndex};
 use crate::{
     animation::Animated,
+    crowd::Formation,
     effects::Emitter,
     kinds::{Placed, Spawn, Transform, View},
     mesh::MeshActor,
@@ -51,6 +52,7 @@ impl Scene {
                         | View::NAME
                         | Emitter::NAME
                         | Animated::NAME
+                        | Formation::NAME
                         | MeshActor::NAME
                 ) || self
                     .reg

@@ -102,6 +102,7 @@ impl Launch {
         }
         let mut live = Live::new(streamer, s.options);
         live.animation.actors = actors;
+        live.animation.formations = crate::animation::Formations::new(scene.crowd()?);
         live.edit_mode(true);
         if let Some(sim) = simulation {
             live.simulate(sim, Run::Apart, s.sun, s.wind);
@@ -288,17 +289,17 @@ impl App {
             "material format changed during the rebuild"
         );
         let (inverse, model, retired) = ready.staged.install_with(&mut self.scene, || {
-            unsafe {
-                gpu.device.device_wait_idle()?;
-            }
-            swap.bodies
-                .set_world_models(gpu, ready.prefabs.as_deref(), &ready.live.render_models())
+            let units = &ready.live.animation.formations.units;
+            swap.bodies.set_world_with_crowd(
+                gpu, ready.prefabs.as_deref(), &ready.live.render_models(), units.models(), units.len(),
+            )
         })?;
         // Model revisions can affect voxel rigs. The posed mesh geometry,
         // animation clock and camera stay where the user left them.
         let actors = std::mem::take(&mut ready.live.animation.actors);
         std::mem::swap(&mut live.animation, &mut ready.live.animation);
         ready.live.animation.replace_actors(actors);
+        std::mem::swap(&mut live.animation.formations, &mut ready.live.animation.formations);
         std::mem::swap(live, &mut ready.live);
         std::mem::swap(current, world);
         self.cfg.prefabs = ready.prefabs;

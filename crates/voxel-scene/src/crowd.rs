@@ -1,0 +1,307 @@
+//! Large groups of individually addressable, moving voxel characters.
+//! A Formation is an authored spawn description. A Crowd is the running
+//! ECS world. Game orders and selection use stable IDs, never draw indices.
+mod movement;
+mod queries;
+use crate::{animation::Rig, Entities, Id, Part, RefTo, Registry, Scene, WorldTransform};
+use anyhow::{ensure, Context, Result};
+use glam::{DVec3, Vec2};
+pub use movement::Unit;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+pub use voxel_ecs::id::IdMint;
+use voxel_engine::{
+    crowd::{Frame, Model},
+    types::Camera,
+};
+
+/// Rank and file dimensions along local X and Z. Slots are centred on
+/// the entity transform. The first rank faces +X before the root turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Formation {
+    pub rig: String,
+    pub clip: String,
+    pub size: [u32; 2],
+    #[serde(default = "default_spacing")]
+    pub spacing_m: [f32; 2],
+    #[serde(default)]
+    pub team: u32,
+    /// Swap a material, e.g. ("jacket","blue"). Sharing a rig among
+    /// teams never duplicates the geometry or the animation table.
+    #[serde(default)]
+    pub uniform: Option<[String; 2]>,
+    #[serde(default = "default_speed")]
+    pub speed_mps: f32,
+    /// Metres travelled in one complete animation cycle.
+    #[serde(default = "default_stride")]
+    pub stride_m: f32,
+    /// Local offsets to visit repeatedly, returning to the spawn point
+    /// after the last. An empty route waits for orders.
+    #[serde(default)]
+    pub patrol: Vec<[f64; 3]>,
+}
+
+fn default_spacing() -> [f32; 2] {
+    [1.8, 1.5]
+}
+fn default_speed() -> f32 {
+    1.5
+}
+fn default_stride() -> f32 {
+    1.5
+}
+
+impl Part for Formation {
+    const NAME: &'static str = "Formation";
+}
+
+pub(crate) fn register(reg: &mut Registry) {
+    let part = reg.part::<Formation>();
+    part.cost = crate::Cost::Rig;
+    part.refs = Some(|fields, say| {
+        if let Ok(f) = fields.to::<Formation>() {
+            say(RefTo::Def {
+                kind: Rig::NAME,
+                name: &f.rig,
+            });
+            if let Some(uniform) = &f.uniform {
+                for name in uniform {
+                    say(RefTo::Def {
+                        kind: "material",
+                        name,
+                    });
+                }
+            }
+        }
+    });
+}
+
+struct Group {
+    id: Id,
+    root: WorldTransform,
+    source: Formation,
+    model: usize,
+    team: u32,
+    uniform: [u8; 2],
+    speed_mps: f32,
+    cycles_per_m: f32,
+    origin: DVec3,
+    rank_step: DVec3,
+    file_step: DVec3,
+    files: u32,
+    facing: Vec2,
+    route: Vec<DVec3>,
+}
+
+impl Group {
+    fn spawn_at(&self, slot: u32) -> DVec3 {
+        self.origin
+            + self.rank_step * (slot / self.files) as f64
+            + self.file_step * (slot % self.files) as f64
+    }
+}
+
+/// The units have their own runtime ECS, separate from authored rows.
+/// Share the game's session mint to refer to them from other worlds.
+pub struct Crowd {
+    world: Entities,
+    groups: Vec<Group>,
+    models: Vec<Model>,
+}
+
+impl Default for Crowd {
+    fn default() -> Self {
+        let mut world = Entities::new();
+        world.register::<Unit>();
+        Self {
+            world,
+            groups: vec![],
+            models: vec![],
+        }
+    }
+}
+
+impl Scene {
+    /// Use a private ID namespace for a standalone preview.
+    pub fn crowd(&self) -> Result<Crowd> {
+        self.crowd_with(&IdMint::new())
+    }
+
+    pub fn crowd_with(&self, mint: &IdMint) -> Result<Crowd> {
+        // Validate the complete spawn request before baking or allocating
+        // entities. A mistyped dimension must not exhaust the session.
+        const MAX_UNITS: usize = 1_048_576;
+        const MAX_ASSETS: usize = 32;
+        let mut count = 0usize;
+        let mut groups = Vec::new();
+        let mut recipes = BTreeMap::new();
+        let mut sources = Vec::new();
+        let stage = self.stage();
+        for (row, record) in stage.entities().iter().enumerate() {
+            if !stage.in_use(row) {
+                continue;
+            }
+            let Some(f) = stage.part::<Formation>(record)? else {
+                continue;
+            };
+            let id = stage.id(row);
+            let [ranks, files] = f.size;
+            let n = ranks
+                .checked_mul(files)
+                .context("formation size overflow")? as usize;
+            ensure!(
+                n > 0 && n <= MAX_UNITS - count,
+                "invalid formation size or more than {MAX_UNITS} units"
+            );
+            count += n;
+            let key = (f.rig.clone(), f.clip.clone());
+            let model = *recipes.entry(key.clone()).or_insert_with(|| {
+                sources.push((id, key));
+                sources.len() - 1
+            });
+            ensure!(
+                sources.len() <= MAX_ASSETS,
+                "more than {MAX_ASSETS} different crowd clips"
+            );
+            let group = self
+                .formation_group(id, stage.placed(row), &f, model)
+                .with_context(|| format!("formation {id:?}"))?;
+            groups.push((group, n as u32));
+        }
+        let mut out = Crowd::default();
+        for (id, (rig, clip)) in sources {
+            out.models.push(
+                self.crowd_model(id, &rig, &clip)
+                    .with_context(|| format!("formation rig {rig:?} clip {clip:?}"))?,
+            );
+        }
+        for (group, count) in groups {
+            let index = out.groups.len() as u32;
+            for slot in 0..count {
+                let id = mint.mint();
+                out.world
+                    .spawn_id(id, (Unit::new(id, index, &group, slot),));
+            }
+            out.groups.push(group);
+        }
+        Ok(out)
+    }
+
+    fn formation_group(
+        &self,
+        id: Id,
+        root: WorldTransform,
+        f: &Formation,
+        model: usize,
+    ) -> Result<Group> {
+        ensure!(
+            f.spacing_m.iter().all(|d| d.is_finite() && *d > 0.),
+            "spacing must be positive"
+        );
+        ensure!(
+            f.speed_mps.is_finite()
+                && f.speed_mps >= 0.
+                && f.stride_m.is_finite()
+                && f.stride_m > 0.
+                && f.stride_m.recip().is_finite(),
+            "invalid speed or stride"
+        );
+        let origin = DVec3::from(root.at);
+        let turn = root.rot.as_dquat().normalize();
+        ensure!(
+            (root.scale - 1.).abs() < 1e-6 && (turn * DVec3::Y - DVec3::Y).length_squared() < 1e-10,
+            "formations require unit scale and an upright transform"
+        );
+        let uniform = match &f.uniform {
+            None => [0, 0],
+            Some([from, to]) => {
+                let material = |name: &str| {
+                    self.material(name)
+                        .filter(|&id| id != 0)
+                        .with_context(|| format!("unknown formation material {name:?}"))
+                };
+                [material(from)?, material(to)?]
+            }
+        };
+        let facing = turn * DVec3::X;
+        let rank_step = facing * f.spacing_m[0] as f64;
+        let file_step = turn * DVec3::Z * f.spacing_m[1] as f64;
+        let rank = rank_step * (f.size[0] - 1) as f64;
+        let file = file_step * (f.size[1] - 1) as f64;
+        let start = origin - (rank + file) * 0.5;
+        ensure!(start.is_finite(), "invalid formation origin");
+        let mut route = Vec::new();
+        for &offset in &f.patrol {
+            let delta = turn * DVec3::from(offset);
+            ensure!(
+                delta.length_squared().is_finite() && (start + delta).is_finite(),
+                "invalid formation waypoint"
+            );
+            if Some(&delta) != route.last() && (!route.is_empty() || delta != DVec3::ZERO) {
+                route.push(delta);
+            }
+        }
+        if !route.is_empty() && route.last() != Some(&DVec3::ZERO) {
+            route.push(DVec3::ZERO);
+        }
+        Ok(Group {
+            id,
+            root,
+            source: f.clone(),
+            model,
+            team: f.team,
+            uniform,
+            speed_mps: f.speed_mps,
+            cycles_per_m: f.stride_m.recip(),
+            origin: start,
+            rank_step,
+            file_step,
+            files: f.size[1],
+            facing: Vec2::new(facing.x as f32, facing.z as f32),
+            route,
+        })
+    }
+}
+
+impl Crowd {
+    pub fn world(&self) -> &Entities {
+        &self.world
+    }
+
+    /// Add game components or run game systems. Only units with the
+    /// engine's Unit component take part in movement and rendering.
+    pub fn world_mut(&mut self) -> &mut Entities {
+        &mut self.world
+    }
+    pub fn models(&self) -> &[Model] {
+        &self.models
+    }
+    pub fn len(&self) -> usize {
+        self.world.read::<Unit>().len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Prepare a reusable, camera-relative batch for the interpolated
+    /// frame. Alpha goes from the preceding tick (0) to the current (1).
+    pub fn frame(
+        &self,
+        camera: Camera,
+        viewport: [u32; 2],
+        alpha: f32,
+        out: &mut Frame,
+    ) -> Result<()> {
+        ensure!(
+            (0.0..=1.).contains(&alpha),
+            "invalid interpolation fraction"
+        );
+        let mut view = out.begin(&self.models, camera, viewport)?;
+        for (_, unit) in self.world.read::<Unit>().iter() {
+            let group = &self.groups[unit.group as usize];
+            view.push(group.model, unit.instance(group, alpha));
+        }
+        Ok(())
+    }
+}

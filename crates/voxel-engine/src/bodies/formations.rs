@@ -1,0 +1,428 @@
+//! The rig and directional views stay in device-local memory. Two
+//! independent ranges in the mapped instance stream match frame fences.
+use super::{BodyRenderer, LightingPipelines, Program, STAGES};
+use crate::{
+    crowd::{DrawUnit, Frame, Model},
+    gpu::{Buffer, Gpu},
+};
+use anyhow::{ensure, Context, Result};
+use ash::vk;
+use gpu_allocator::MemoryLocation;
+use std::mem::size_of;
+
+struct Pipelines {
+    detail: LightingPipelines,
+    distant: LightingPipelines,
+    ground: vk::Pipeline,
+}
+
+impl Pipelines {
+    fn new(
+        gpu: &Gpu,
+        layout: vk::PipelineLayout,
+        format: vk::Format,
+        depth: vk::Format,
+    ) -> Result<Self> {
+        let lit = |program| BodyRenderer::draw_pipeline(gpu, layout, format, depth, program);
+        let detail = lit(Program::Crowd)?;
+        let distant = match lit(Program::Distant) {
+            Ok(p) => p,
+            Err(error) => {
+                detail.destroy(&gpu.device);
+                return Err(error);
+            }
+        };
+        let ground =
+            match BodyRenderer::surface(gpu, layout, format, depth, Program::Footprint, None) {
+                Ok(p) => p,
+                Err(error) => {
+                    detail.destroy(&gpu.device);
+                    distant.destroy(&gpu.device);
+                    return Err(error);
+                }
+            };
+        Ok(Self {
+            detail,
+            distant,
+            ground,
+        })
+    }
+
+    fn destroy(self, d: &ash::Device) {
+        self.detail.destroy(d);
+        self.distant.destroy(d);
+        unsafe {
+            d.destroy_pipeline(self.ground, None);
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct Range {
+    first: u32,
+    detail: u32,
+    distant: u32,
+}
+
+struct Resident {
+    buffer: Buffer,
+    set: vk::DescriptorSet,
+    vertex_offset: u64,
+    index_offset: u64,
+    count: u32,
+    center_y: f32,
+    radius: f32,
+    parts: u32,
+    ranges: [Range; 2],
+}
+
+impl Resident {
+    fn new(
+        gpu: &mut Gpu,
+        instances: &Buffer,
+        set: vk::DescriptorSet,
+        source: &Model,
+    ) -> Result<Self> {
+        let [pose, images, vertices, indices] = source.buffers();
+        let vertex_offset = (pose.len() + images.len()) as u64;
+        let index_offset = vertex_offset + vertices.len() as u64;
+        let bytes = source.bytes();
+        ensure!(
+            bytes <= gpu.props.limits.max_storage_buffer_range as usize,
+            "crowd model exceeds device limits"
+        );
+        let buffer = gpu.create_buffer(
+            "crowd-asset",
+            bytes as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST,
+            MemoryLocation::GpuOnly,
+        )?;
+        if let Err(error) =
+            gpu.upload_to_buffer(&buffer, 0, &[pose, images, vertices, indices].concat())
+        {
+            gpu.destroy_buffer(buffer);
+            return Err(error);
+        }
+        let infos = [
+            [vk::DescriptorBufferInfo::default()
+                .buffer(instances.raw)
+                .range(instances.size)],
+            [vk::DescriptorBufferInfo::default()
+                .buffer(buffer.raw)
+                .range(pose.len() as u64)],
+            [vk::DescriptorBufferInfo::default()
+                .buffer(buffer.raw)
+                .offset(pose.len() as u64)
+                .range(images.len() as u64)],
+        ];
+        let writes = std::array::from_fn::<_, 3, _>(|i| {
+            vk::WriteDescriptorSet::default()
+                .dst_set(set)
+                .dst_binding(i as u32)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .buffer_info(&infos[i])
+        });
+        unsafe {
+            gpu.device.update_descriptor_sets(&writes, &[]);
+        }
+        Ok(Self {
+            buffer,
+            set,
+            vertex_offset,
+            index_offset,
+            count: (indices.len() / size_of::<u32>()) as u32,
+            center_y: source.center_y(),
+            radius: source.radius(),
+            parts: source.part_count() as u32,
+            ranges: Default::default(),
+        })
+    }
+}
+
+pub(super) struct CrowdDraw {
+    capacity: usize,
+    instances: Buffer,
+    pool: vk::DescriptorPool,
+    models: Vec<Resident>,
+    pipelines: Pipelines,
+    visible: [bool; 2],
+}
+
+impl CrowdDraw {
+    fn new(gpu: &mut Gpu, bodies: &BodyRenderer, sources: &[Model], units: usize) -> Result<Self> {
+        let capacity = units
+            .max(64)
+            .checked_next_power_of_two()
+            .context("crowd capacity overflow")?;
+        let bytes = capacity
+            .checked_mul(2 * size_of::<DrawUnit>())
+            .context("crowd size overflow")?;
+        ensure!(
+            bytes <= gpu.props.limits.max_storage_buffer_range as usize,
+            "crowd instances exceed device limit"
+        );
+        let instances = gpu.create_buffer(
+            "crowd-units",
+            bytes as u64,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            MemoryLocation::CpuToGpu,
+        )?;
+        // The same pipeline layout as other body passes. Only the first
+        // three storage bindings are accessed by these shaders.
+        let n = sources.len() as u32;
+        let sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: 10 * n,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+                descriptor_count: n,
+            },
+        ];
+        let pool = match unsafe {
+            gpu.device.create_descriptor_pool(
+                &vk::DescriptorPoolCreateInfo::default()
+                    .max_sets(n)
+                    .pool_sizes(&sizes),
+                None,
+            )
+        } {
+            Ok(pool) => pool,
+            Err(error) => {
+                gpu.destroy_buffer(instances);
+                return Err(error.into());
+            }
+        };
+        let mut models = Vec::with_capacity(sources.len());
+        let init = (|| -> Result<Pipelines> {
+            let layouts = vec![bodies.set_layout; sources.len()];
+            let sets = unsafe {
+                gpu.device.allocate_descriptor_sets(
+                    &vk::DescriptorSetAllocateInfo::default()
+                        .descriptor_pool(pool)
+                        .set_layouts(&layouts),
+                )?
+            };
+            for (source, set) in sources.iter().zip(sets) {
+                models.push(Resident::new(gpu, &instances, set, source)?);
+            }
+            Pipelines::new(gpu, bodies.layout, bodies.format, bodies.depth.format)
+        })();
+        match init {
+            Ok(pipelines) => Ok(Self {
+                capacity,
+                instances,
+                pool,
+                models,
+                pipelines,
+                visible: [false; 2],
+            }),
+            Err(error) => {
+                unsafe {
+                    gpu.device.destroy_descriptor_pool(pool, None);
+                }
+                for resident in models {
+                    gpu.destroy_buffer(resident.buffer);
+                }
+                gpu.destroy_buffer(instances);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn set_format(
+        &mut self,
+        gpu: &Gpu,
+        layout: vk::PipelineLayout,
+        format: vk::Format,
+        depth: vk::Format,
+    ) -> Result<()> {
+        let next = Pipelines::new(gpu, layout, format, depth)?;
+        std::mem::replace(&mut self.pipelines, next).destroy(&gpu.device);
+        Ok(())
+    }
+
+    fn upload(&mut self, parity: usize, frame: &Frame) -> Result<()> {
+        self.visible[parity] = false;
+        let count = frame.counts().submitted();
+        if count == 0 {
+            return Ok(());
+        }
+        ensure!(
+            count <= self.capacity,
+            "{count} visible crowd units exceed capacity {}",
+            self.capacity
+        );
+        ensure!(
+            frame.buffers().len() == self.models.len(),
+            "different crowd model table"
+        );
+        let bytes = size_of::<DrawUnit>();
+        let mut first = self.capacity * parity;
+        let dst = self
+            .instances
+            .mapped_slice_mut()
+            .context("crowd buffer is not mapped")?;
+        for (model, [near, far]) in self.models.iter_mut().zip(frame.buffers()) {
+            model.ranges[parity] = Range {
+                first: first as u32,
+                detail: (near.len() / bytes) as u32,
+                distant: (far.len() / bytes) as u32,
+            };
+            for data in [near, far] {
+                let start = first * bytes;
+                dst[start..start + data.len()].copy_from_slice(data);
+                first += data.len() / bytes;
+            }
+        }
+        self.visible[parity] = true;
+        Ok(())
+    }
+
+    pub(super) fn visible(&self, parity: usize) -> bool {
+        self.visible[parity]
+    }
+
+    pub(super) fn record(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        bodies: &BodyRenderer,
+        parity: usize,
+        pass: [f32; 4],
+    ) {
+        let layout = bodies.layout;
+        let lit = bodies.point_lights[parity];
+        unsafe {
+            d.cmd_push_constants(cb, layout, STAGES, 0, bytemuck::bytes_of(&pass));
+            for m in &self.models {
+                let Range {
+                    first,
+                    detail,
+                    distant,
+                } = m.ranges[parity];
+                if detail + distant == 0 {
+                    continue;
+                }
+                let shape = [m.center_y.to_bits(), m.radius.to_bits(), m.parts];
+                d.cmd_push_constants(cb, layout, STAGES, 16, bytemuck::bytes_of(&shape));
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    1,
+                    &[m.set],
+                    &[],
+                );
+                if bodies.sun_up[parity] {
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipelines.ground);
+                    d.cmd_draw(cb, 4, detail + distant, 0, first);
+                }
+                if detail > 0 {
+                    d.cmd_bind_pipeline(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipelines.detail.get(lit),
+                    );
+                    d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
+                    d.cmd_bind_index_buffer(
+                        cb,
+                        m.buffer.raw,
+                        m.index_offset,
+                        vk::IndexType::UINT32,
+                    );
+                    d.cmd_draw_indexed(cb, m.count, detail, 0, 0, first);
+                }
+                if distant > 0 {
+                    d.cmd_bind_pipeline(
+                        cb,
+                        vk::PipelineBindPoint::GRAPHICS,
+                        self.pipelines.distant.get(lit),
+                    );
+                    d.cmd_draw(cb, 4, distant, 0, first + detail);
+                }
+            }
+        }
+    }
+
+    pub(super) fn destroy(self, gpu: &mut Gpu) {
+        self.pipelines.destroy(&gpu.device);
+        unsafe {
+            gpu.device.destroy_descriptor_pool(self.pool, None);
+        }
+        gpu.destroy_buffer(self.instances);
+        for resident in self.models {
+            gpu.destroy_buffer(resident.buffer);
+        }
+    }
+}
+
+impl BodyRenderer {
+    /// Install a shared animation table, reserving two frames of instance
+    /// data. Replacement waits for earlier commands before retiring buffers.
+    pub fn set_crowd(&mut self, gpu: &mut Gpu, models: &[Model], units: usize) -> Result<()> {
+        if models.is_empty() && self.crowd.is_none() {
+            return Ok(());
+        }
+        self.install_crowd(gpu, models, units, |_, _| Ok(()))
+    }
+
+    /// Publish a procedural rebuild as a single change. If any allocation
+    /// fails, keep the old world, rig and formation buffers together.
+    pub fn set_world_with_crowd(
+        &mut self,
+        gpu: &mut Gpu,
+        table: Option<&crate::world::PrefabTable>,
+        bodies: &[([u32; 3], &[u8])],
+        models: &[Model],
+        units: usize,
+    ) -> Result<()> {
+        self.install_crowd(gpu, models, units, |renderer, gpu| {
+            renderer.set_world_models(gpu, table, bodies)
+        })
+    }
+
+    fn install_crowd(
+        &mut self,
+        gpu: &mut Gpu,
+        models: &[Model],
+        units: usize,
+        publish: impl FnOnce(&mut Self, &mut Gpu) -> Result<()>,
+    ) -> Result<()> {
+        let next = (!models.is_empty())
+            .then(|| CrowdDraw::new(gpu, self, models, units))
+            .transpose()?;
+        let result = unsafe { gpu.device.device_wait_idle() }
+            .map_err(anyhow::Error::from)
+            .and_then(|()| publish(self, gpu));
+        if let Err(error) = result {
+            if let Some(draw) = next {
+                draw.destroy(gpu);
+            }
+            return Err(error);
+        }
+        if let Some(old) = std::mem::replace(&mut self.crowd, next) {
+            old.destroy(gpu);
+        }
+        Ok(())
+    }
+
+    /// Call after waiting for this parity's fence.
+    pub fn upload_crowd(&mut self, parity: usize, frame: &Frame) -> Result<()> {
+        ensure!(parity < 2, "invalid frame parity");
+        if let Some(crowd) = &mut self.crowd {
+            crowd.upload(parity, frame)
+        } else {
+            ensure!(frame.counts().submitted() == 0, "no crowd assets installed");
+            Ok(())
+        }
+    }
+
+    pub(crate) fn has_crowd(&self, parity: usize) -> bool {
+        self.crowd.as_ref().is_some_and(|draw| draw.visible(parity))
+    }
+}

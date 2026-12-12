@@ -1,0 +1,27 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "frame.glsl"
+#include "atmo.glsl"
+#include "body_depth.glsl"
+#include "body_display.glsl"
+#include "crowd.glsl"
+layout(binding=5, r32f) uniform readonly image2D tOut;
+layout(binding=0, rgba16f) uniform readonly image2D frameColor;
+layout(location=0) in vec3 relative;
+layout(location=1) in vec2 uv;
+layout(location=2) flat in uint imageOffset;
+layout(location=3) flat in float floorY;
+layout(location=0) out vec4 outColor;
+void main() {
+    if (texelOf(imageOffset,uv)==0u) discard;
+    vec2 at = (gl_FragCoord.xy - cp.origin)/cp.target;
+    ivec2 pixel = ivec2(at * pc.params.zw);
+    float terrainM = imageLoad(tOut,pixel).r * VOXEL_M;
+    vec3 world = normalize(relative) * terrainM;
+    if (abs(world.y - floorY) > 0.20) discard;
+    vec3 sky = skyAmbient(vec3(0,1,0));
+    vec3 sun = pc.sunColor.rgb * max(pc.sun.y,0.);
+    vec3 lit = fromDisplay(imageLoad(frameColor,pixel).rgb);
+    outColor = vec4(toDisplay(lit * sky/max(sky+sun,vec3(1e-6))),1.);
+    gl_FragDepth = bodyDepth(dot(world,pc.forward.xyz));
+}

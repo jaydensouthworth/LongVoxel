@@ -47,6 +47,7 @@ pub mod graphics;
 pub mod game;
 pub mod input;
 pub mod animation;
+pub mod crowd;
 pub mod mesh;
 pub mod registry;
 pub mod scene;

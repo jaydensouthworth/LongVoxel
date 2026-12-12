@@ -401,6 +401,7 @@ impl Registry {
         crate::effects::register(&mut reg);
         crate::audio::register(&mut reg);
         crate::animation::register(&mut reg);
+        crate::crowd::register(&mut reg);
         crate::mesh::register(&mut reg);
         reg.def::<crate::Template>().cost = Cost::Reupload;
         crate::mirror::register(&mut reg);

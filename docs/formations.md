@@ -1,0 +1,60 @@
+# Moving voxel formations
+
+Run `voxel --view --scene muster` for 32,768 walkers, or `muster64` for
+65,536. These are controlled flat-field cases for visibility, animation and
+renderer throughput. They don't measure the combined cost of a forest and
+its inhabitants.
+
+A scene saves the formation, its rig and its local patrol. The scene hierarchy
+stays compact. Clicking a walker in Edit selects the formation. Duplicating,
+moving and undoing an authored group affects all its members.
+
+```ron
+(id: "column", parts: {
+    "Transform": (at: (396, 8, 374), rot: Yaw(0.0)),
+    "Formation": (rig: "worker", clip: "march", size: (32, 64),
+        spacing_m: (1.65, 1.29), team: 1, uniform: Some(("shell", "lake")),
+        speed_mps: 1.4, stride_m: 3.0, patrol: [(14.0, 0, 0)]),
+})
+```
+
+A formation faces local +X. Ranks and files spread along X and Z around
+the transform. A patrol returns to its start. Omit the patrol for units
+awaiting orders. An animation cycle covers `stride_m` metres. Animation
+advances with accepted travel, so a blocked unit stops stepping.
+
+## Gameplay
+
+* Call `scene.crowd_with(&mint)` with the game's ID mint. `scene.crowd()`
+  uses a separate namespace suitable for a preview. The runtime ECS has one
+  `Unit` per character. Use `world_mut` to add game components. Despawn via
+  the ECS. Orders and selections use stable IDs.
+* Use `step` at a fixed tick rate, or `step_with` to resolve each requested
+  move with game collision. The viewer runs all units at 60 Hz, including
+  those outside the camera. `move_by` preserves the selection's spacing.
+  `unit_mut(id)` lets a game order, halt or highlight a single unit.
+  `seek_patrol` discards live orders and evaluates authored motion at a
+  tick without replaying the intervening frames.
+* Pass the same interpolation fraction to `frame`, `pick`, `select` and
+  `formation_bounds`. Picking and box selection test animation envelopes.
+  Limit ray reach to the nearest hit in the game world. Marquee selection
+  can include units behind cover.
+* An authored formation is a spawn description. Games that need persistent
+  orders or individual progress should save those in their game state.
+
+## Drawing
+
+Each rig/clip pair shares a surface meshed from exposed rectangles, sampled
+joint poses and a directional atlas baked from those poses at load. The atlas
+stores material, normal and depth. Units projected to less than 32 pixels
+switch to the atlas. The renderer restores depth per covered pixel, so
+terrain, props and closer units can hide the silhouette. The material swap
+and selection highlight are per instance. Camera subtraction happens in
+double precision. Both paths draw in the same reverse-Z pass as bodies.
+
+The viewer logs detailed, distant and culled counts. Submitted counts
+include units occluded by geometry. Frustum rejection never suspends a
+unit's simulation. Sun visibility is sampled from the voxel tree and
+interpolated over the character. Ground shadows are projected silhouettes.
+These units do not populate the world tree, reflection queries, rigid-body
+simulation, or per-character audio marker stream.

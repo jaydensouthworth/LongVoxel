@@ -1,0 +1,384 @@
+use super::{Crowd, Group};
+use crate::Id;
+use anyhow::{ensure, Context, Result};
+use glam::{DVec3, Vec2};
+use voxel_engine::crowd::Instance;
+
+/// A runtime component. An entity that receives an individual destination
+/// leaves its patrol. It keeps its team, appearance, and original slot.
+#[derive(Debug)]
+pub struct Unit {
+    id: Id,
+    pub(super) group: u32,
+    slot: u32,
+    at: DVec3,
+    previous: DVec3,
+    target: DVec3,
+    facing: Vec2,
+    phase: f32,
+    travel: f32,
+    waypoint: Option<u32>,
+    selected: bool,
+}
+
+impl Unit {
+    pub(super) fn new(id: Id, index: u32, group: &Group, slot: u32) -> Self {
+        let at = group.spawn_at(slot);
+        // Stable across iteration order changes and saves. Neighbours
+        // should not all lift the same foot at the same instant.
+        let seed = (id.0 as u32).wrapping_mul(0x9e37_79b9);
+        let phase = (seed >> 8) as f32 * (1. / 16_777_216.);
+        Self {
+            id,
+            group: index,
+            slot,
+            at,
+            previous: at,
+            phase,
+            travel: 0.,
+            selected: false,
+            target: at + group.route.first().copied().unwrap_or_default(),
+            waypoint: (!group.route.is_empty()).then_some(0),
+            facing: group.facing,
+        }
+    }
+
+    pub fn id(&self) -> Id {
+        self.id
+    }
+    pub fn slot(&self) -> u32 {
+        self.slot
+    }
+    pub fn position(&self) -> DVec3 {
+        self.at
+    }
+    pub fn destination(&self) -> DVec3 {
+        self.target
+    }
+    pub fn facing(&self) -> Vec2 {
+        self.facing
+    }
+    pub fn selected(&self) -> bool {
+        self.selected
+    }
+    pub fn set_selected(&mut self, selected: bool) {
+        self.selected = selected;
+    }
+    pub fn on_patrol(&self) -> bool {
+        self.waypoint.is_some()
+    }
+
+    #[inline]
+    pub fn interpolated(&self, alpha: f32) -> DVec3 {
+        self.previous + (self.at - self.previous) * f64::from(alpha)
+    }
+
+    /// Override the authored patrol. The unit stops at the destination.
+    pub fn move_to(&mut self, at: DVec3) -> Result<()> {
+        ensure!(
+            at.is_finite() && (at - self.at).length_squared().is_finite(),
+            "invalid unit destination"
+        );
+        self.target = at;
+        self.waypoint = None;
+        Ok(())
+    }
+
+    pub fn halt(&mut self) {
+        self.target = self.at;
+        self.waypoint = None;
+    }
+
+    #[inline]
+    pub(super) fn instance(&self, g: &Group, alpha: f32) -> Instance {
+        Instance {
+            at: self.interpolated(alpha),
+            facing: self.facing,
+            phase: (self.phase + self.travel * alpha).fract(),
+            uniform: g.uniform,
+            selected: self.selected,
+        }
+    }
+
+    #[inline]
+    fn advance(
+        &mut self,
+        g: &Group,
+        seconds: f64,
+        resolve: &mut impl FnMut(Id, DVec3, DVec3) -> Option<DVec3>,
+    ) {
+        self.previous = self.at;
+        self.phase = (self.phase + self.travel).fract();
+        self.travel = 0.;
+        let delta = self.target - self.at;
+        let distance = delta.length();
+        let step = g.speed_mps as f64 * seconds;
+        if distance > 1e-9 && step > 0. {
+            let proposed = if step + 1e-9 >= distance {
+                self.target
+            } else {
+                self.at + delta * (step / distance)
+            };
+            if let Some(next) = resolve(self.id, self.at, proposed) {
+                let movement = next - self.at;
+                let moved = movement.length() as f32 * g.cycles_per_m;
+                if !moved.is_finite() {
+                    return;
+                }
+                self.at = next;
+                self.travel = moved;
+                let axis = Vec2::new(movement.x as f32, movement.z as f32);
+                if let Some(forward) = axis.try_normalize() {
+                    self.facing = forward;
+                }
+            }
+        }
+        if let Some(waypoint) = self.waypoint {
+            if self.target.distance_squared(self.at) <= 1e-18 {
+                let index = (waypoint as usize + 1) % g.route.len();
+                self.waypoint = Some(index as u32);
+                self.target = g.spawn_at(self.slot) + g.route[index];
+            }
+        }
+    }
+}
+
+impl Crowd {
+    pub fn unit(&self, id: Id) -> Option<std::cell::Ref<'_, Unit>> {
+        self.world.get(self.world.by_id(id)?)
+    }
+
+    pub fn unit_mut(&mut self, id: Id) -> Option<std::cell::RefMut<'_, Unit>> {
+        self.world.get_mut(self.world.by_id(id)?)
+    }
+
+    pub fn team(&self, id: Id) -> Option<u32> {
+        Some(self.groups[self.unit(id)?.group as usize].team)
+    }
+
+    pub fn formation(&self, id: Id) -> Option<Id> {
+        Some(self.groups[self.unit(id)?.group as usize].id)
+    }
+
+    /// Give a selection a relative order. Resolve all IDs and validate
+    /// destinations before modifying any of them. Existing gaps and
+    /// relative positions are preserved.
+    pub fn move_by(&mut self, ids: &[Id], offset: DVec3) -> Result<()> {
+        ensure!(offset.length_squared().is_finite(), "invalid unit offset");
+        let mut units = self.world.write::<Unit>();
+        let mut orders = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let entity = self.world.by_id(id).context("unknown unit ID")?;
+            let current = units.get(entity).context("entity is not a unit")?.at;
+            let goal = current + offset;
+            ensure!(
+                goal.is_finite() && (goal - current).length_squared().is_finite(),
+                "invalid goal"
+            );
+            orders.push((entity, goal));
+        }
+        for (e, goal) in orders {
+            units.get_mut(e).unwrap().move_to(goal)?;
+        }
+        Ok(())
+    }
+
+    pub fn step(&mut self, seconds: f64) -> Result<()> {
+        self.step_with(seconds, |_, _, to| Some(to))
+    }
+
+    /// Advance all units once, including off-screen units. Resolve the
+    /// desired motion with game collision, or return None to block it.
+    /// Animation distance is based on the accepted step.
+    pub fn step_with(
+        &mut self,
+        seconds: f64,
+        mut resolve: impl FnMut(Id, DVec3, DVec3) -> Option<DVec3>,
+    ) -> Result<()> {
+        ensure!(seconds.is_finite() && seconds >= 0., "invalid crowd step");
+        if seconds > 0. {
+            for (_, u) in self.world.write::<Unit>().iter_mut() {
+                u.advance(&self.groups[u.group as usize], seconds, &mut resolve);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One shared route evaluation per formation when jumping the preview clock.
+struct PatrolSample {
+    offset: DVec3,
+    phase: f32,
+    facing: Vec2,
+    target: Option<u32>,
+}
+
+impl Group {
+    fn sample_patrol(&self, ticks: u64, seconds: f64) -> Result<PatrolSample> {
+        let mut sample = PatrolSample {
+            offset: DVec3::ZERO,
+            phase: 0.,
+            facing: self.facing,
+            target: (!self.route.is_empty()).then_some(0),
+        };
+        let stride = seconds * self.speed_mps as f64;
+        if ticks == 0 || stride == 0. || self.route.is_empty() {
+            return Ok(sample);
+        }
+        let duration = |distance: f64| (((distance - 1e-9) / stride).ceil() as u64).max(1);
+        let mut total = 0u64;
+        let mut length = 0.;
+        let mut at = DVec3::ZERO;
+        for &waypoint in &self.route {
+            let distance = at.distance(waypoint);
+            total = total
+                .checked_add(duration(distance))
+                .context("patrol period overflow")?;
+            length += distance;
+            at = waypoint;
+        }
+        // End-of-segment ticks hold the target. The next tick starts
+        // the next segment. Complete circuits finish at the origin.
+        let cycles = (ticks - 1) / total;
+        let mut remaining = (ticks - 1) % total + 1;
+        let mut traveled = cycles as f64 * length;
+        for (i, &waypoint) in self.route.iter().enumerate() {
+            let delta = waypoint - at;
+            let distance = delta.length();
+            let steps = duration(distance);
+            if remaining <= steps {
+                let moved = if remaining == steps {
+                    distance
+                } else {
+                    remaining as f64 * stride
+                };
+                traveled += moved;
+                ensure!(traveled.is_finite(), "patrol distance overflow");
+                sample.phase = (traveled * f64::from(self.cycles_per_m)).fract() as f32;
+                sample.offset = if remaining == steps {
+                    waypoint
+                } else {
+                    at + delta * (moved / distance)
+                };
+                sample.target = Some(
+                    (if remaining == steps {
+                        (i + 1) % self.route.len()
+                    } else {
+                        i
+                    }) as u32,
+                );
+                if let Some(facing) = Vec2::new(delta.x as f32, delta.z as f32).try_normalize() {
+                    sample.facing = facing;
+                }
+                break;
+            }
+            remaining -= steps;
+            traveled += distance;
+            at = waypoint;
+            if let Some(facing) = Vec2::new(delta.x as f32, delta.z as f32).try_normalize() {
+                sample.facing = facing;
+            }
+        }
+        Ok(sample)
+    }
+}
+
+impl Crowd {
+    /// Seek all surviving units back onto their authored paths, dropping
+    /// game orders. Preserve ECS identities, selection and game components.
+    /// Cost is independent of the number of elapsed ticks.
+    pub fn seek_patrol(&mut self, tick: u64, seconds: f64) -> Result<()> {
+        ensure!(seconds.is_finite() && seconds > 0., "invalid patrol step");
+        let samples = self
+            .groups
+            .iter()
+            .map(|g| g.sample_patrol(tick.saturating_sub(1), seconds))
+            .collect::<Result<Vec<_>>>()?;
+        for (_, u) in self.world.write::<Unit>().iter_mut() {
+            let group = &self.groups[u.group as usize];
+            let sample = &samples[u.group as usize];
+            let selected = u.selected;
+            *u = Unit::new(u.id, u.group, group, u.slot);
+            u.selected = selected;
+            u.target = u.at
+                + sample
+                    .target
+                    .map_or(DVec3::ZERO, |i| group.route[i as usize]);
+            u.waypoint = sample.target;
+            u.at += sample.offset;
+            u.phase = (u.phase + sample.phase).fract();
+            u.facing = sample.facing;
+            if tick > 0 {
+                u.advance(group, seconds, &mut |_, _, at| Some(at));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Crowd {
+    /// Retain runtime IDs, travel, game components and GPU assets when a
+    /// formation or its parent moves. False requests a fresh spawn table.
+    /// Changes to source voxel data require rebuilding the models.
+    pub fn try_sync_instances(&mut self, scene: &crate::Scene) -> Result<bool> {
+        use super::Formation;
+        let world = scene.world();
+        let Some(formations) = world.try_read::<Formation>() else {
+            return Ok(self.groups.is_empty());
+        };
+        let ids = world.read::<Id>();
+        let active = formations
+            .iter()
+            .filter(|(e, _)| {
+                ids.get(*e)
+                    .and_then(|id| scene.row_of(*id))
+                    .is_some_and(|row| scene.stage().in_use(row))
+            })
+            .count();
+        if active != self.groups.len() {
+            return Ok(false);
+        }
+        let mut changes = Vec::new();
+        for (index, g) in self.groups.iter().enumerate() {
+            let Some(row) = scene.row_of(g.id).filter(|&i| scene.stage().in_use(i)) else {
+                return Ok(false);
+            };
+            let Some(f) = world.by_id(g.id).and_then(|e| formations.get(e)) else {
+                return Ok(false);
+            };
+            if f != &g.source {
+                return Ok(false);
+            }
+            let root = scene.stage().placed(row);
+            if g.root != root {
+                if changes.is_empty() {
+                    changes.resize_with(active, || None);
+                }
+                let relative =
+                    root.rot.as_dquat().normalize() * g.root.rot.as_dquat().normalize().conjugate();
+                let next = scene.formation_group(g.id, root, f, g.model)?;
+                changes[index] = Some((next, relative));
+            }
+        }
+        if !changes.is_empty() {
+            for (_, unit) in self.world.write::<Unit>().iter_mut() {
+                let i = unit.group as usize;
+                if let Some((group, turn)) = &changes[i] {
+                    let old = self.groups[i].origin;
+                    let mapped = |p: DVec3| group.origin + *turn * (p - old);
+                    unit.previous = mapped(unit.previous);
+                    unit.at = mapped(unit.at);
+                    unit.target = mapped(unit.target);
+                    let dir = *turn * DVec3::new(unit.facing.x as f64, 0., unit.facing.y as f64);
+                    unit.facing = Vec2::new(dir.x as f32, dir.z as f32);
+                }
+            }
+            for (g, update) in self.groups.iter_mut().zip(changes) {
+                if let Some((next, _)) = update {
+                    *g = next;
+                }
+            }
+        }
+        Ok(true)
+    }
+}

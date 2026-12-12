@@ -1,0 +1,223 @@
+//! Orthographic directional views of the posed voxel surface. Each
+//! texel carries a material ID, octahedral local normal and signed depth.
+//! Sunlight, team colours and fog are applied at draw time.
+use super::{Model, SAMPLES};
+use anyhow::{ensure, Result};
+use glam::{Quat, Vec2, Vec3};
+use rayon::prelude::*;
+use std::f32::consts::{PI, TAU};
+
+pub(super) const SIDE: usize = 32;
+pub(super) const AZIMUTHS: usize = 16;
+pub(super) const ELEVATIONS: usize = 9;
+pub(super) const PHASES: usize = 16;
+// Four floats describe the image rectangle about the model's centre.
+// See shaders/crowd.glsl for matching addressing and orientation.
+const WORDS: usize = 4 + SIDE * SIDE;
+const VIEWS: usize = AZIMUTHS * ELEVATIONS * PHASES;
+
+#[derive(Clone, Copy)]
+struct Basis {
+    right: Vec3,
+    up: Vec3,
+    eye: Vec3,
+}
+
+impl Basis {
+    fn new(azimuth: usize, elevation: usize) -> Self {
+        let (sa, ca) = (TAU * azimuth as f32 / AZIMUTHS as f32).sin_cos();
+        let (se, ce) = (PI * (elevation as f32 / (ELEVATIONS - 1) as f32 - 0.5)).sin_cos();
+        let eye = Vec3::new(ca * ce, se, sa * ce);
+        let right = Vec3::new(sa, 0., -ca);
+        Self {
+            right,
+            up: eye.cross(right),
+            eye,
+        }
+    }
+
+    fn project(self, p: Vec3) -> Vec3 {
+        Vec3::new(self.right.dot(p), self.up.dot(p), self.eye.dot(p))
+    }
+}
+
+fn oct(n: Vec3) -> u32 {
+    let mut p = n.truncate() / n.abs().element_sum();
+    if n.z < 0. {
+        use glam::Vec2Swizzles;
+        let sign = Vec2::select(p.cmplt(Vec2::ZERO), Vec2::NEG_ONE, Vec2::ONE);
+        p = (Vec2::ONE - p.yx().abs()) * sign;
+    }
+    let v = ((p + Vec2::ONE) * 127.5).round().as_uvec2();
+    v.x | v.y << 8
+}
+
+// Projected origin and two edges of a parallelogram. Rasterising one
+// rectangle at a time avoids cracks along the two triangles' diagonal.
+struct Quad {
+    origin: Vec3,
+    u: Vec3,
+    v: Vec3,
+    surface: u32,
+}
+
+fn image(
+    model: &Model,
+    phase: usize,
+    view: Basis,
+    quads: &mut Vec<Quad>,
+    out: &mut [u32],
+) -> Result<()> {
+    let frame = phase * (SAMPLES / PHASES) * model.part_count();
+    let mut low = Vec2::splat(f32::INFINITY);
+    let mut high = -low;
+    quads.clear();
+    for f in model.vertices.chunks_exact(4) {
+        let j = model.joints[frame + (f[0].face >> 16) as usize];
+        let q = Quat::from_array(j.rotation);
+        let at = Vec3::from_array([
+            j.translation[0],
+            j.translation[1] - model.center_y,
+            j.translation[2],
+        ]);
+        let axis = (f[0].face >> 9) & 3;
+        let mut local = Vec3::ZERO;
+        local[axis as usize] = if f[0].face & 256 != 0 { 1. } else { -1. };
+        let normal = q * local;
+        if view.eye.dot(normal) <= 1e-6 {
+            continue;
+        }
+        let vertex = |i: usize| q * Vec3::from(f[i].position) + at;
+        let p = view.project(vertex(0));
+        let u = view.project(vertex(1)) - p;
+        let v = view.project(vertex(3)) - p;
+        if u.truncate().perp_dot(v.truncate()) <= 0. {
+            continue;
+        }
+        low = low.min((p + u.min(Vec3::ZERO) + v.min(Vec3::ZERO)).truncate());
+        high = high.max((p + u.max(Vec3::ZERO) + v.max(Vec3::ZERO)).truncate());
+        quads.push(Quad {
+            origin: p,
+            u,
+            v,
+            surface: (f[0].face & 255) | oct(normal) << 8,
+        });
+    }
+    let span = high - low;
+    ensure!(
+        span.is_finite() && span.min_element() > 0.,
+        "empty crowd view"
+    );
+    let center = (low + high) * 0.5;
+    out[..4].copy_from_slice(&[center.x, center.y, span.x * 0.5, span.y * 0.5].map(f32::to_bits));
+    let image = &mut out[4..];
+    let scale = Vec2::splat(SIDE as f32) / span;
+    let depth_scale = 127.5 / model.radius;
+    for f in quads.iter() {
+        let p = (f.origin.truncate() - low) * scale - Vec2::splat(0.5);
+        let u = f.u.truncate() * scale;
+        let v = f.v.truncate() * scale;
+        let start = (p + u.min(Vec2::ZERO) + v.min(Vec2::ZERO) - Vec2::splat(0.0001))
+            .ceil()
+            .as_uvec2();
+        let end = (p + u.max(Vec2::ZERO) + v.max(Vec2::ZERO) + Vec2::splat(0.0001))
+            .floor()
+            .as_uvec2();
+        let det = u.perp_dot(v);
+        if det <= 0. {
+            continue;
+        }
+        for y in start.y..=end.y.min(SIDE as u32 - 1) {
+            for x in start.x..=end.x.min(SIDE as u32 - 1) {
+                let d = Vec2::new(x as f32, y as f32) - p;
+                let a = d.perp_dot(v) / det;
+                let b = u.perp_dot(d) / det;
+                if a.min(b) < -1e-5 || a.max(b) > 1.00001 {
+                    continue;
+                }
+                let z = f.origin.z + a * f.u.z + b * f.v.z;
+                let depth = (z * depth_scale + 127.5).round().clamp(0., 255.) as u32;
+                let dst = &mut image[x as usize + y as usize * SIDE];
+                if depth >= *dst >> 24 {
+                    *dst = f.surface | depth << 24;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn bake(model: &Model) -> Result<Vec<u32>> {
+    let mut views = vec![0u32; WORDS * VIEWS];
+    views.par_chunks_mut(WORDS).enumerate().try_for_each_init(
+        Vec::new,
+        |quads, (index, out)| {
+            let view = Basis::new(index % AZIMUTHS, (index / AZIMUTHS) % ELEVATIONS);
+            image(model, index / (AZIMUTHS * ELEVATIONS), view, quads, out)
+        },
+    )?;
+    Ok(views)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crowd::{Frame, Instance, Pose};
+    use crate::types::Camera;
+    use glam::DVec3;
+
+    #[test]
+    fn depth_tracks_the_nearest_material_on_all_six_sides() -> Result<()> {
+        let mut grid = [0u8; 8];
+        for (i, v) in grid.iter_mut().enumerate() {
+            *v = i as u8 + 1;
+        }
+        let poses = [Pose {
+            rotation: Quat::IDENTITY,
+            translation: Vec3::new(-0.0625, 0., -0.0625),
+        }; SAMPLES];
+        let m = Model::bake(&[([2; 3], &grid)], &poses)?;
+        for (a, b, axis, positive) in [
+            (0, 4, 0, true),
+            (8, 4, 0, false),
+            (4, 4, 2, true),
+            (12, 4, 2, false),
+            (0, 8, 1, true),
+            (0, 0, 1, false),
+        ] {
+            let start = (a + b * AZIMUTHS) * WORDS;
+            let view = &m.atlas[start..start + WORDS];
+            assert!((f32::from_bits(view[2]) - 0.0625).abs() < 1e-6);
+            for &pixel in &view[4..] {
+                assert_ne!(pixel & 255, 0);
+                assert_eq!(((pixel & 255) - 1) >> axis & 1, positive as u32);
+                assert!(pixel >> 24 > 128);
+            }
+        }
+        let cam = Camera {
+            pos: DVec3::new(2e6, 0., -2e6),
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 1.,
+        };
+        let mut frame = Frame::default();
+        let models = [m];
+        let mut view = frame.begin(&models, cam, [2560, 1440])?;
+        for x in [-1., 1., 250.] {
+            view.push(
+                0,
+                Instance {
+                    at: cam.pos + DVec3::new(x, 0., 0.01),
+                    facing: Vec2::X,
+                    phase: 0.,
+                    uniform: [0, 0],
+                    selected: false,
+                },
+            );
+        }
+        let count = frame.counts();
+        assert_eq!((count.geometry, count.distant, count.culled), (1, 1, 1));
+        assert!((frame.batches[0].geometry[0].position[2] - 0.01).abs() < 1e-7);
+        Ok(())
+    }
+}

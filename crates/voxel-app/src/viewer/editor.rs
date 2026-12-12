@@ -39,11 +39,12 @@ enum Geometry {
     Body(u32),
     Animated,
     Mesh,
+    Formation,
 }
 
 impl Geometry {
     fn component(self) -> &'static str {
-        match self { Self::Placed => "Placed", Self::Body(_) => "Body", Self::Animated => "Animated", Self::Mesh => "MeshActor" }
+        match self { Self::Placed => "Placed", Self::Body(_) => "Body", Self::Animated => "Animated", Self::Mesh => "MeshActor", Self::Formation => "Formation" }
     }
 }
 
@@ -503,10 +504,12 @@ impl Editor {
             if selected.geometry.is_none() && stage.in_use(row) {
                 if record.parts.get("Placed").is_some() { selected.geometry = Some(Geometry::Placed); }
                 else if record.parts.get("Animated").is_some() { selected.geometry = Some(Geometry::Animated); }
+                else if record.parts.get("Formation").is_some() { selected.geometry = Some(Geometry::Formation); }
                 else if record.parts.get("MeshActor").is_some() { selected.geometry = Some(Geometry::Mesh); }
             }
             let bounds = match selected.geometry {
                 Some(Geometry::Animated | Geometry::Mesh) => live.map_or(selected.bounds, |live| live.animation.bounds(id)),
+                Some(Geometry::Formation) => live.map_or(selected.bounds, |live| live.animation.formations.bounds(id)),
                 Some(Geometry::Placed) => scene.placed_bounds(id)?,
                 _ => None,
             };
@@ -578,11 +581,19 @@ impl Editor {
             None => None,
         };
         let reach = actor.map_or(body_distance, |hit| hit.distance_m);
+        let unit = if let Some(l) = live.filter(|l| l.animation.formations.any()) {
+            let f = &l.animation.formations;
+            f.units.pick(camera.pos, dir, reach, f.alpha)?
+                .and_then(|hit| Some((hit.distance_m, f.units.formation(hit.id)?)))
+        } else { None };
+        let reach = unit.map_or(reach, |(distance, _)| distance);
         // The composed voxel world also contains opaque terrain without an entity.
         let world = scene.pick_world(camera.pos.to_array(), dir.to_array(), reach)?;
         let found = match world {
             Some((_, Some(p))) => scene.placed_bounds(p.id)?.map(|b| (p.id, b, Geometry::Placed, None)),
             Some((_, None)) => None,
+            None if unit.is_some() => unit.and_then(|(_, id)| live?.animation.formations.bounds(id)
+                .map(|bounds| (id, bounds, Geometry::Formation, None))),
             None => match actor {
                 Some(hit) => live.and_then(|l| l.animation.bounds(hit.entity))
                     .map(|b| (hit.entity, b, if hit.voxel_part.is_some() { Geometry::Animated } else { Geometry::Mesh }, None)),
@@ -808,6 +819,56 @@ mod tests {
     use super::*;
     use std::path::Path;
     use voxel_scene::{Change, IdText, Overrides, Project, Registry, Target};
+
+    #[test]
+    fn unit_hit_selects_its_formation_and_follows_a_moved_copy() -> Result<()> {
+        use winit::keyboard::{KeyCode, ModifiersState};
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes/muster/muster.scene.ron");
+        let mut scene = Scene::read(&file, &Registry::core(), &Overrides::default())?;
+        let id = scene.id("lake.1").unwrap();
+        let mut live = crate::live::tests::for_scene(&scene, true);
+        live.animation.formations = crate::animation::Formations::new(scene.crowd()?);
+        let foot = live.animation.formations.units.world().read::<voxel_scene::crowd::Unit>()
+            .iter().next().unwrap().1.position();
+        let camera = Camera {
+            pos: foot + DVec3::new(0.0, 6., 0.),
+            yaw: 0., pitch: -1.565, fov_y: 50f32.to_radians(),
+        };
+        let shown = super::super::shown_area(960, 540, vk::Extent2D { width: 960, height: 540 });
+        live.edit_mode(true);
+        let mut editor = Editor::default();
+        editor.toggle(true);
+        editor.cursor = Some([480., 270.]);
+        editor.click(&scene, Some(&live), &camera, shown)?;
+        editor.refresh(&scene, Some(&live))?;
+        assert_eq!(editor.selected_id(), Some(id));
+        let original = live.animation.formations.bounds(id).unwrap();
+        assert_eq!(editor.selected.as_ref().unwrap().bounds, Some(original));
+        let ctrl = ModifiersState::CONTROL;
+        let mut step = |key, mods, respawn, editor: &mut Editor, live: &mut Live| -> Result<()> {
+            assert!(editor.key(&mut scene, key, mods)?, "ignored {key:?}");
+            let synced = live.animation.formations.units.try_sync_instances(&scene)?;
+            assert_ne!(synced, respawn);
+            if !synced {
+                live.animation.formations = crate::animation::Formations::new(scene.crowd()?);
+            }
+            editor.refresh(&scene, Some(live))?;
+            assert_eq!(live.animation.formations.bounds(id), Some(original));
+            Ok(())
+        };
+        step(KeyCode::KeyD, ctrl, true, &mut editor, &mut live)?;
+        let copy = editor.selected_id().unwrap();
+        assert_ne!(id, copy);
+        assert_eq!(live.animation.formations.units.len(), 32768 + 2048);
+        step(KeyCode::ArrowRight, ModifiersState::empty(), false, &mut editor, &mut live)?;
+        assert_ne!(live.animation.formations.bounds(copy), Some(original));
+        step(KeyCode::KeyZ, ctrl, false, &mut editor, &mut live)?;
+        assert_eq!(live.animation.formations.bounds(copy), Some(original));
+        step(KeyCode::KeyZ, ctrl, true, &mut editor, &mut live)?;
+        assert_eq!(editor.selected_id(), Some(id));
+        assert_eq!(live.animation.formations.bounds(copy), None);
+        Ok(())
+    }
 
     #[test]
     fn mesh_picking_follows_the_paused_pose_through_copy_move_and_undo() -> Result<()> {

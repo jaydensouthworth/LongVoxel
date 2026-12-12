@@ -673,6 +673,8 @@ impl App {
                     bodies.set_models(&live.render_models())?;
                     let meshes = &live.animation.meshes;
                     bodies.set_meshes(gpu, &meshes.assets().map(|a| a.geometry()).collect::<Vec<_>>(), meshes.joint_count())?;
+                    let units = &live.animation.formations.units;
+                    bodies.set_crowd(gpu, units.models(), units.len())?;
                     for (slot, shape) in live.broken_off() { bodies.set_dynamic(slot, shape.dims, &shape.mats)?; }
                 }
                 voxel_engine::gas::GasRenderer::new(gpu, renderer.gas_image(), renderer.set_layout(),
@@ -1231,6 +1233,10 @@ impl App {
             }
         }
         self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
+        if live.animation.formations.any() {
+            live.animation.collect_units(self.cam, [renderer.width, renderer.height])?;
+            self.swap.as_mut().unwrap().bodies.upload_crowd(renderer.next_parity(), &live.animation.formations.frame)?;
+        }
         let gas_view = voxel_engine::gas::GasView::of(&self.cam, eye, renderer.width as f32 / renderer.height as f32);
         let gas_parity = renderer.next_parity();
         // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
@@ -1852,6 +1858,15 @@ impl App {
                     let renderer = self.gpu.as_ref().zip(self.swap.as_mut().map(|s| &mut s.bodies));
                     live.refresh_actors(&self.scene, renderer)?;
                 }
+                if costs.contains(&voxel_scene::Cost::Rig)
+                    || ((costs.contains(&voxel_scene::Cost::Sim) || costs.contains(&voxel_scene::Cost::Reupload))
+                        && !live.animation.formations.units.try_sync_instances(&self.scene)?) {
+                    let units = self.scene.crowd()?;
+                    if let Some((gpu, swap)) = self.gpu.as_mut().zip(self.swap.as_mut()) {
+                        swap.bodies.set_crowd(gpu, units.models(), units.len())?;
+                    }
+                    live.animation.formations = crate::animation::Formations::new(units);
+                }
                 if costs.contains(&voxel_scene::Cost::Sim) {
                     live.sync_scene(&self.scene)?;
                 }
@@ -2442,6 +2457,7 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, el: &ActiveEventLoop) {
         if self.exit_requested {
+            if let Some(live) = &self.live { live.animation.formations.report(); }
             let n = self.dts.len();
             if n > 200 || self.bench_skip.is_some_and(|i| i < n) {
                 // Non-benchmark timed exits keep their original warmup.

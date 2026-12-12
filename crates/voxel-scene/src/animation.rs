@@ -205,15 +205,26 @@ impl Scene {
 
     fn compile_animations(&self, preview: bool) -> Result<Animations> {
         let stage = self.stage();
+        let mut actors = Vec::new();
+        for (row, entity) in stage.entities().iter().enumerate() {
+            if stage.in_use(row) {
+                if let Some(a) = stage.part::<Animated>(entity)? {
+                    actors.push((stage.id(row), stage.placed(row), a, stage.part(entity)?));
+                }
+            }
+        }
+        self.compile_actors(preview, actors)
+    }
+
+    fn compile_actors(
+        &self,
+        preview: bool,
+        actors: impl IntoIterator<Item = (Id, WorldTransform, Animated, Option<RootMotion>)>,
+    ) -> Result<Animations> {
+        let stage = self.stage();
         let mut out = Animations::default();
         let mut models = BTreeMap::new();
-        for (row, entity) in stage.entities().iter().enumerate() {
-            if !stage.in_use(row) {
-                continue;
-            }
-            let Some(a) = stage.part::<Animated>(entity)? else {
-                continue;
-            };
+        for (id, root, a, motion) in actors {
             let rig = if let Some(&idx) = out.rig_ids.get(&a.rig) {
                 idx
             } else {
@@ -361,11 +372,41 @@ impl Scene {
                 out.rig_ids.insert(a.rig.clone(), idx);
                 idx
             };
-            let actor = out.actor(stage.id(row), stage.placed(row), a, rig, stage.part(entity)?)?;
+            let actor = out.actor(id, root, a, rig, motion)?;
             ensure!(preview || actor.enabled, "animated voxel characters require unit scale");
             out.actors.push(actor);
         }
         Ok(out)
+    }
+
+    /// Sample a formation's shared rig through the regular animator. This
+    /// keeps pivots, grounding, key interpolation and imported grids identical.
+    pub(crate) fn crowd_model(&self, id: Id, rig: &str, clip: &str) -> Result<voxel_engine::crowd::Model> {
+        use voxel_engine::crowd::{Model, Pose, MAX_PARTS, SAMPLES};
+        let actor = Animated {
+            rig: rig.into(),
+            clip: clip.into(),
+            phase_s: 0.,
+            speed: 1.,
+            grounded: true,
+        };
+        let mut source = self.compile_actors(false, [(id, WorldTransform::default(), actor, None)])?;
+        let data = &source.rigs[0];
+        ensure!(data.bones.len() <= MAX_PARTS, "too many parts in formation rig {rig:?}");
+        let duration = data.clips[clip].duration;
+        source.actors[0].looping = Some(true);
+        let mut poses = Vec::with_capacity(SAMPLES * data.bones.len());
+        let mut pieces = Vec::new();
+        for sample in 0..SAMPLES {
+            source.pose(duration * sample as f64 / SAMPLES as f64, &mut pieces)?;
+            poses.extend(pieces.iter().map(|p| Pose {
+                rotation: p.rotation.as_quat(),
+                translation: (p.joint - p.rotation * p.pivot_m).as_vec3(),
+            }));
+        }
+        let models: Vec<_> = source.models().collect();
+        let parts: Vec<_> = pieces.iter().map(|p| models[p.model]).collect();
+        Model::bake(&parts, &poses)
     }
 }
 

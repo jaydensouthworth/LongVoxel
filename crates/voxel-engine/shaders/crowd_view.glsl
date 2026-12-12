@@ -1,0 +1,45 @@
+#include "frame.glsl"
+#include "body_depth.glsl"
+#include "crowd.glsl"
+
+layout(location=0) out vec3 relative;
+layout(location=1) out vec2 uv;
+layout(location=2) flat out uint imageOffset;
+#ifdef CROWD_SHADOW
+layout(location=3) flat out float floorY;
+#else
+#include "crowd_sun.glsl"
+layout(location=3) flat out uint style;
+layout(location=4) flat out vec2 heading;
+layout(location=5) flat out vec3 eye;
+#endif
+
+void main() {
+    Unit u = units[gl_InstanceIndex];
+    vec3 center = u.position + vec3(0,cp.centerY,0);
+#ifdef CROWD_SHADOW
+    vec3 toward = pc.sun.xyz;
+    floorY = u.position.y;
+#else
+    vec3 toward = normalize(-center);
+    style = u.style;
+    heading = u.heading;
+    eye = toward;
+#endif
+    vec3 right = vec3(toward.z, 0., -toward.x);
+    right = dot(right,right) < 1e-10 ? pc.right.xyz : normalize(right);
+    vec3 up = cross(toward,right);
+    imageOffset = viewOf(u,toward,right);
+    vec4 rect = viewRectangle(imageOffset);
+    uv = vec2(gl_VertexIndex&1, gl_VertexIndex>>1);
+    vec2 plane = rect.xy + rect.zw * (uv * 2. - 1.);
+    relative = center + right * plane.x + up * plane.y;
+#ifdef CROWD_SHADOW
+    // Project the posed silhouette down the sun direction. Test the
+    // actual terrain receiver in the fragment shader.
+    relative -= toward * ((relative.y - floorY) / max(0.05,toward.y));
+#else
+    visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY,0));
+#endif
+    gl_Position = projectPoint(relative);
+}

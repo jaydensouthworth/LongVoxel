@@ -29,6 +29,7 @@ pub struct HeadlessRenderer {
     /// The bodies to draw over the next frame (see `set_bodies`).
     body_list: Vec<BodyInstance>,
     mesh_frame_ready: bool,
+    crowd_frame_ready: bool,
     /// The frame with its effects drawn over it, when it had any (the
     /// renderer's own output is also its history, and must stay clean).
     present: Image,
@@ -188,6 +189,7 @@ impl HeadlessRenderer {
             sheet_material: 0,
             body_list: Vec::new(),
             mesh_frame_ready: false,
+            crowd_frame_ready: false,
             present,
             hud: None,
             overlaid: false,
@@ -245,8 +247,25 @@ impl HeadlessRenderer {
         Ok(())
     }
 
-    fn prepare_mesh_frame(&mut self) -> Result<()> {
+    /// Install the same shared crowd table as the viewer.
+    pub fn set_crowd(&mut self, gpu: &mut Gpu, models: &[crate::crowd::Model], units: usize) -> Result<()> {
+        self.bodies.set_crowd(gpu, models, units)?;
+        self.crowd_frame_ready = false;
+        Ok(())
+    }
+
+    /// Stage visible units for the next frame only.
+    pub fn set_crowd_frame(&mut self, frame: &crate::crowd::Frame) -> Result<()> {
+        self.bodies.upload_crowd(self.inner.next_parity(), frame)?;
+        self.crowd_frame_ready = true;
+        Ok(())
+    }
+
+    fn prepare_actor_frame(&mut self) -> Result<()> {
         let parity = self.inner.next_parity();
+        if !std::mem::take(&mut self.crowd_frame_ready) && self.bodies.has_crowd(parity) {
+            self.bodies.upload_crowd(parity, &crate::crowd::Frame::default())?;
+        }
         if !std::mem::take(&mut self.mesh_frame_ready) && self.bodies.has_meshes(parity) {
             self.bodies.upload_meshes(parity, &crate::mesh::Frame::default())?;
         }
@@ -296,7 +315,7 @@ impl HeadlessRenderer {
         // (what is laid over the tree from the eye is laid from the eye
         // the shaders have: `TraceRenderer::eye`)
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
-        self.prepare_mesh_frame()?;
+        self.prepare_actor_frame()?;
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let body_count = self.bodies.upload_for_scene(&self.inner, eye, &self.body_list);
@@ -356,7 +375,7 @@ impl HeadlessRenderer {
     ) -> Result<PassTimes> {
         self.inner.take_window(packets);
         let eye = self.inner.eye(&setup.camera, &[]).to_array();
-        self.prepare_mesh_frame()?;
+        self.prepare_actor_frame()?;
         let draws = self.draws(setup, eye)?;
         let (present, particles, frame) = (&self.present, &self.particles, self.frames);
         let body_count = self.bodies.upload_for_scene(&self.inner, eye, &self.body_list);

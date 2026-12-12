@@ -3634,6 +3634,7 @@ fn main() -> Result<()> {
 
     let animations = scene.animations()?;
     let meshes = scene.meshes()?;
+    let formations = animation::Formations::new(scene.crowd()?);
     let (event_loop, mut gpu) = match early_gpu { Some(device) => device, None => start_gpu()? };
     let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget(&gpu), adapt)
         .context("initial world allocation at the requested render resolution and quality")?;
@@ -3707,6 +3708,7 @@ fn main() -> Result<()> {
         );
         live.animation.actors = animations;
         live.animation.meshes = meshes;
+        live.animation.formations = formations;
         live.animation.time_override = args.animation_time;
         if args.no_sim {
         } else if !scene.simulates() {
@@ -3780,6 +3782,7 @@ fn main() -> Result<()> {
     let mut live = Live::new(streamer, live::Options { streaming, seen: !no_seen, quiet_settle: false });
     live.animation.actors = animations;
     live.animation.meshes = meshes;
+    live.animation.formations = formations;
     live.animation.time_override = args.animation_time;
 
     let mut renderer = HeadlessRenderer::for_world(&mut gpu, args.width, args.height, &gpu_world)?;
@@ -3881,6 +3884,8 @@ fn main() -> Result<()> {
     let run_simulation = requested_sim || (!args.no_sim && !args.emitter_test && scene.has_sim_entities());
     let triangles = &live.animation.meshes;
     renderer.set_meshes(&mut gpu, &triangles.assets().map(|a| a.geometry()).collect::<Vec<_>>(), triangles.joint_count())?;
+    let units = &live.animation.formations.units;
+    renderer.set_crowd(&mut gpu, units.models(), units.len())?;
     if !run_simulation && !live.animation.actors.actors.is_empty() {
         renderer.set_body_models(&live.render_models())?;
     }
@@ -4170,9 +4175,13 @@ fn main() -> Result<()> {
             }
         }
         let setup = setup_for(camera, live.streamer());
-        if live.simulated() || !live.animation.actors.actors.is_empty() || !live.animation.meshes.actors().is_empty() {
+        if live.simulated() || !live.animation.actors.actors.is_empty() || !live.animation.meshes.actors().is_empty() || live.animation.formations.any() {
             renderer.set_bodies(live.render_bodies(camera.pos, setup.time_s)?.to_vec());
             renderer.set_mesh_frame(live.animation.poses.frame())?;
+            if live.animation.formations.any() {
+                live.animation.collect_units(camera, [renderer.inner.width, renderer.inner.height])?;
+                renderer.set_crowd_frame(&live.animation.formations.frame)?;
+            }
         }
         if live.simulated() {
             // (diagnostic: with LV_NO_GAS_DRAW there are none in the list)
@@ -4844,6 +4853,7 @@ fn main() -> Result<()> {
     }
     // (the streamer goes before the world it was building; with it, the
     // simulation, if there was one)
+    live.animation.formations.report();
     drop(live);
     renderer.destroy(&mut gpu);
     gpu_world.destroy(&mut gpu);

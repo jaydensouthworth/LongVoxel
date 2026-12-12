@@ -1,0 +1,76 @@
+// Keep the same patrols and rigs. Double each company's file count,
+// widen the parade ground and frame all 65,536 walkers.
+(
+    format: 1, name: "muster64", role: Scene,
+    layers: [File("../muster/muster.scene.ron")],
+    over: (entities: {
+        "view": (parts: {
+            "Transform": (at: (300, 408, 512)),
+            "viewer:flight": (speed_m_s: 0.0, over_ground_m: 400.0, weave_rad: 0.06),
+        }),
+        "lake.1": (parts: {
+            "Transform": (at: (354, 8, 287)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "lake.2": (parts: {
+            "Transform": (at: (354, 8, 437)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "lake.3": (parts: {
+            "Transform": (at: (354, 8, 587)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "lake.4": (parts: {
+            "Transform": (at: (354, 8, 737)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "indigo.1": (parts: {
+            "Transform": (at: (448, 8, 287)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "indigo.2": (parts: {
+            "Transform": (at: (448, 8, 437)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "indigo.3": (parts: {
+            "Transform": (at: (448, 8, 587)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "indigo.4": (parts: {
+            "Transform": (at: (448, 8, 737)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "red.1": (parts: {
+            "Transform": (at: (576, 8, 287)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "red.2": (parts: {
+            "Transform": (at: (576, 8, 437)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "red.3": (parts: {
+            "Transform": (at: (576, 8, 587)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "red.4": (parts: {
+            "Transform": (at: (576, 8, 737)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "ochre.1": (parts: {
+            "Transform": (at: (670, 8, 287)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "ochre.2": (parts: {
+            "Transform": (at: (670, 8, 437)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "ochre.3": (parts: {
+            "Transform": (at: (670, 8, 587)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+        "ochre.4": (parts: {
+            "Transform": (at: (670, 8, 737)),
+            "Formation": (size: (32, 128), spacing_m: (2.3, 1.1)),
+        }),
+    }),
+)

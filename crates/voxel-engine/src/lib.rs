@@ -2,6 +2,7 @@ pub mod atmosphere;
 pub mod bodies;
 pub mod cache;
 pub mod corner;
+pub mod crowd;
 pub mod edit;
 pub mod effects;
 pub mod gas;
@@ -61,6 +62,12 @@ pub mod shaders {
     pub const RESOLVE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/resolve.comp.spv"));
     pub const BODY_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bodylight.comp.spv"));
+    pub const CROWD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd.vert.spv"));
+    pub const CROWD_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd.frag.spv"));
+    pub const CROWD_FAR_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far.vert.spv"));
+    pub const CROWD_FAR_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far.frag.spv"));
+    pub const CROWD_GROUND_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_ground.vert.spv"));
+    pub const CROWD_GROUND_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_ground.frag.spv"));
     pub const MESH_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.vert.spv"));
     pub const MESH_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh.frag.spv"));
     pub const MESH_GROUND_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_ground.vert.spv"));

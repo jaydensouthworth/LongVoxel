@@ -552,6 +552,8 @@ impl Editor {
             Some(super::Geometry::Placed)
         } else if stage.in_use(row) && rec.parts.get("Animated").is_some() {
             Some(super::Geometry::Animated)
+        } else if stage.in_use(row) && rec.parts.get("Formation").is_some() {
+            Some(super::Geometry::Formation)
         } else {
             (stage.in_use(row) && rec.parts.get("MeshActor").is_some()).then_some(super::Geometry::Mesh)
         };
@@ -561,6 +563,7 @@ impl Editor {
             text: rec.id.0.clone(),
             bounds: match geometry {
                 Some(super::Geometry::Animated | super::Geometry::Mesh) => live.and_then(|l| l.animation.bounds(id)),
+                Some(super::Geometry::Formation) => live.and_then(|l| l.animation.formations.bounds(id)),
                 _ => body.map(|(_, b, _)| b).or(bounds),
             },
             geometry,
@@ -570,7 +573,7 @@ impl Editor {
         // published. An animated selection still belongs to the viewport
         // during that gap. Opening the inspector would eat movement keys.
         let awaiting_pose = live.is_none() && matches!(
-            selected.geometry, Some(super::Geometry::Animated | super::Geometry::Mesh));
+            selected.geometry, Some(super::Geometry::Animated | super::Geometry::Mesh | super::Geometry::Formation));
         let component_view = selected.bounds.is_none() && !awaiting_pose;
         self.selected = Some(selected);
         self.close_browser();

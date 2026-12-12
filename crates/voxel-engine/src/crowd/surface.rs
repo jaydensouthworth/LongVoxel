@@ -1,0 +1,156 @@
+//! Merge coplanar exposed faces of one material into rectangles.
+//! Each vertex keeps the joint index. All instances share these buffers.
+use super::Vertex;
+use anyhow::{ensure, Result};
+use glam::Vec3;
+
+pub(super) fn extract(
+    part: u32,
+    dims: [u32; 3],
+    cells: &[u8],
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) -> Result<()> {
+    let dim = dims.map(|d| d as usize);
+    let volume = dim.iter().try_fold(1usize, |n, &size| n.checked_mul(size));
+    ensure!(
+        !dim.contains(&0) && volume == Some(cells.len()),
+        "invalid crowd piece grid"
+    );
+    let stride = [1, dim[0], dim[0] * dim[1]];
+    let mut mask = Vec::new();
+    for a in 0..3 {
+        let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+        let (width, height) = (dim[u], dim[v]);
+        mask.resize(width * height, 0u16);
+        for plane in 0..=dim[a] {
+            for row in 0..height {
+                let mut at = row * stride[v];
+                for cell in &mut mask[row * width..(row + 1) * width] {
+                    let left = if plane > 0 {
+                        cells[at + (plane - 1) * stride[a]]
+                    } else {
+                        0
+                    };
+                    let right = if plane < dim[a] {
+                        cells[at + plane * stride[a]]
+                    } else {
+                        0
+                    };
+                    *cell = match (left, right) {
+                        (0, r) => u16::from(r),
+                        (l, 0) => u16::from(l) | 256,
+                        _ => 0,
+                    };
+                    at += stride[u];
+                }
+            }
+            for y in 0..height {
+                let mut x = 0;
+                while x < width {
+                    let start = y * width + x;
+                    let face = mask[start];
+                    if face == 0 {
+                        x += 1;
+                        continue;
+                    }
+                    let mut w = 1;
+                    while x + w < width && mask[start + w] == face {
+                        w += 1;
+                    }
+                    let mut h = 1;
+                    while y + h < height {
+                        let s = start + h * width;
+                        if mask[s..s + w].iter().any(|&k| k != face) {
+                            break;
+                        }
+                        h += 1;
+                    }
+                    ensure!(
+                        vertices.len() < 4 * 65_536,
+                        "crowd model exceeds 65,536 surface rectangles"
+                    );
+                    for line in 0..h {
+                        let s = start + line * width;
+                        mask[s..s + w].fill(0);
+                    }
+                    let mut corner = Vec3::ZERO;
+                    corner[a] = plane as f32;
+                    corner[u] = x as f32;
+                    corner[v] = y as f32;
+                    let mut du = Vec3::ZERO;
+                    let mut dv = Vec3::ZERO;
+                    du[u] = w as f32;
+                    dv[v] = h as f32;
+                    if face & 256 == 0 {
+                        std::mem::swap(&mut du, &mut dv);
+                    }
+                    let base = vertices.len() as u32;
+                    for point in [corner, corner + du, corner + du + dv, corner + dv] {
+                        vertices.push(Vertex {
+                            position: (point * crate::VOXEL_SIZE_M as f32).to_array(),
+                            face: u32::from(face) | (a as u32) << 9 | part << 16,
+                        });
+                    }
+                    indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+                    x += w;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn box_has_six_faces_with_correct_winding() -> Result<()> {
+        let (mut vertices, mut indices) = (vec![], vec![]);
+        extract(31, [3, 7, 4], &[9; 84], &mut vertices, &mut indices)?;
+        assert_eq!((vertices.len(), indices.len()), (24, 36));
+        for face in vertices.chunks_exact(4) {
+            let id = face[0].face;
+            assert_eq!(id >> 16, 31);
+            assert_eq!(id & 255, 9);
+            let p = |i: usize| Vec3::from(face[i].position);
+            let n = (p(1) - p(0)).cross(p(2) - p(0)).normalize();
+            let axis = ((id >> 9) & 3) as usize;
+            assert!((n[axis] - if id & 256 == 0 { -1. } else { 1. }).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_exposed_voxel_face_contributes_once_even_across_holes() -> Result<()> {
+        let input = [1, 2, 1, 3, 0, 2, 0, 3, 0, 0, 0, 2, 1, 1, 1, 0, 2, 2];
+        let mut sum = [0; 4];
+        for (i, &mat) in input.iter().enumerate() {
+            if mat == 0 {
+                continue;
+            }
+            for (stride, d) in [(1, 3), (3, 3), (9, 2)] {
+                let coord = (i / stride) % d;
+                if coord == 0 || input[i - stride] == 0 {
+                    sum[mat as usize] += 1;
+                }
+                if coord + 1 == d || input[i + stride] == 0 {
+                    sum[mat as usize] += 1;
+                }
+            }
+        }
+        let mut faces = Vec::new();
+        extract(0, [3, 3, 2], &input, &mut faces, &mut vec![])?;
+        for f in faces.chunks_exact(4) {
+            let edge = |i: usize| {
+                (Vec3::from(f[i].position) - Vec3::from(f[0].position)).length()
+                    / crate::VOXEL_SIZE_M as f32
+            };
+            sum[(f[0].face & 255) as usize] -= (edge(1) * edge(3)).round() as i32;
+        }
+        assert_eq!(sum, [0; 4]);
+        assert!(extract(0, [u32::MAX; 3], &input, &mut vec![], &mut vec![]).is_err());
+        Ok(())
+    }
+}

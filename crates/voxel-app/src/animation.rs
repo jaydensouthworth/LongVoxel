@@ -1,4 +1,6 @@
 //! Put animated voxel parts in the same draw list as simulated bodies.
+mod formations;
+pub use formations::Formations;
 use anyhow::Result;
 use glam::DVec3;
 use voxel_engine::bodies::{BodyInstance, MAX_BODIES, PREFAB_BASE};
@@ -10,6 +12,7 @@ use voxel_scene::{Bounds, Id, Scene};
 pub struct AnimatedDraw {
     pub actors: Animations,
     pub meshes: Meshes,
+    pub formations: Formations,
     pub poses: Poses,
     pub time_override: Option<f64>,
     // After submission these are exactly the limbs admitted to the draw list.
@@ -93,6 +96,10 @@ impl AnimatedDraw {
         }
     }
 
+    pub fn collect_units(&mut self, camera: voxel_engine::types::Camera, size: [u32; 2]) -> Result<()> {
+        self.formations.sample(camera, size, self.time_override.unwrap_or(self.played_seconds))
+    }
+
     pub fn bodies<'a>(
         &'a mut self,
         physics: &'a [BodyInstance],
@@ -101,7 +108,7 @@ impl AnimatedDraw {
         seconds: f64,
     ) -> Result<&'a [BodyInstance]> {
         let added = self.actors.models().count();
-        if self.actors.actors.is_empty() && added == 0 && self.meshes.actors().is_empty() {
+        if self.actors.actors.is_empty() && added == 0 && self.meshes.actors().is_empty() && !self.formations.any() {
             self.pieces.clear();
             self.poses.clear();
             return Ok(physics);

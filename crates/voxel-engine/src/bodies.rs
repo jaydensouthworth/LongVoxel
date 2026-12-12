@@ -14,6 +14,7 @@
 //! those that have moved, and for the rest in turn.
 
 mod bounds;
+mod formations;
 mod mesh;
 mod order;
 
@@ -110,6 +111,7 @@ pub const PREFAB_BASE: u32 = 0x8000;
 pub struct BodyRenderer {
     format: vk::Format,
     meshes: Option<mesh::MeshDraw>,
+    crowd: Option<formations::CrowdDraw>,
     layout: vk::PipelineLayout,
     pipeline: LightingPipelines,
     set_layout: vk::DescriptorSetLayout,
@@ -203,7 +205,7 @@ impl LightingPipelines {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground }
+enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, Distant, Footprint }
 
 impl BodyRenderer {
     fn compute(gpu: &Gpu, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
@@ -241,6 +243,9 @@ impl BodyRenderer {
             Program::MeshEarly => (shaders::MESH_VERT, shaders::MESH_EARLY_FRAG),
             Program::MeshReceiver if queries => (voxel_vert, shaders::BODY_QUERY_FRAG),
             Program::Mesh | Program::MeshSun => (shaders::MESH_VERT, shaders::MESH_FRAG),
+            Program::Crowd => (shaders::CROWD_VERT, shaders::CROWD_FRAG),
+            Program::Distant => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_FRAG),
+            Program::Footprint => (shaders::CROWD_GROUND_VERT, shaders::CROWD_GROUND_FRAG),
             Program::Ground => (shaders::MESH_GROUND_VERT, shaders::MESH_GROUND_FRAG),
             Program::MeshReceiver => (voxel_vert, shaders::BODY_MESH_FRAG),
             Program::Voxels => (voxel_vert, shaders::BODY_FRAG),
@@ -251,16 +256,27 @@ impl BodyRenderer {
             let bindings = [vk::VertexInputBindingDescription::default()
                 .stride(size_of::<crate::mesh::Vertex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
             let attributes = mesh::attributes();
+            let crowd_binding = [vk::VertexInputBindingDescription::default()
+                .stride(size_of::<crate::crowd::Vertex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
+            let crowd_attributes = [
+                vk::VertexInputAttributeDescription::default().format(vk::Format::R32G32B32_SFLOAT),
+                vk::VertexInputAttributeDescription::default().location(1).format(vk::Format::R32_UINT).offset(12),
+            ];
             let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             if triangles {
                 vertex_input = vertex_input.vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
+            } else if program == Program::Crowd {
+                vertex_input = vertex_input.vertex_binding_descriptions(&crowd_binding).vertex_attribute_descriptions(&crowd_attributes);
             }
-            let assembly =
-                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+            let topology = if matches!(program, Program::Distant | Program::Footprint) {
+                vk::PrimitiveTopology::TRIANGLE_STRIP
+            } else { vk::PrimitiveTopology::TRIANGLE_LIST };
+            let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
             let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
+                .cull_mode(if program == Program::Crowd { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
+                .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let multisample =
                 vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
@@ -308,6 +324,12 @@ impl BodyRenderer {
         let next = Self::draw_pipeline(gpu, self.layout, format, self.depth.format, Program::Voxels)?;
         if let Some(mesh) = &mut self.meshes {
             if let Err(error) = mesh.set_format(gpu, self.layout, format, self.depth.format) {
+                next.destroy(&gpu.device);
+                return Err(error);
+            }
+        }
+        if let Some(draw) = &mut self.crowd {
+            if let Err(error) = draw.set_format(gpu, self.layout, format, self.depth.format) {
                 next.destroy(&gpu.device);
                 return Err(error);
             }
@@ -422,6 +444,7 @@ impl BodyRenderer {
             Ok(Self {
                 format,
                 meshes: None,
+                crowd: None,
                 bounds: bounds::Bounds::default(),
                 bounds_buffer,
                 bounds_count: [0; 2],
@@ -778,7 +801,7 @@ impl BodyRenderer {
         area: vk::Rect2D,
         count: u32,
     ) -> bool {
-        if count == 0 && !self.has_meshes(parity) {
+        if count == 0 && !self.has_meshes(parity) && !self.has_crowd(parity) {
             return false;
         }
         if count != 0 {
@@ -810,7 +833,7 @@ impl BodyRenderer {
     ) -> bool {
         let fits = area.offset.x as u32 + area.extent.width <= self.depth.width
             && area.offset.y as u32 + area.extent.height <= self.depth.height;
-        if (count == 0 && !self.has_meshes(parity)) || !fits {
+        if (count == 0 && !self.has_meshes(parity) && !self.has_crowd(parity)) || !fits {
             return false;
         }
         let first = parity * MAX_BODIES;
@@ -892,6 +915,10 @@ impl BodyRenderer {
                 area.offset.x as f32,
                 area.offset.y as f32,
             ];
+            if let Some(draw) = self.crowd.as_ref().filter(|c| c.visible(parity)) {
+                draw.record(d, cb, self, parity, pass);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 1, &[self.set], &[]);
+            }
             if let Some(draw) = mesh {
                 draw.ground(d, cb, self.layout, parity, pass, self.sun_up[parity]);
             }
@@ -935,6 +962,7 @@ impl BodyRenderer {
 
     pub fn destroy(self, gpu: &mut Gpu) {
         if let Some(meshes) = self.meshes { meshes.destroy(gpu); }
+        if let Some(crowd) = self.crowd { crowd.destroy(gpu); }
         unsafe {
             self.pipeline.destroy(&gpu.device);
             gpu.device.destroy_pipeline(self.light_pipeline, None);

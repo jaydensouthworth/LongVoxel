@@ -1,6 +1,7 @@
 //! Authoring data lives next to a revision, never on the runtime read path.
 use super::{obj, Source};
 use crate::animation::{Animated, Rig};
+use crate::crowd::Formation;
 use crate::kinds::{LayerDef, LayerIs, ModelDef, ModelRef, Placed, PlacementBy};
 use crate::{hand, key::KeyHasher, Id, Project, Scene};
 use anyhow::{ensure, Context, Result};
@@ -255,9 +256,12 @@ impl Scene {
                 users.placements.push(stage.id(row));
             }
             if !users.rigs.is_empty()
-                && stage
+                && (stage
                     .part::<Animated>(record)?
                     .is_some_and(|a| users.rigs.contains(&a.rig))
+                    || stage
+                        .part::<Formation>(record)?
+                        .is_some_and(|a| users.rigs.contains(&a.rig)))
             {
                 users.actors.push(stage.id(row));
             }
