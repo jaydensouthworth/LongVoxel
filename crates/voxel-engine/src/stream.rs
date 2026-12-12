@@ -906,6 +906,22 @@ pub struct StreamStats {
     pub shift_bytes: AtomicU64,
 }
 
+// A draw frame hands coarse cells to the planner every fourth frame.
+// Swap the backing storage back on the next handoff. Dropping it in
+// the planner and growing it from scratch on the drawing thread meant
+// regular multi-megabyte allocations during fast changes of view.
+const SEEN_BACKLOG: usize = 1 << 19;
+type SeenCells = (Vec<[u32; 2]>, Vec<(usize, [[i64; 3]; 2])>);
+
+fn empty_seen() -> SeenCells {
+    // Commit the pages during world setup. A reserve alone leaves their
+    // first write (and any wait for the process memory map) to the draw.
+    let mut cells = vec![[1; 2]; SEEN_BACKLOG + crate::renderer::SEEN_SLOTS];
+    std::hint::black_box(cells.as_slice());
+    cells.clear();
+    (cells, Vec::with_capacity(64))
+}
+
 struct Shared {
     nodes: RwLock<Vec<GpuNode>>,
     camera: Mutex<Option<[f64; 3]>>,
@@ -919,7 +935,7 @@ struct Shared {
     /// `Streamer::set_seen`), as the renderer packs them - and, for
     /// each lot of them, from which cell on it is and the corners the
     /// trees were drawn at when rays met them.
-    seen: Mutex<(Vec<[u32; 2]>, Vec<(usize, [[i64; 3]; 2])>)>,
+    seen: Mutex<SeenCells>,
     /// Boxes of a tree's voxels whose content has changed since the
     /// worker last looked (`Streamer::rebuild`): the tree, both corners
     /// - as they were said, in the world's coordinates: the worker turns
@@ -1018,7 +1034,7 @@ impl Streamer {
             motion: Mutex::new(Motion::default()),
             submerged: AtomicBool::new(false),
             view: Mutex::new(None),
-            seen: Mutex::new((Vec::new(), Vec::new())),
+            seen: Mutex::new(empty_seen()),
             edits: Mutex::new(Vec::new()),
             corners: built_at.iter().map(|c| c.map(AtomicI64::new)).collect(),
             shifts: Mutex::new(VecDeque::new()),
@@ -1067,6 +1083,7 @@ impl Streamer {
             recheck_moved: Vec::new(),
             last_cam: init.built_for,
             seen_out_of_space: 0,
+            seen_spare: empty_seen(),
             seen: Arc::new([KeySet::default(), KeySet::default()]),
             rebuild: Vec::new(),
             shortlist: Vec::new(),
@@ -1162,7 +1179,7 @@ impl Streamer {
         let mut seen = self.shared.seen.lock().unwrap();
         // (a pass of the worker takes them; if it is long in coming, the
         // oldest are of no more use)
-        if seen.0.len() > 1 << 19 {
+        if seen.0.len() > SEEN_BACKLOG {
             seen.0.clear();
             seen.1.clear();
         }
@@ -2137,6 +2154,7 @@ struct Worker {
     /// What rays met too coarse, as of the last two times the renderer
     /// said (`Streamer::set_seen`).
     seen: Arc<[KeySet; 2]>,
+    seen_spare: SeenCells,
     /// Node indices of the shared prefab subtrees: an interior node whose
     /// children lie in here is a link, and neither it nor anything below
     /// it is ever refined, coarsened, edited or freed.
@@ -3807,15 +3825,18 @@ impl Worker {
         let view = *shared.view.lock().unwrap();
         // what rays have met too coarse since the last pass
         {
-            let (fresh, lots) = std::mem::take(&mut *shared.seen.lock().unwrap());
+            self.seen_spare.0.clear();
+            self.seen_spare.1.clear();
+            std::mem::swap(&mut *shared.seen.lock().unwrap(), &mut self.seen_spare);
+            let (fresh, lots) = &self.seen_spare;
             if !fresh.is_empty() {
                 let mut now = KeySet::default();
-                let mut lots = lots.into_iter().peekable();
+                let mut lots = lots.iter().copied().peekable();
                 // (how far each tree's window has moved since the frame
                 // the cells in hand were met in: they are cells of the
                 // tree as it was drawn)
                 let mut since = [[0i64; 3]; 2];
-                for (i, [w0, w1]) in fresh.into_iter().enumerate() {
+                for (i, &[w0, w1]) in fresh.iter().enumerate() {
                     while let Some((_, drawn_at)) = lots.next_if(|lot| lot.0 <= i) {
                         for (t, c) in self.corners.iter().take(2).enumerate() {
                             since[t] = [0, 1, 2].map(|a| drawn_at[t][a] - c[a]);

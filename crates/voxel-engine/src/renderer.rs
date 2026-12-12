@@ -56,7 +56,7 @@ const PYR_LEVELS: u32 = 8;
 /// take it in turns, an eighth of them at a time (raystart.glsl).
 const REST_WARMUP: u32 = 18;
 /// Slots of the table of cells seen too coarse (SEEN_SLOTS in trace.comp).
-const SEEN_SLOTS: usize = 1 << 15;
+pub(crate) const SEEN_SLOTS: usize = 1 << 15;
 /// Most pixels that can be traced out of turn in one frame (HOLE_CAP in
 /// frame.glsl).
 const HOLE_CAP: u32 = 1 << 18;
