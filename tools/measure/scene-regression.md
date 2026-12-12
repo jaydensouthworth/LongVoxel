@@ -98,3 +98,19 @@ streaming comparisons. The binary matched all 34 shader modules.
 | Flight | 0.0464 | 0.0412% |
 | Yard | 0.2324 | 0.0073% |
 | Yard with bodies | 0.1899 | 0.0087% |
+
+## Repeat after repeated placements and live reimport
+
+Build `df66c12` completed all nine sections. There were 568 passing tests
+and 59 opt-in tests skipped. The reference was `664e154`. Excluding the
+test counts, the text matched exactly. In particular, the regenerated
+near and far trees kept their hashes, and both streaming moves matched
+a fresh build. The release matched all 34 shader modules.
+
+| View | Mean maximum channel difference, out of 255 | Pixels beyond 8 |
+| --- | ---: | ---: |
+| Alpine, effects off | 0.0369 | 0.0281% |
+| Alpine, all effects | 0.0236 | 0.0021% |
+| Flight | 0.0470 | 0.0439% |
+| Yard | 0.2327 | 0.0093% |
+| Yard with bodies | 0.1907 | 0.0078% |
