@@ -30,7 +30,7 @@ fn numbers<const N: usize>(arg: &str) -> Result<[i64; N]> {
 impl Editor {
     pub(super) fn run_region(&mut self, scene: &mut Scene, op: Op) -> Result<Request> {
         self.studio.state.timeline = None;
-        self.studio.state.prefab = None;
+        self.studio.state.detail = None;
         self.focus_dock(Focus::Viewport);
         match op {
             Op::Coordinates => {
@@ -55,7 +55,7 @@ impl Editor {
         arg: &str,
     ) -> Result<Request> {
         self.studio.state.timeline = None;
-        self.studio.state.prefab = None;
+        self.studio.state.detail = None;
         self.focus_dock(Focus::Viewport);
         match head {
             "region" | "yank" | "cut" => {

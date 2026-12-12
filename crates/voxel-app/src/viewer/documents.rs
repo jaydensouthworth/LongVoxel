@@ -127,6 +127,7 @@ impl Layers {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Action {
     Open(String),
+    Locate { scene: String, entity: String },
     Create { recipe: String, name: String },
     SaveAs(String),
     Variant(String),
@@ -146,10 +147,11 @@ pub(super) struct Load {
     project: Project,
     source: Source,
     no_far: bool,
+    locate: Option<String>,
 }
 
 impl Load {
-    pub fn open(self) -> Result<(Scene, PathBuf)> {
+    pub fn open(self) -> Result<(Scene, PathBuf, Option<String>)> {
         let file = match self.source {
             Source::File(file) => file,
             Source::Create(recipe, name) => {
@@ -160,7 +162,7 @@ impl Load {
             }
             Source::Copy(copy) => copy.run()?,
         };
-        let scene = Scene::read(
+        let mut scene = Scene::read(
             &file,
             &self.registry,
             &Overrides {
@@ -169,7 +171,17 @@ impl Load {
             },
         )
         .with_context(|| format!("Opening {}", file.display()))?;
-        Ok((scene, self.project.cache_dir))
+        if let Some(id) = &self.locate {
+            if scene.id(id).is_none() {
+                let place = scene
+                    .place_for_entity(id)
+                    .map(|p| p.head.name.clone())
+                    .with_context(|| format!("{id} is no longer in {}", file.display()))?;
+                scene.set_resident(&place, true)?;
+                anyhow::ensure!(scene.id(id).is_some(), "{id} is no longer in {place}");
+            }
+        }
+        Ok((scene, self.project.cache_dir, self.locate))
     }
 }
 
@@ -184,6 +196,10 @@ impl App {
             "Editor is busy"
         );
         let project = Project::find(self.scene.root_file())?;
+        let (request, locate) = match request {
+            Action::Locate { scene, entity } => (Action::Open(scene), Some(entity)),
+            req => (req, None),
+        };
         let source = match request {
             Action::Open(name) => Source::File(
                 project
@@ -198,13 +214,14 @@ impl App {
                 self.editor.check_routes("Save As")?;
                 Source::Copy(self.scene.plan_save_as(&name)?)
             }
-            Action::Quit => unreachable!(),
+            Action::Quit | Action::Locate { .. } => unreachable!(),
         };
         let work = Load {
             registry: self.scene.registry().clone(),
             project,
             source,
             no_far: self.cfg.no_far,
+            locate,
         };
         self.end_navigation(None);
         self.reset_play_input();
@@ -216,6 +233,7 @@ impl App {
     pub(super) fn publish_document(
         &mut self,
         mut scene: Scene,
+        locate: Option<String>,
         live: Live,
         info: WorldInfo,
         prefabs: Option<Arc<PrefabTable>>,
@@ -241,7 +259,23 @@ impl App {
             .transpose()?
             .flatten()
             .unwrap_or_default();
-        let mut editor = self.editor.for_document(&scene, &live)?;
+        let mut editor = self.editor.for_document(&scene, &live, locate.as_deref())?;
+        let mut preview_cam = cam;
+        if locate.is_some() {
+            let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
+            let extent = self
+                .swap
+                .as_ref()
+                .context("missing swapchain")?
+                .surface
+                .extent;
+            editor.layout_docks(extent, scale);
+            editor.update_scale(scale);
+            let shown = editor.viewport(self.cfg.width, self.cfg.height, extent);
+            if let Some(eye) = editor.frame_selection(&cam, shown) {
+                preview_cam.pos = eye;
+            }
+        }
         let gpu = self.gpu.as_mut().context("missing GPU")?;
         let swap = self.swap.as_mut().context("missing swapchain")?;
         let Some(rebuild::Pending::Starting { world, .. }) = self.rebuild.as_deref_mut() else {
@@ -312,10 +346,13 @@ impl App {
         self.emitter_ids = scene.emitters().to_vec();
         self.effects_version = scene.effects_version();
         self.marker_sounds = voxel_scene::audio::MarkerSounds::new(4096);
-        self.cam = cam;
+        self.cam = preview_cam;
         self.last_frame = Instant::now();
         self.speed = 40.;
-        editor.status(Some(format!("Opened {}", scene.name())));
+        editor.status(Some(match locate {
+            Some(id) => format!("Opened {} / {id}", scene.name()),
+            None => format!("Opened {}", scene.name()),
+        }));
         self.formation_preview.cancel();
         self.editor.adopt_document(gpu, editor);
         scene.drain();

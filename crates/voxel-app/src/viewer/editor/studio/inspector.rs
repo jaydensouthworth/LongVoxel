@@ -743,7 +743,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         );
         let color = if hot {
             WHITE
-        } else if state.prefab.is_some() {
+        } else if state.prefab().is_some() {
             ACCENT
         } else {
             BLUE

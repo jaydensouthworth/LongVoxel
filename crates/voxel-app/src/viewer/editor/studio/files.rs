@@ -371,6 +371,7 @@ impl Picker {
                 .to_string_lossy();
             let next = match task {
                 Document::Open(name) => format!("open {name}"),
+                Document::Locate { scene, entity } => format!("open {scene} / {entity}"),
                 Document::Reload => "reload this scene".into(),
                 Document::Create { name, .. } => format!("create {name}"),
                 Document::Variant(name) => format!("create variant {name}"),

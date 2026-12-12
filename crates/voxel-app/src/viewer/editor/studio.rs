@@ -22,6 +22,7 @@ mod motions;
 mod patrol;
 mod place;
 mod prefab;
+mod references;
 mod region;
 mod source;
 mod thumbnail;
@@ -60,6 +61,7 @@ enum Focus {
 enum Prompt {
     Tree,
     Assets,
+    References,
     Command,
     Value(usize),
     Parameter(usize),
@@ -92,6 +94,7 @@ enum Action {
     Material(material::Control),
     Placement(place::Control),
     Prefab(prefab::Control),
+    References(references::Control),
     Patrol(patrol::Control),
     Timeline(timeline::Control),
     Property(controls::Control),
@@ -171,7 +174,7 @@ struct State {
     audition: voxel_audio::Audition,
     listening: Option<String>,
     timeline: Option<timeline::Panel>,
-    prefab: Option<prefab::Panel>,
+    detail: Option<Detail>,
     route: Option<patrol::Route>,
     files: Option<files::Picker>,
     menu: Option<menu::Menu>,
@@ -197,7 +200,43 @@ struct State {
     camera: Option<voxel_engine::types::Camera>,
 }
 
+/// The lower dock shares one slot for contextual lists. Opening a
+/// different one drops any worker belonging to the previous tool.
+enum Detail {
+    Prefab(Box<prefab::Panel>),
+    References(Box<references::Panel>),
+}
+impl Detail {
+    fn scroll(&mut self, lines: isize) {
+        match self {
+            Self::Prefab(p) => p.scroll(lines),
+            Self::References(p) => p.scroll(lines),
+        }
+    }
+
+    fn draw(&self, ui: &mut draw::Ui, state: &State, scene: &Scene) {
+        match self {
+            Self::Prefab(p) => p.draw(ui, state, scene),
+            Self::References(p) => p.draw(ui, state, scene),
+        }
+    }
+}
+
 impl State {
+    fn prefab(&self) -> Option<&prefab::Panel> {
+        match &self.detail {
+            Some(Detail::Prefab(p)) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn prefab_mut(&mut self) -> Option<&mut prefab::Panel> {
+        match &mut self.detail {
+            Some(Detail::Prefab(p)) => Some(p),
+            _ => None,
+        }
+    }
+
     fn rate(&self) -> TraceRate {
         self.quality.unwrap_or(TraceRate::Quarter)
     }
@@ -217,9 +256,15 @@ impl State {
         let l = self.layout;
         let s = l.scale as f32;
         self.tree.update(scene, selected, l.tree.h as f32 / s);
-        if let Some(panel) = self.prefab.as_mut().filter(|_| self.playing.is_none()) {
-            if !panel.update(scene, selected, l.assets.h as f32 / s) {
-                self.prefab = None;
+        if self.playing.is_none() {
+            match &mut self.detail {
+                Some(Detail::Prefab(panel)) => {
+                    if !panel.update(scene, selected, l.assets.h as f32 / s) {
+                        self.detail = None;
+                    }
+                }
+                Some(Detail::References(panel)) => panel.layout(l.assets.h as f32 / s),
+                None => {}
             }
         }
         if let Some(input) = self.input.as_ref().filter(|p| p.prompt == Prompt::Command) {
@@ -227,7 +272,7 @@ impl State {
                 .update(scene, selected, input, l.assets.h as f32 / s);
         } else if let Some(panel) = self.timeline.as_mut().filter(|_| self.playing.is_none()) {
             panel.layout(l.assets.h as f32 / s);
-        } else if self.prefab.is_none() || self.playing.is_some() {
+        } else if self.detail.is_none() || self.playing.is_some() {
             self.gallery
                 .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
         }
@@ -284,7 +329,7 @@ impl Studio {
 }
 
 impl Editor {
-    pub fn for_document(&self, scene: &Scene, live: &Live) -> Result<Self> {
+    pub fn for_document(&self, scene: &Scene, live: &Live, locate: Option<&str>) -> Result<Self> {
         let mut next = Self::default();
         next.toggle(true);
         next.was_locked = self.was_locked;
@@ -293,6 +338,14 @@ impl Editor {
         next.studio.state.sizes = self.studio.state.sizes;
         next.studio.state.quality = self.studio.state.quality;
         next.mount(scene, Some(live))?;
+        if let Some(id) = locate {
+            let row = scene
+                .stage()
+                .row(id)
+                .ok_or_else(|| anyhow::anyhow!("No such entity {id}"))?;
+            next.select_dock_row(scene, Some(live), row)?;
+            next.focus_dock(Focus::Tree);
+        }
         Ok(next)
     }
 
@@ -349,7 +402,7 @@ impl Editor {
         let state = &mut self.studio.state;
         state.focus = Focus::Assets;
         state.timeline = None;
-        state.prefab = None;
+        state.detail = None;
         state.gallery.reveal(name);
         state.dirty = true;
     }
@@ -558,6 +611,11 @@ impl Editor {
             }
         }
         let selected = self.selected_id();
+        if let Some(Detail::References(panel)) = &mut self.studio.state.detail {
+            if panel.poll() {
+                self.studio.state.dirty = true;
+            }
+        }
         let tool = self.tool();
         let brush = self.brush.is_some();
         let importing = self.palette.as_ref().and_then(|p| p.import.as_ref());
@@ -648,7 +706,7 @@ impl Editor {
                     {
                         panel.draw(ui, state);
                     } else if let Some(panel) =
-                        state.prefab.as_ref().filter(|_| state.playing.is_none())
+                        state.detail.as_ref().filter(|_| state.playing.is_none())
                     {
                         panel.draw(ui, state, scene);
                     } else {

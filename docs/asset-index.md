@@ -1,5 +1,8 @@
 # Finding an asset's users
 
+In the [editor](editor.md#following-asset-references), Shift+U follows the
+highlighted asset and `:inputs` shows files across the project.
+
 Run the following commands from a project directory. Pass `--project DIR`
 after `--assets` to inspect another project. They run without a window or GPU.
 
@@ -27,6 +30,10 @@ updates both in one undo step.
 - `Scene::asset_index()` includes unsaved edits, disabled entities and
   resident places. Check `deferred_places` before assuming every use has
   been found.
+- `Scene::plan_asset_index()` captures the current authored stack. Send
+  the plan to a worker and call `run()` to include deferred places without
+  changing the live scene. The plan shares the stack until its first write.
+  Deferred files and source metadata are read at execution time.
 - `assets::AssetIndex::read(path, registry)` loads the on-disk layers and
   all places in a separate stack. It leaves the active scene alone.
 - `Project::asset_index(registry)` returns ordered scene results and a

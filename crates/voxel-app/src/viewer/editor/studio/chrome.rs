@@ -484,7 +484,8 @@ pub(super) fn status(
     let name = match state.focus {
         Focus::Tree => "hierarchy",
         Focus::Assets if state.files.is_some() => "project",
-        Focus::Assets if state.prefab.is_some() => "prefab",
+        Focus::Assets if state.references().is_some() => "refs",
+        Focus::Assets if state.prefab().is_some() => "prefab",
         Focus::Assets if state.timeline.is_some() => "timeline",
         Focus::Assets => "assets",
         Focus::Inspector => "inspector",
@@ -577,7 +578,13 @@ pub(super) fn status(
         n
     } else if let Some(files) = &state.files {
         files.hints()
-    } else if state.prefab.is_some() && state.focus == Focus::Assets {
+    } else if state.references().is_some() && state.focus == Focus::Assets {
+        if state.editing(Prompt::References) {
+            "Enter  Filter    Esc  Cancel"
+        } else {
+            "j k  Move   h l  Back / follow   /  Filter   ^A  Select all   d i p  Defs / Inputs / Problems   R  Refresh"
+        }
+    } else if state.prefab().is_some() && state.focus == Focus::Assets {
         "j k  Change   Enter  Inspect   Del  Revert   v  Fork   a  Share in scene   Esc  Assets"
     } else if state.timeline.is_some() && state.focus == Focus::Assets {
         if state.input.is_some() {

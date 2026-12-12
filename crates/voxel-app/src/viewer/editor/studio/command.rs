@@ -70,6 +70,18 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("place ", "Place a model or linked prefab", ""),
     ("prefab ", "Place a linked prefab", ""),
     ("export ", "Save this branch as a new prefab", ""),
+    ("uses", "Find references to the asset in focus", "U"),
+    (
+        "definitions",
+        "Browse scene definitions and their users",
+        "",
+    ),
+    (
+        "inputs",
+        "Find the scenes that depend on each project file",
+        "",
+    ),
+    ("audit", "Review missing inputs and scene errors", ""),
     ("overrides", "Inspect and revert prefab changes", ""),
     ("fork ", "Create and switch to a linked prefab variant", ""),
     (
@@ -351,6 +363,16 @@ impl Line {
                     for (key, _) in r.parts.iter() {
                         if matches(key) {
                             add(key, "Remove component", false);
+                        }
+                    }
+                }
+            }
+            "uses" => {
+                for (kind, defs) in scene.stage().defs.iter() {
+                    for (key, _) in defs.iter() {
+                        let label = format!("{kind} {key}");
+                        if matches(&label) {
+                            add(&label, "Users of this definition", true);
                         }
                     }
                 }

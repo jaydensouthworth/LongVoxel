@@ -1095,6 +1095,24 @@ impl Scene {
         self.stack.places().map(|(_, place)| place).collect()
     }
 
+    /// Resolve a saved id through place headers without loading their
+    /// layers. Members of a linked instance share its place. The caller
+    /// should verify the actual member after loading that layer.
+    pub fn place_for_entity(&self, id: &str) -> Option<&Place> {
+        let mut instance = None;
+        for (_, place) in self.stack.places() {
+            if place.head.entities.iter().any(|row| row.0 == id) {
+                return Some(place);
+            }
+            if place.head.instances.iter().any(|root| {
+                id.strip_prefix(&root.0).is_some_and(|tail| tail.starts_with('/'))
+            }) {
+                instance = Some(place);
+            }
+        }
+        instance
+    }
+
     /// Make the place of this name resident - its file read, its rows in
     /// the stage, and whatever waited for it laid over them - or let it
     /// go.

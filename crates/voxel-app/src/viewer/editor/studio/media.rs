@@ -290,7 +290,7 @@ impl Editor {
     pub(in crate::viewer::editor) fn reveal_dock_media(&mut self, kind: MediaKind, name: &str) {
         let state = &mut self.studio.state;
         state.timeline = None;
-        state.prefab = None;
+        state.detail = None;
         state.focus = Focus::Assets;
         state.gallery.reveal_media(kind, name);
         state.dirty = true;

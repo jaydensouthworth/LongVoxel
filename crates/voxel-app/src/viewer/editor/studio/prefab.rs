@@ -357,7 +357,7 @@ impl Editor {
         self.close_browser();
         self.close_world();
         self.studio.state.timeline = None;
-        self.studio.state.prefab = Some(panel);
+        self.studio.state.detail = Some(Detail::Prefab(Box::new(panel)));
         self.focus_dock(Focus::Assets);
         self.status(None);
         Ok(())
@@ -377,18 +377,13 @@ impl Editor {
             return Ok(Request::Handled);
         }
         if op == Control::Close {
-            self.studio.state.prefab = None;
+            self.studio.state.detail = None;
             self.focus_dock(Focus::Inspector);
             self.status(None);
             return Ok(Request::Handled);
         }
         let selected = self.selected_id().context("Select a prefab")?;
-        let panel = self
-            .studio
-            .state
-            .prefab
-            .as_ref()
-            .context("Open prefab changes")?;
+        let panel = self.studio.state.prefab().context("Open prefab changes")?;
         panel.valid(scene, selected)?;
         let root = panel.diff.root;
         let change = match op {
@@ -408,7 +403,7 @@ impl Editor {
                 self.close_world();
                 self.focus_dock(Focus::Assets);
                 if let Control::Inspect(i) = op {
-                    let panel = self.studio.state.prefab.as_mut().unwrap();
+                    let panel = self.studio.state.prefab_mut().unwrap();
                     panel.selected = target;
                     panel.cursor = i;
                     panel.scroll(0);
@@ -431,7 +426,7 @@ impl Editor {
         self.studio.state.gallery.invalidate();
         self.focus_dock(Focus::Assets);
         if op == Control::Unpack {
-            self.studio.state.prefab = None;
+            self.studio.state.detail = None;
             self.focus_dock(Focus::Inspector);
         }
         self.status(Some(
@@ -467,7 +462,7 @@ impl Editor {
         self.apply_and_select(scene, change, Some(selected))?;
         self.studio.state.gallery.invalidate();
         if let Some(name) = name {
-            self.studio.state.prefab = None;
+            self.studio.state.detail = None;
             self.studio.state.timeline = None;
             let g = &mut self.studio.state.gallery;
             g.filter(Filter::Prefabs);
@@ -493,7 +488,7 @@ impl Editor {
         if state.focus != Focus::Assets {
             return None;
         }
-        let panel = state.prefab.as_mut()?;
+        let panel = state.prefab_mut()?;
         let n = count.unwrap_or(1) as isize;
         let movement = match key {
             Home => Some(-(panel.cursor as isize)),

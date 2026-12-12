@@ -70,7 +70,7 @@ impl Editor {
         let state = &mut self.studio.state;
         state.control = None;
         state.timeline = None;
-        state.prefab = None;
+        state.detail = None;
         state.dirty = true;
         let file = filename(scene, i);
         let scope = if i + 1 == scene.stack().file_layer_count() {

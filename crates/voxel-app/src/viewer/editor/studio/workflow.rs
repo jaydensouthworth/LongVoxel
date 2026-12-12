@@ -2229,7 +2229,7 @@ fn override_dock_follows_members_and_one_undo_covers_each_prefab_operation() -> 
     assert!(s.stack().dirty().is_empty());
     keys(&mut e, &mut s, &[KeyV])?;
     enter(&mut e, &mut s, "welcome")?;
-    assert!(e.studio.state.prefab.is_none());
+    assert!(e.studio.state.detail.is_none());
     assert_eq!(
         e.studio.state.gallery.get(),
         Some(&(gallery::Filter::Prefabs, "welcome".to_owned()))
@@ -2254,8 +2254,104 @@ fn override_dock_follows_members_and_one_undo_covers_each_prefab_operation() -> 
     assert_eq!(copy.stage().entities(), s.stage().entities());
     ex(&mut e, &mut s, "select sun")?;
     e.studio.state.update(&s, e.selected_id());
-    assert!(e.studio.state.prefab.is_none());
+    assert!(e.studio.state.detail.is_none());
     assert!(s.id("third/lamp/glass").is_some());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn reference_drill_down_matches_active_edits_and_guards_other_scene_opens() -> Result<()> {
+    fn finish(e: &mut Editor) -> Result<()> {
+        let until = Instant::now() + Duration::from_secs(10);
+        while !e
+            .studio
+            .state
+            .references_mut()
+            .context("references closed")?
+            .poll()
+        {
+            ensure!(Instant::now() < until, "asset search timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(())
+    }
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = std::env::temp_dir().join(format!("lv-refs-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    p.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["waystation".into(), "yard-mesh".into()].into(),
+            sources: true,
+            ..Default::default()
+        },
+    )?;
+    let file = Project::find(&dir)?.scene("waystation");
+    let mut s = Scene::read(&file, &reg, &Default::default())?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    let start = s.start();
+    e.paint_docks(
+        &s,
+        &Camera {
+            pos: start.at.into(),
+            yaw: start.yaw_deg.to_radians(),
+            pitch: start.pitch_deg.to_radians(),
+            fov_y: start.fov_deg.to_radians(),
+        },
+    );
+    ex(&mut e, &mut s, "uses template lantern")?;
+    finish(&mut e)?;
+    keys(&mut e, &mut s, &[Enter])?;
+    assert_eq!(e.selected_id(), s.id("first/lamp"));
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "direct")?;
+    send(&mut e, &mut s, KeyA, None, Mods::CONTROL)?;
+    assert_eq!(e.group.len(), 3);
+    keys(&mut e, &mut s, &[Escape])?;
+    assert_eq!(e.studio.state.references().unwrap().search(), "");
+    send(&mut e, &mut s, KeyA, None, Mods::CONTROL)?;
+    assert_eq!(e.group.len(), 6);
+    // A now-stale snapshot must not select the object at an old row.
+    ex(&mut e, &mut s, "new light")?;
+    assert!(s.has_unsaved_changes());
+    send(&mut e, &mut s, Digit4, None, Mods::CONTROL)?;
+    assert!(keys(&mut e, &mut s, &[Enter]).is_err());
+    keys(&mut e, &mut s, &[KeyR])?;
+    finish(&mut e)?;
+    keys(&mut e, &mut s, &[Enter])?;
+    assert_eq!(e.selected_id(), s.id("first/lamp"));
+
+    keys(&mut e, &mut s, &[KeyI])?;
+    finish(&mut e)?;
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "BUTTRESS.mtl")?;
+    keys(&mut e, &mut s, &[Enter])?;
+    finish(&mut e)?;
+    keys(&mut e, &mut s, &[KeyH])?;
+    finish(&mut e)?;
+    assert_eq!(
+        e.studio.state.references().unwrap().search(),
+        "BUTTRESS.mtl"
+    );
+    keys(&mut e, &mut s, &[KeyL])?;
+    finish(&mut e)?;
+    keys(&mut e, &mut s, &[Enter])?;
+    assert!(e.studio.state.files.is_some());
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(e.studio.state.files.is_none());
+    assert!(s.has_unsaved_changes());
+    assert_eq!(s.root_file(), file);
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }

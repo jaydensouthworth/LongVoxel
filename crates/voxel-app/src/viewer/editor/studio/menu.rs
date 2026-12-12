@@ -465,6 +465,10 @@ impl Editor {
             }
             Tab::Assets => {
                 m.action("Search assets...", "/", A::Prompt(Prompt::Assets));
+                m.command("Find references", "U", "uses").enabled = s.gallery.get().is_some();
+                m.command("Definitions", "", "definitions");
+                m.command("Project inputs", "", "inputs");
+                m.command("Check dependencies", "", "audit");
                 m.action("All assets", "", A::Filter(Filter::All));
                 m.action("Models", "", A::Filter(Filter::Models));
                 m.action("Prefabs", "", A::Filter(Filter::Prefabs));
@@ -524,6 +528,7 @@ impl Editor {
                     }
                     None => {}
                 }
+                m.command("Find references", "U", "uses").enabled = gallery.get().is_some();
                 m.action("New material...", "M", A::Material(material::Control::New))
                     .split = true;
                 m.action("Import asset...", "i", A::Import);
@@ -672,9 +677,9 @@ impl Editor {
                 (Tab::Field, state.layout.inspector)
             }
             Focus::Assets => (
-                if state.prefab.is_some() {
+                if state.prefab().is_some() {
                     Tab::Selection
-                } else if state.gallery.get().is_some() {
+                } else if state.detail.is_none() && state.gallery.get().is_some() {
                     Tab::Asset
                 } else {
                     Tab::Assets

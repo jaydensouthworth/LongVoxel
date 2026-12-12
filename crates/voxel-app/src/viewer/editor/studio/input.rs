@@ -73,6 +73,19 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
             ),
+            Prompt::References => (
+                Focus::Assets,
+                Input::new(
+                    p,
+                    self.studio
+                        .state
+                        .references()
+                        .context("Open references")?
+                        .search()
+                        .to_owned(),
+                    true,
+                ),
+            ),
             Prompt::Patrol(field) => (
                 Focus::Inspector,
                 Input::new(p, self.route_value(field)?, true),
@@ -121,7 +134,7 @@ impl Editor {
         self.focus_dock(focus);
         if p == Prompt::Assets {
             self.studio.state.timeline = None;
-            self.studio.state.prefab = None;
+            self.studio.state.detail = None;
         }
         if p == Prompt::Command {
             if let Some(panel) = self.studio.state.timeline.as_mut() {
@@ -137,6 +150,11 @@ impl Editor {
     fn filter_dock(&mut self, p: Prompt, value: &str) {
         let state = &mut self.studio.state;
         match p {
+            Prompt::References => {
+                if let Some(panel) = state.references_mut() {
+                    panel.filter(value);
+                }
+            }
             Prompt::Tree if state.tree.query != value => {
                 state.tree.query.clear();
                 state.tree.query.push_str(value);
@@ -198,6 +216,7 @@ impl Editor {
                             .context("No matching entities")?;
                         self.select_dock_row(scene, live, first)?;
                     }
+                    Prompt::References => {}
                     Prompt::Assets => {
                         self.studio.state.gallery.choose(0);
                     }
@@ -374,7 +393,7 @@ impl Editor {
                 | Action::Material(_)
         ) {
             self.studio.state.timeline = None;
-            self.studio.state.prefab = None;
+            self.studio.state.detail = None;
         }
         let key = match action {
             Action::Key(c) => Some((c, Mods::empty())),
@@ -407,6 +426,7 @@ impl Editor {
             Action::Caret(_) | Action::MenuInside => {}
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Prefab(op) => return self.prefab_control(scene, live, op),
+            Action::References(op) => return self.references_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
             Action::Patrol(op) => return self.patrol_control(scene, op),
             Action::Material(op) => return self.material_control(scene, op),
@@ -585,6 +605,9 @@ impl Editor {
             .split_once(char::is_whitespace)
             .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
         let action = match head {
+            "definitions" | "uses" | "inputs" | "audit" => {
+                return self.find_references(scene, head, arg)
+            }
             "menu" => Action::Menu(menu::Tab::File),
             n if !n.is_empty() && arg.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
                 self.jump_line(scene, live, n.parse()?)?;
@@ -680,7 +703,7 @@ impl Editor {
                 self.apply_and_select(scene, change, Some(id))?;
                 if head == "export" {
                     self.studio.state.timeline = None;
-                    self.studio.state.prefab = None;
+                    self.studio.state.detail = None;
                     self.focus_dock(Focus::Assets);
                     let g = &mut self.studio.state.gallery;
                     g.filter(Filter::Prefabs);
@@ -746,7 +769,7 @@ impl Editor {
             }
             "place" | "prefab" | "mesh" | "sound" | "rig" | "formation" => {
                 self.studio.state.timeline = None;
-                self.studio.state.prefab = None;
+                self.studio.state.detail = None;
                 let g = &mut self.studio.state.gallery;
                 g.query.clear();
                 g.filter(match head {
@@ -881,7 +904,7 @@ impl Editor {
             "tree" => Action::Focus(Focus::Tree),
             "assets" => {
                 self.studio.state.timeline = None;
-                self.studio.state.prefab = None;
+                self.studio.state.detail = None;
                 Action::Focus(Focus::Assets)
             }
             "patrol" if arg.is_empty() => Action::Patrol(patrol::Control::Open),
@@ -1107,6 +1130,11 @@ impl Editor {
                 return self.perform(scene, live, action).map(Some);
             }
         }
+        if chord != Some(KeyW) {
+            if let Some(op) = self.references_key(key, mods, chord == Some(KeyG), count, repeat) {
+                return self.perform(scene, live, op).map(Some);
+            }
+        }
         if let Some(op) = self.prefab_key(key, mods, chord == Some(KeyG), count, repeat) {
             return self.perform(scene, live, op).map(Some);
         }
@@ -1216,6 +1244,13 @@ impl Editor {
             } else {
                 Prompt::Tree
             }),
+            KeyU if mods == Mods::SHIFT
+                && focus == Focus::Assets
+                && self.studio.state.detail.is_none()
+                && self.studio.state.timeline.is_none() =>
+            {
+                Action::References(references::Control::Browse)
+            }
             KeyU if plain => Action::Undo,
             KeyR if mods.control_key() => Action::Redo,
             F5 if repeat => return Ok(handle),
@@ -1463,7 +1498,7 @@ impl Editor {
         }
         if matches!(
             action,
-            Action::Focus(_) | Action::Prompt(Prompt::Assets | Prompt::Tree)
+            Action::Focus(_) | Action::Prompt(Prompt::Assets | Prompt::Tree | Prompt::References)
         ) && self.palette.is_some()
         {
             self.cancel_assets();
@@ -1834,7 +1869,7 @@ impl Editor {
                 if state.input.is_none() && !panel.dragging() {
                     panel.scroll(lines);
                 }
-            } else if let Some(panel) = &mut state.prefab {
+            } else if let Some(panel) = &mut state.detail {
                 panel.scroll(lines);
             } else {
                 state.gallery.scroll(lines.signum());

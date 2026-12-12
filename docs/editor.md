@@ -151,6 +151,38 @@ existing source. Replacements only list matching source types.
   material or replacement target, then **Enter** to import. **Esc**
   in the list restores the previous path.
 
+## Following asset references
+
+Select a card in Assets and press **Shift+U**, or right-click it and
+choose **Find references**. For an exact lookup run `:uses template lantern`
+in Waystation. The first three matches are the individual lamps. The
+three gates also depend on this template. Enter `/direct` to isolate the
+direct users, then **Ctrl+A** to select and frame the matches in the active
+scene. **Esc** clears the filter, then closes the dock.
+
+| Key | Result |
+|---|---|
+| `j` `k`, `gg`, `G` | Move by row, go to the first or last result |
+| Enter or `l` | Follow a definition or input, inspect an entity, or open its scene |
+| `f` | Select a user and frame it in the viewport |
+| `h` or Backspace | Go back with the previous filter and cursor |
+| `d` | Browse definitions in this scene, including game-defined kinds |
+| `i` | Browse file inputs across the project |
+| `p` | Inspect failed scans, warnings and missing files |
+| `R` | Read the project again after edits or external file changes |
+
+The equivalent commands are `:definitions [scene]`, `:inputs [path]`
+and `:audit`. The file lookup takes paths relative to the project root.
+For example, `:inputs assets/scenes/yard-mesh/models/buttress.mtl`
+follows an OBJ material library to the imported model and the placed
+buttress. Opening a different scene uses the regular save/discard guard.
+
+The [index](asset-index.md) includes unsaved changes in the current scene.
+The worker loads other scenes and deferred places into private stacks.
+**Ctrl+A** selects only resident users of the current scene. A failed
+scan leaves successful results available. Resolve problems before using
+an empty list as evidence that an asset is unused.
+
 ## Meshes and audio
 
 Use **I** with a file path or `project://` path. For example, import

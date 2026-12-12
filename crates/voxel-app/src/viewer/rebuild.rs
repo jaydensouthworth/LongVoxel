@@ -23,17 +23,17 @@ const UPLOAD_BYTES: u64 = 1 << 20;
 
 enum Candidate {
     Edit(Box<StagedScene>),
-    Open(Box<Scene>),
+    Open(Box<Scene>, Option<String>),
 }
 impl Candidate {
     fn scene(&self) -> &Scene {
         match self {
             Self::Edit(s) => s.scene(),
-            Self::Open(s) => s,
+            Self::Open(s, _) => s,
         }
     }
     fn opening(&self) -> bool {
-        matches!(self, Self::Open(_))
+        matches!(self, Self::Open(..))
     }
 }
 
@@ -77,7 +77,7 @@ impl Settings {
     }
 
     fn open(mut self, load: documents::Load, effects: bool) -> Result<Generated> {
-        let (scene, cache_dir) = load.open()?;
+        let (scene, cache_dir, locate) = load.open()?;
         self.at = scene.anchor();
         self.sun = scene.env().sun_dir;
         self.wind = Vec3::from(voxel_scene::sim::gas_wind(if effects {
@@ -92,7 +92,7 @@ impl Settings {
             gen_angle: self.angle,
             quick: None,
         })?;
-        Ok(self.generated(Candidate::Open(Box::new(scene)), built))
+        Ok(self.generated(Candidate::Open(Box::new(scene), locate), built))
     }
 
     fn generated(self, staged: Candidate, built: voxel_scene::Built) -> Generated {
@@ -292,7 +292,7 @@ impl App {
                         staged.check(&self.scene)?;
                         gpu.memory_available().map(Budget::replacement)
                     }
-                    Candidate::Open(_) => gpu
+                    Candidate::Open(..) => gpu
                         .memory_available()
                         .map(|free| Budget::new(free, self.cfg.width, self.cfg.height)),
                 };
@@ -356,8 +356,8 @@ impl App {
     }
     fn install_rebuild(&mut self, mut ready: Ready) -> Result<()> {
         let staged = match ready.staged {
-            Candidate::Open(scene) => {
-                return self.publish_document(*scene, ready.live, ready.info, ready.prefabs)
+            Candidate::Open(scene, locate) => {
+                return self.publish_document(*scene, locate, ready.live, ready.info, ready.prefabs)
             }
             Candidate::Edit(staged) => staged,
         };
@@ -410,7 +410,8 @@ impl App {
         self.rebuild.take().unwrap().destroy(gpu);
         self.scene.drain();
         self.formation_preview.cancel();
-        self.editor.set_formation_status(super::editor::PreviewStatus::Ready);
+        self.editor
+            .set_formation_status(super::editor::PreviewStatus::Ready);
         self.editor.finish_rebuild(&self.scene, inverse, model);
         // Stopping large workers and releasing their CPU worlds can take
         // multiple frame intervals. They no longer own any GPU resources.

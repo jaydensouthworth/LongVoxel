@@ -1309,6 +1309,8 @@ fn places_come_and_go() {
     // waits for it, and is no change to nothing
     assert_eq!(scene.list().map(|row| row.id.0.as_str()).collect::<Vec<_>>(), ["start"]);
     assert!(scene.id("hamlet.well").is_none() && scene.effects().emitters.is_empty());
+    assert_eq!(scene.place_for_entity("hamlet.well").unwrap().head.name, "hamlet");
+    assert!(scene.place_for_entity("hamlet.well/other").is_none());
     let waiting: Vec<(&str, bool)> = scene.stage().waiting.iter().map(|w| (w.what.as_str(), w.place.ends_with("hamlet.layer.ron") || w.place.ends_with("mill.layer.ron"))).collect();
     assert_eq!(waiting, [("effect \"mill:chaff\"", true), ("the entity \"hamlet.well\"", true)]);
     // a place that is not here cannot be written to
