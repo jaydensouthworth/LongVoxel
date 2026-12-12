@@ -618,3 +618,39 @@ Every viewer exited successfully. The private Gamescope process reported
 The default governor traced an eighth in 6% of frames during rotation
 and 9% with the sun still. It traced a sixteenth in the remaining frames.
 Only the still-sun adaptive run passed 250 FPS in every four-second slice.
+
+### Carrying a point light
+
+`--bench-lamp` adds a warm light with an 18 m radius six metres ahead
+of the camera. Each frame uses a real scene Transform edit. Combine it
+with `--bench-sun` for both lighting changes at once. The light is local
+to the running benchmark.
+
+In 12-second native Alpine trials, a moving lamp under `6668a18`
+invalidated every sky and sun lookup. That gave 157.07 FPS at the 1% low
+at eighth and 215.15 adaptive. With just the [moving-light update](../../docs/editor.md#point-lights)
+in `3623c4a` the same trials reached 240.69 and 310.55 FPS.
+Settled surfaces with zero local irradiance can also forward their
+sun and sky values directly to shading. A face now uses a consistent
+receiver for direct point lighting. Previously the sampled floor patch
+failed to return to its previous colour in one of six trials. Eight
+repeats at the origin and in a distant window passed the original
+tolerance. At the distant site every repeat matched the initial wall
+and floor patch means exactly.
+
+These are the longer 40-second results for `cff51d6`, after both
+changes. All 42 shader modules matched the release. The resolution,
+flight and display path are the same as for the sun tests. Viewers
+exited with code 0, then Gamescope reported 139.
+
+| Changes | Rate | Frames | Avg FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst four seconds p99 ms | Over 4 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Lamp | Eighth | 16,938 | 423.43 | 3.250 | 3.8401 | 260.41 | 4.1967 | 0.543% |
+| Lamp | Adaptive | 20,923 | 523.03 | 2.389 | 3.0891 | 323.72 | 3.2011 | 0.053% |
+| Lamp and sun | Adaptive | 15,606 | 390.12 | 3.289 | 4.1019 | 243.79 | 4.1475 | 1.557% |
+| Neither | Quarter | 12,242 | 306.01 | 3.905 | 4.5745 | 218.60 | 4.7689 | 11.771% |
+| Neither | Adaptive | 20,452 | 511.27 | 2.408 | 3.1688 | 315.58 | 3.6640 | 0.093% |
+
+The three adaptive flights traced an eighth for 9%, 7% and 7% of their
+frames respectively, a sixteenth for the rest. The combined moving-light
+case and fixed quarter rate missed the target.

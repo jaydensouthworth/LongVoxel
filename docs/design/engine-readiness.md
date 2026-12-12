@@ -46,6 +46,7 @@ implementation status. The checks below describe the intended coverage.
 | Voxel sandbox | Heavy terrain edits, sparse persistence, collision and procedural generation | Dig and build across page boundaries, undo, unload, return and walk over the saved surface |
 | Fantasy RPG | Actors, animation, navigation, interaction and audio | Spawn a party from authored templates, change a route with a voxel edit, animate and select one member and reload its state |
 | Open-world city | Crowds, nested prefabs, dense local lights, streaming and sound | Cross districts while objects move, keep their identities and test shadows, reflections and spatial audio indoors and out |
+| Large battles | Tens of thousands of independently identifiable units, shared animation and formation movement | Move formations across terrain, select units, cross detail levels and zoom from ground level to the whole force at a 250 FPS 1% low |
 
 These are test scenarios. The game owns rules such as diplomacy, crafting,
 quests and traffic. Engine interfaces should let a project implement them
@@ -63,8 +64,10 @@ physics, water, smoke and debris remains in place.
 
 ## Editor direction
 
-Build a graphical editor with a large viewport, a compact hierarchy, an
-inspector and an asset browser. Keep the terminal aesthetic in the
+Build a full graphical editor around a live central viewport. Keep a
+persistent scene hierarchy on the left, selection and component inspector
+on the right, Assets below and edit/play controls above. Every panel stays
+available during scene edits. Keep the terminal aesthetic in the
 typography, deliberate spacing, command line, restrained colours and
 visible keyboard hints. Use highlights, icons, thumbnails, handles and
 previews where they convey more than text. Keep focus, the active mode,
@@ -76,4 +79,7 @@ search and command entry. Normal mode navigates, text fields accept
 literal input and Escape returns to navigation. Keep shortcuts scoped to
 the focused panel. Hand control to the game during Play and offer a
 reliable way back. Existing viewer shortcuts are a testing interface.
-The final layout and keymap are still open.
+
+Verify a complete workflow in one editor session. Import a model, find it
+in Assets, place it, edit its transform and components, change its parent,
+undo and redo the edits, save, reopen, then playtest and return to editing.
