@@ -300,6 +300,9 @@ impl Scene {
                 fields,
             }
         };
+        if let Some(asset) = job.mesh.as_ref() {
+            self.mesh_catalog.remember(&name, path.clone(), asset);
+        }
         let undo = self.apply(change)?;
         job.relative = None;
         Ok(ImportedMedia {

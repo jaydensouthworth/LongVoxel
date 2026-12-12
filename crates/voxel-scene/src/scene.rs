@@ -165,6 +165,7 @@ pub struct Scene {
     /// made again from when a layer changes.
     pub(crate) stage: Stage,
     pub(crate) spatial: OnceCell<crate::spatial::SpatialIndex>,
+    pub(crate) mesh_catalog: crate::mesh::Catalog,
     pub(crate) inspection_revision: u64,
     /// The stage's rows as a world of entities (`world.rs`).
     pub(crate) entities: voxel_ecs::ecs::World,
@@ -421,6 +422,7 @@ impl Scene {
             reg: reg.clone(),
             inspection_revision: 1,
             spatial: OnceCell::new(),
+            mesh_catalog: Default::default(),
             entities: made.entities,
             world: made.world,
             sim: made.sim,
@@ -593,6 +595,22 @@ impl Scene {
         let stage = self.stack.compose(&self.reg)?;
         let made = Self::derive(&stage, &self.stack, &self.reg)?;
         let costs = costs_between(&self.stage, &stage, &self.reg);
+        // A renderer or game may hold a live copy of each actor. Validate
+        // bindings while we can still roll the layer back as one edit.
+        let actors = costs.contains(&Cost::Reupload);
+        let rigs = costs.contains(&Cost::Rig);
+        if rigs || actors || costs.contains(&Cost::Markers) {
+            if made.entities.try_read::<crate::crowd::Formation>().is_some() {
+                crate::crowd::validate_edits(&stage, &made.materials)?;
+            }
+            if made.entities.try_read::<crate::animation::Animated>().is_some() {
+                crate::animation::validate_edits(&stage)?;
+            }
+        }
+        if (actors || costs.contains(&Cost::Mesh) || costs.contains(&Cost::Markers))
+            && made.entities.try_read::<crate::mesh::MeshActor>().is_some() {
+            self.mesh_catalog.validate_edits(&stage)?;
+        }
         let reopen = costs.contains(&Cost::World);
         let hand_update = if !reopen && costs.contains(&Cost::Boxes) {
             let build = Build { materials: &made.materials, block: made.world.block, anchor: self.anchor, content: &self.stack.built.content };

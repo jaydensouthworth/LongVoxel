@@ -613,12 +613,24 @@ impl Scene {
         if T::NAME == crate::effects::Light::NAME {
             fields.to::<crate::effects::Light>()?.at([0.; 3]).validate()?;
         }
+        // Playback time changes continuously. Only a new rig, clip or
+        // root-motion binding needs to check the rest of the scene.
+        let dynamic = part as &dyn std::any::Any;
+        let binding = if let Some(a) = dynamic.downcast_ref::<crate::animation::Animated>() {
+            ensure!(a.speed.is_finite() && a.phase_s.is_finite(), "invalid animation time");
+            self.typed::<crate::animation::Animated>(id).is_none_or(|old| a.rig != old.rig || a.clip != old.clip)
+        } else if let Some(a) = dynamic.downcast_ref::<crate::mesh::MeshActor>() {
+            ensure!(a.speed.is_finite() && a.phase_s.is_finite(), "invalid mesh actor time");
+            self.typed::<crate::mesh::MeshActor>(id).is_none_or(|old| a.mesh != old.mesh || a.clip != old.clip)
+        } else {
+            T::NAME == crate::animation::RootMotion::NAME || T::NAME == crate::crowd::Formation::NAME
+        };
         let name = self.stage.entities[row].id.0.clone();
         let had = self.stage.entities[row].parts.get(T::NAME).is_some();
         let live_was = self.stack.live.over.entities.get(&name).cloned();
         *self.stack.live.over.entities.entry(&name).parts.entry(T::NAME) = fields.clone();
         let home = self.reg.part_kind(T::NAME).map(|k| k.home);
-        if !had || home == Some(crate::Home::Sim) || T::NAME == crate::kinds::Placed::NAME || T::NAME == crate::audio::AudioEmitter::NAME {
+        if !had || binding || home == Some(crate::Home::Sim) || T::NAME == crate::kinds::Placed::NAME || T::NAME == crate::audio::AudioEmitter::NAME {
             return self.restage().inspect_err(|_| {
                 let live = &mut self.stack.live.over.entities;
                 match live_was {
@@ -642,7 +654,8 @@ impl Scene {
         let id = self.stage.id(row);
         let moves_hand = T::NAME == Transform::NAME && self.hand_targets.contains(&id);
         let check_pose = T::NAME == Transform::NAME && (self.session_state.active() || moves_hand
-            || !self.audio.is_empty() || !self.local_lights().1.is_empty());
+            || !self.audio.is_empty() || !self.local_lights().1.is_empty()
+            || self.entities.try_read::<crate::crowd::Formation>().is_some());
         let light = (part as &dyn std::any::Any).downcast_ref::<Light>();
         let previous = (check_pose || light.is_some()).then(|| self.stage.entities[row].parts.get(T::NAME).unwrap().clone());
         let moved = self.stage.set_part(row, T::NAME, &fields)?;
@@ -664,6 +677,15 @@ impl Scene {
         }
         let effects = costs.contains(&Cost::Effects) || costs.contains(&Cost::CloudBake);
         let changes = (|| -> Result<_> {
+            if check_pose && costs.contains(&Cost::Rig) {
+                for &at in &moved {
+                    let record = &self.stage.entities[at];
+                    if self.stage.in_use[at] && record.parts.get(crate::crowd::Formation::NAME).is_some() {
+                        crate::crowd::validate_pose(self.stage.placed[at])
+                            .with_context(|| format!("formation {}", record.id))?;
+                    }
+                }
+            }
             // Check every affected lamp before publishing geometry or a
             // simulation update. A finite local offset can overflow after
             // parent composition, even on a branch with no visible models.

@@ -573,7 +573,7 @@ impl Crowd {
                 }
                 let relative =
                     root.rot.as_dquat().normalize() * g.root.rot.as_dquat().normalize().conjugate();
-                let next = scene.formation_group(g.id, root, f, g.model)?;
+                let next = super::formation_group(scene.materials(), g.id, root, f, g.model)?;
                 changes[index] = Some((next, relative));
             }
         }

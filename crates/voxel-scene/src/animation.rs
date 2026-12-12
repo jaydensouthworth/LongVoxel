@@ -96,6 +96,51 @@ pub(crate) fn register(reg: &mut Registry) {
     reg.part::<RootMotion>().cost = crate::Cost::Reupload;
 }
 
+/// Check the bindings without loading voxel grids or compiling meshes.
+/// Each referenced rig is decoded once, even with many animated copies.
+pub(crate) fn validate_edits(stage: &crate::Stage) -> Result<()> {
+    let mut rigs = BTreeMap::new();
+    for (row, record) in stage.entities().iter().enumerate() {
+        if !stage.in_use(row) {
+            continue;
+        }
+        let Some(a) = stage.part::<Animated>(record)? else {
+            continue;
+        };
+        ensure!(
+            a.speed.is_finite() && a.phase_s.is_finite(),
+            "invalid playback on {}",
+            record.id
+        );
+        if !rigs.contains_key(&a.rig) {
+            let rig = stage
+                .defs
+                .get(Rig::NAME)
+                .and_then(|defs| defs.get(&a.rig))
+                .with_context(|| format!("unknown rig {:?}", a.rig))?
+                .to::<Rig>()?;
+            ensure!(!rig.parts.is_empty(), "rig {:?} has no parts", a.rig);
+            rigs.insert(a.rig.clone(), rig);
+        }
+        let rig = &rigs[&a.rig];
+        ensure!(
+            rig.clips.contains_key(&a.clip),
+            "unknown clip {:?} in {:?}",
+            a.clip,
+            a.rig
+        );
+        if let Some(motion) = stage.part::<RootMotion>(record)? {
+            ensure!(
+                rig.parts.iter().any(|b| b.name == motion.joint),
+                "unknown root motion part {:?} on {}",
+                motion.joint,
+                record.id
+            );
+        }
+    }
+    Ok(())
+}
+
 struct BoneData {
     name: String,
     parent: Option<usize>,

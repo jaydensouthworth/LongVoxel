@@ -162,6 +162,11 @@ impl Default for Crowd {
     }
 }
 
+struct SpawnPlan {
+    groups: Vec<(Group, u32)>,
+    sources: Vec<(Id, (String, String))>,
+}
+
 impl Scene {
     /// Use a private ID namespace for a standalone preview.
     pub fn crowd(&self) -> Result<Crowd> {
@@ -169,6 +174,39 @@ impl Scene {
     }
 
     pub fn crowd_with(&self, mint: &IdMint) -> Result<Crowd> {
+        let SpawnPlan {
+            mut groups,
+            sources,
+        } = SpawnPlan::from_stage(self.stage(), self.materials())?;
+        let mut out = Crowd::default();
+        let mut models = Vec::with_capacity(sources.len());
+        for (id, (rig, clip)) in sources {
+            models.push(
+                self.crowd_model(id, &rig, &clip)
+                    .with_context(|| format!("formation rig {rig:?} clip {clip:?}"))?,
+            );
+        }
+        out.models = models.into();
+        out.walk_stats = ground::prepare(self, &mut groups)?;
+        for (group, count) in groups {
+            let index = out.groups.len() as u32;
+            for slot in 0..count {
+                let id = mint.mint();
+                out.world
+                    .spawn_id(id, (Unit::new(id, index, &group, slot),));
+            }
+            out.groups.push(group);
+        }
+        out.enable_spacing(true);
+        Ok(out)
+    }
+}
+
+impl SpawnPlan {
+    fn from_stage(
+        stage: &crate::Stage,
+        materials: &voxel_engine::material::MaterialRegistry,
+    ) -> Result<Self> {
         // Validate the complete spawn request before baking or allocating
         // entities. A mistyped dimension must not exhaust the session.
         const MAX_UNITS: usize = 1_048_576;
@@ -177,7 +215,6 @@ impl Scene {
         let mut groups = Vec::new();
         let mut recipes = BTreeMap::new();
         let mut sources = Vec::new();
-        let stage = self.stage();
         for (row, record) in stage.entities().iter().enumerate() {
             if !stage.in_use(row) {
                 continue;
@@ -204,118 +241,133 @@ impl Scene {
                 sources.len() <= MAX_ASSETS,
                 "more than {MAX_ASSETS} different crowd clips"
             );
-            let group = self
-                .formation_group(id, stage.placed(row), &f, model)
+            let group = formation_group(materials, id, stage.placed(row), &f, model)
                 .with_context(|| format!("formation {id:?}"))?;
             groups.push((group, n as u32));
         }
-        let mut out = Crowd::default();
-        let mut models = Vec::with_capacity(sources.len());
-        for (id, (rig, clip)) in sources {
-            models.push(
-                self.crowd_model(id, &rig, &clip)
-                    .with_context(|| format!("formation rig {rig:?} clip {clip:?}"))?,
-            );
-        }
-        out.models = models.into();
-        out.walk_stats = ground::prepare(self, &mut groups)?;
-        for (group, count) in groups {
-            let index = out.groups.len() as u32;
-            for slot in 0..count {
-                let id = mint.mint();
-                out.world
-                    .spawn_id(id, (Unit::new(id, index, &group, slot),));
-            }
-            out.groups.push(group);
-        }
-        out.enable_spacing(true);
-        Ok(out)
+        Ok(Self { groups, sources })
     }
+}
 
-    fn formation_group(
-        &self,
-        id: Id,
-        root: WorldTransform,
-        f: &Formation,
-        model: usize,
-    ) -> Result<Group> {
-        ensure!(
-            f.spacing_m.iter().all(|d| d.is_finite() && *d > 0.),
-            "spacing must be positive"
-        );
-        ensure!(
-            f.speed_mps.is_finite()
-                && f.speed_mps >= 0.
-                && f.stride_m.is_finite()
-                && f.stride_m > 0.
-                && f.stride_m.recip().is_finite(),
-            "invalid speed or stride"
-        );
-        let origin = DVec3::from(root.at);
-        let turn = root.rot.as_dquat().normalize();
-        ensure!(
-            (root.scale - 1.).abs() < 1e-6 && (turn * DVec3::Y - DVec3::Y).length_squared() < 1e-10,
-            "formations require unit scale and an upright transform"
-        );
-        let uniform = match &f.uniform {
-            None => [0, 0],
-            Some([from, to]) => {
-                let material = |name: &str| {
-                    self.material(name)
-                        .filter(|&id| id != 0)
-                        .with_context(|| format!("unknown formation material {name:?}"))
-                };
-                [material(from)?, material(to)?]
-            }
-        };
-        let facing = turn * DVec3::X;
-        let rank_step = facing * f.spacing_m[0] as f64;
-        let file_step = turn * DVec3::Z * f.spacing_m[1] as f64;
-        let rank = rank_step * (f.size[0] - 1) as f64;
-        let file = file_step * (f.size[1] - 1) as f64;
-        let start = origin - (rank + file) * 0.5;
-        ensure!(start.is_finite(), "invalid formation origin");
-        let mut route = Vec::new();
-        for &offset in &f.patrol {
-            let mut delta = turn * DVec3::from(offset);
-            if f.grounded && delta.y.is_finite() {
-                delta.y = 0.;
-            }
+/// Reuse the spawn planner before an edit is published. No map sampling,
+/// entity allocations or animation atlas baking occurs at this point.
+pub(crate) fn validate_edits(
+    stage: &crate::Stage,
+    materials: &voxel_engine::material::MaterialRegistry,
+) -> Result<()> {
+    let plan = SpawnPlan::from_stage(stage, materials)?;
+    let mut rigs = BTreeMap::new();
+    for (_, (name, clip)) in plan.sources {
+        if !rigs.contains_key(&name) {
+            let rig = stage
+                .defs
+                .get(Rig::NAME)
+                .and_then(|defs| defs.get(&name))
+                .with_context(|| format!("unknown formation rig {name:?}"))?
+                .to::<Rig>()?;
             ensure!(
-                delta.length_squared().is_finite() && (start + delta).is_finite(),
-                "invalid formation waypoint"
+                !rig.parts.is_empty() && rig.parts.len() <= voxel_engine::crowd::MAX_PARTS,
+                "invalid number of parts in formation rig {name:?}"
             );
-            if Some(&delta) != route.last() && (!route.is_empty() || delta != DVec3::ZERO) {
-                route.push(delta);
-            }
+            rigs.insert(name.clone(), rig);
         }
-        if let Some(name) = &f.march {
-            ensure!(
-                !name.trim().is_empty() && f.grounded && f.speed_mps > 0. && !route.is_empty(),
-                "a march needs a name and a moving grounded patrol"
-            );
-        }
-        if !route.is_empty() && route.last() != Some(&DVec3::ZERO) {
-            route.push(DVec3::ZERO);
-        }
-        Ok(Group {
-            id,
-            root,
-            source: f.clone(),
-            model,
-            team: f.team,
-            uniform,
-            speed_mps: f.speed_mps,
-            cycles_per_m: f.stride_m.recip(),
-            origin: start,
-            rank_step,
-            file_step,
-            files: f.size[1],
-            facing: Vec2::new(facing.x as f32, facing.z as f32),
-            route,
-            ground: None,
-        })
+        ensure!(
+            rigs[&name].clips.contains_key(&clip),
+            "unknown formation clip {clip:?} in {name:?}"
+        );
     }
+    Ok(())
+}
+
+pub(crate) fn validate_pose(root: WorldTransform) -> Result<()> {
+    let turn = root.rot.as_dquat().normalize();
+    ensure!(
+        (root.scale - 1.).abs() < 1e-6 && (turn * DVec3::Y - DVec3::Y).length_squared() < 1e-10,
+        "formations require unit scale and an upright transform"
+    );
+    Ok(())
+}
+
+fn formation_group(
+    materials: &voxel_engine::material::MaterialRegistry,
+    id: Id,
+    root: WorldTransform,
+    f: &Formation,
+    model: usize,
+) -> Result<Group> {
+    ensure!(
+        f.spacing_m.iter().all(|d| d.is_finite() && *d > 0.),
+        "spacing must be positive"
+    );
+    ensure!(
+        f.speed_mps.is_finite()
+            && f.speed_mps >= 0.
+            && f.stride_m.is_finite()
+            && f.stride_m > 0.
+            && f.stride_m.recip().is_finite(),
+        "invalid speed or stride"
+    );
+    let origin = DVec3::from(root.at);
+    let turn = root.rot.as_dquat().normalize();
+    validate_pose(root)?;
+    let uniform = match &f.uniform {
+        None => [0, 0],
+        Some([from, to]) => {
+            let material = |name: &str| {
+                crate::kinds::material_id(materials, name)
+                    .filter(|&id| id != 0)
+                    .with_context(|| format!("unknown formation material {name:?}"))
+            };
+            [material(from)?, material(to)?]
+        }
+    };
+    let facing = turn * DVec3::X;
+    let rank_step = facing * f.spacing_m[0] as f64;
+    let file_step = turn * DVec3::Z * f.spacing_m[1] as f64;
+    let rank = rank_step * (f.size[0] - 1) as f64;
+    let file = file_step * (f.size[1] - 1) as f64;
+    let start = origin - (rank + file) * 0.5;
+    ensure!(start.is_finite(), "invalid formation origin");
+    let mut route = Vec::new();
+    for &offset in &f.patrol {
+        let mut delta = turn * DVec3::from(offset);
+        if f.grounded && delta.y.is_finite() {
+            delta.y = 0.;
+        }
+        ensure!(
+            delta.length_squared().is_finite() && (start + delta).is_finite(),
+            "invalid formation waypoint"
+        );
+        if Some(&delta) != route.last() && (!route.is_empty() || delta != DVec3::ZERO) {
+            route.push(delta);
+        }
+    }
+    if let Some(name) = &f.march {
+        ensure!(
+            !name.trim().is_empty() && f.grounded && f.speed_mps > 0. && !route.is_empty(),
+            "a march needs a name and a moving grounded patrol"
+        );
+    }
+    if !route.is_empty() && route.last() != Some(&DVec3::ZERO) {
+        route.push(DVec3::ZERO);
+    }
+    Ok(Group {
+        id,
+        root,
+        source: f.clone(),
+        model,
+        team: f.team,
+        uniform,
+        speed_mps: f.speed_mps,
+        cycles_per_m: f.stride_m.recip(),
+        origin: start,
+        rank_step,
+        file_step,
+        files: f.size[1],
+        facing: Vec2::new(facing.x as f32, facing.z as f32),
+        route,
+        ground: None,
+    })
 }
 
 impl Crowd {

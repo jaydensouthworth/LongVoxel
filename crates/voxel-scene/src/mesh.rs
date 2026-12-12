@@ -1,5 +1,7 @@
 //! Triangle actors for low-poly props and characters. One immutable GLB
 //! asset supplies geometry and named animations to all its instances.
+mod catalog;
+pub(crate) use catalog::Catalog;
 mod glb;
 mod pick;
 mod pose;
@@ -264,6 +266,7 @@ impl Scene {
                     })?;
                     clip.events = events::Track::compile(&name, clip.seconds, markers)?;
                 }
+                self.mesh_catalog.remember(&actor.mesh, path, &asset);
                 out.names.insert(actor.mesh.clone(), out.assets.len());
                 out.assets.push(asset);
             }
