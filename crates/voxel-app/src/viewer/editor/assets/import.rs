@@ -4,7 +4,12 @@ use super::super::text::Line;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use voxel_scene::{import::PreparedImport, Project};
+use voxel_scene::{import::{MediaKind, PreparedImport, PreparedMedia}, Project};
+
+enum Prepared {
+    Model(PreparedImport),
+    Media(PreparedMedia),
+}
 use winit::keyboard::{KeyCode, ModifiersState};
 
 pub(in crate::viewer::editor) struct Import {
@@ -12,7 +17,8 @@ pub(in crate::viewer::editor) struct Import {
     materials: Vec<String>,
     material: usize,
     replace: Option<String>,
-    worker: Option<Receiver<Result<PreparedImport>>>,
+    replacing_media: Option<MediaKind>,
+    worker: Option<Receiver<Result<Prepared>>>,
 }
 
 impl Import {
@@ -32,6 +38,7 @@ impl Import {
             materials,
             material,
             replace: None,
+            replacing_media: None,
             worker: None,
         }
     }
@@ -57,6 +64,23 @@ impl Import {
             }
         }
         ui.replace = Some(name.into());
+        ui.path.select_all();
+        Ok(ui)
+    }
+
+    pub(in crate::viewer::editor) fn media(&self) -> Option<MediaKind> {
+        self.replacing_media.or_else(|| MediaKind::for_path(Path::new(self.path.text.trim())))
+    }
+
+    pub(in crate::viewer::editor) fn relink(scene:&Scene,kind:MediaKind,name:&str) -> Result<Self> {
+        let mut ui=Self::new(scene);
+        ui.replacing_media=Some(kind);
+        ui.replace=Some(name.into());
+        let path=match scene.media_source(kind,name)? {
+            Some(link)=>link.source,
+            None=>scene.media_file(kind,name)?,
+        };
+        ui.path.text=path.to_str().context("source path contains invalid Unicode")?.into();
         ui.path.select_all();
         Ok(ui)
     }
@@ -94,13 +118,22 @@ impl Import {
             .get(self.material)
             .cloned()
             .unwrap_or_default();
-        let plan = scene.plan_model_import(&source, &fallback, self.replace.as_deref())?;
+        let run: Box<dyn FnOnce() -> Result<Prepared> + Send> =
+            if let Some(kind) = self.media() {
+                ensure!(self.replace.is_none() || self.replacing_media.is_some(),
+                    "A voxel model requires a voxel or mesh voxelization source");
+                let plan=scene.plan_media_import(kind,&source,self.replace.as_deref())?;
+                Box::new(move || plan.run().map(Prepared::Media))
+            } else {
+                let plan=scene.plan_model_import(&source,&fallback,self.replace.as_deref())?;
+                Box::new(move || plan.run().map(Prepared::Model))
+            };
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
-            .name("model-import".into())
+            .name("asset-import".into())
             .spawn(move || {
                 voxel_engine::stream::background_priority();
-                let _ = tx.send(plan.run());
+                let _ = tx.send(run());
             })?;
         self.worker = Some(rx);
         Ok(())
@@ -114,7 +147,7 @@ impl Import {
             scale,
         };
         let title = self.replace.as_ref().map_or_else(
-            || "Import model".to_owned(),
+            || "Import asset".to_owned(),
             |name| format!("Replace  {}", name.chars().take(16).collect::<String>()),
         );
         p.text(15., 8., 17., &title, [239, 244, 242]);
@@ -130,7 +163,7 @@ impl Import {
             15.,
             36.,
             13.,
-            "Source path or dropped .vox, .obj, .import.ron",
+            "Drop VOX, OBJ, GLB, WAV or .import.ron",
             [190, 205, 211],
         );
         let tail: String = self
@@ -157,12 +190,11 @@ impl Import {
             15.,
             85.,
             14.,
-            &format!(
-                "Fallback material   ‹  {}  ›",
-                self.materials
-                    .get(self.material)
-                    .map_or("none", String::as_str)
-            ),
+            &match self.media() {
+                Some(MediaKind::Mesh)=>"GLB   Mesh and animations".to_owned(),
+                Some(MediaKind::Sound)=>"WAV   Spatial sound".to_owned(),
+                None=>format!("Fallback material   ‹  {}  ›",self.materials.get(self.material).map_or("none",String::as_str)),
+            },
             ACCENT,
         );
         p.text(
@@ -172,7 +204,7 @@ impl Import {
             if rebuilding {
                 "Preparing replacement…"
             } else if self.worker.is_some() {
-                "Converting model…"
+                "Reading asset…"
             } else if self.replace.is_some() {
                 "Enter   Reimport in place"
             } else {
@@ -241,7 +273,7 @@ impl Editor {
                     return Some(Err(e));
                 }
             }
-            KeyCode::ArrowLeft | KeyCode::ArrowRight if mods.is_empty() && !ui.materials.is_empty() => {
+            KeyCode::ArrowLeft | KeyCode::ArrowRight if mods.is_empty() && ui.media().is_none() && !ui.materials.is_empty() => {
                 let len = ui.materials.len();
                 ui.material = (ui.material
                     + if code == KeyCode::ArrowLeft {
@@ -273,6 +305,20 @@ impl Editor {
         ui.worker = None;
         let replaced = ui.replace.is_some();
         let outcome = result.and_then(|prepared| {
+            let prepared = match prepared {
+                Prepared::Media(job) => {
+                    let asset=scene.commit_media_import(job)?;
+                    let changed=asset.undo.is_some();
+                    self.palette=None;
+                    if let Some(change)=asset.undo {self.remember_edit(change);}
+                    self.reveal_dock_media(asset.kind,&asset.name);
+                    let action=if !changed {"Unchanged"} else if replaced {"Reimported"} else {"Imported"};
+                    log::info!("{action} {} {} as {}",asset.kind.definition(),asset.name,asset.path.display());
+                    self.status(Some(format!("{action} {} {}",asset.kind.definition(),asset.name)));
+                    return Ok(changed)
+                }
+                Prepared::Model(model) => model,
+            };
             if let Some((name, grid)) = prepared.replacement() {
                 if let Some(live) = live {
                     live.check_model_replacement(name, grid.size)?;

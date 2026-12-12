@@ -317,6 +317,15 @@ impl Editor {
                     "Place {name}    Click a surface    Esc  Cancel"
                 )));
             }
+            Filter::Meshes | Filter::Sounds => {
+                let kind = kind.media().unwrap();
+                let media = self.studio.state.gallery.media.choice(scene, kind, &name)?;
+                self.dock_media(scene, media)?;
+                self.focus_dock(Focus::Viewport);
+                self.status(Some(format!(
+                    "Place {name}    Click a surface or drop onto a parent    Esc  Cancel"
+                )));
+            }
             Filter::Materials => {
                 self.cancel_assets();
                 self.arm_material(scene, &name)?;
@@ -448,6 +457,15 @@ impl Editor {
                     return changed.map(Into::into);
                 }
             }
+            Action::Listen(i) => {
+                let g = &mut self.studio.state.gallery;
+                g.choose(i);
+                let (Filter::Sounds, name) = g.get().cloned().context("Choose a sound")? else {
+                    return Ok(Request::Handled);
+                };
+                self.focus_dock(Focus::Assets);
+                self.listen(scene, &name)?;
+            }
             Action::Reimport => {
                 let (kind, name) = self
                     .studio
@@ -456,7 +474,12 @@ impl Editor {
                     .get()
                     .cloned()
                     .context("Select a file model")?;
-                ensure!(kind == Filter::Models, "Select a file model");
+                if let Some(media) = kind.media() {
+                    self.reimport_media(scene, media, &name)?;
+                    self.focus_dock(Focus::Assets);
+                    return Ok(Request::Handled);
+                }
+                ensure!(kind == Filter::Models, "Select a file asset");
                 self.dock_asset(scene, &name)?;
                 if let Err(error) = self.asset_key(scene, KeyR, Mods::empty()) {
                     self.cancel_assets();
@@ -657,13 +680,19 @@ impl Editor {
                 return self.arrange(scene, head, arg);
             }
             "find" | "select" => Action::Entity(resolve_entity(scene, arg)?),
-            "place" | "prefab" => {
+            "listen" => {
+                self.listen(scene, arg)?;
+                return Ok(Request::Handled);
+            }
+            "place" | "prefab" | "mesh" | "sound" => {
+                self.studio.state.timeline = None;
                 let g = &mut self.studio.state.gallery;
                 g.query.clear();
-                g.filter(if head == "prefab" {
-                    Filter::Prefabs
-                } else {
-                    Filter::All
+                g.filter(match head {
+                    "prefab" => Filter::Prefabs,
+                    "mesh" => Filter::Meshes,
+                    "sound" => Filter::Sounds,
+                    _ => Filter::All,
                 });
                 g.update(scene, 0., 0.);
                 if !g.find(arg) && head == "place" {
@@ -754,7 +783,7 @@ impl Editor {
                 }
                 Action::Timeline(timeline::Control::Assign)
             }
-            "marker" | "duration" | "key" | "copyclip" | "time" => {
+            "marker" | "duration" | "key" | "copyclip" | "time" | "cue" => {
                 return self.timeline_command(scene, live, head, arg)
             }
             "inspector" => Action::Focus(Focus::Inspector),
@@ -1047,6 +1076,17 @@ impl Editor {
             F5 if repeat => return Ok(handle),
             F5 => Action::Play,
             Space if shift => Action::Solo,
+            Space
+                if plain
+                    && focus == Focus::Assets
+                    && self.studio.state.timeline.is_none()
+                    && matches!(self.studio.state.gallery.get(), Some((Filter::Sounds, _))) =>
+            {
+                if repeat {
+                    return Ok(handle);
+                }
+                Action::Listen(self.studio.state.gallery.selected)
+            }
             Escape if self.palette.is_some() || self.brush.is_some() || self.browser.is_some() => {
                 return Ok(None)
             }

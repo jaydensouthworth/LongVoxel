@@ -53,7 +53,15 @@ const COMMANDS: &[(&str, &str, &str)] = &[
         "Turn a linked instance into ordinary scene entities",
         "",
     ),
-    ("import", "Import a model file", "i"),
+    ("import", "Import VOX, OBJ, GLB or WAV", "i"),
+    ("mesh ", "Place a mesh actor", ""),
+    ("sound ", "Place a spatial sound", ""),
+    (
+        "listen ",
+        "Preview a sound, or stop with no argument",
+        "Space",
+    ),
+    ("cue ", "Bind a sound to the selected animation event", ""),
     ("brush ", "Set brush size in voxels", "b"),
     ("material ", "Brush with the chosen material", ""),
     ("editmat ", "Edit a palette entry", "m"),
@@ -252,9 +260,21 @@ impl Line {
                     }
                 }
             }
-            "place" | "prefab" => {
-                for (kind, label) in [("model", "Model"), ("template", "Linked prefab")] {
-                    if head == "prefab" && kind == "model" {
+            "listen" | "cue" => {
+                for (key, _) in scene.defs("sound") {
+                    if matches(key) {
+                        add(key, "Spatial sound", true);
+                    }
+                }
+            }
+            "place" | "prefab" | "mesh" | "sound" => {
+                for (kind, label) in [
+                    ("model", "Voxel model"),
+                    ("template", "Linked prefab"),
+                    ("mesh", "Mesh actor"),
+                    ("sound", "Spatial sound"),
+                ] {
+                    if head != "place" && head != if kind == "template" { "prefab" } else { kind } {
                         continue;
                     }
                     for (key, _) in scene.defs(kind) {

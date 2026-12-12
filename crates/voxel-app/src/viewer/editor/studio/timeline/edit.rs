@@ -90,6 +90,12 @@ impl Panel {
         self.row.checked_sub(1).context("Choose a bone track first")
     }
 
+    pub(super) fn event(&self) -> Result<&str> {
+        ensure!(self.clip.name == self.clip.assigned, "Assign the clip first with Enter");
+        ensure!(self.row == 0, "Select an event in the first row");
+        Ok(&self.clip.markers[self.point()?].name)
+    }
+
     fn point(&self) -> Result<usize> {
         self.point
             .context("Select an event or key first. Use H or L to jump")
@@ -267,6 +273,32 @@ impl Editor {
             .as_mut()
             .context("Select an actor")?;
         panel.refresh(scene, live.map(|l| &l.animation.meshes))?;
+        if head == "cue" {
+            use voxel_scene::{
+                audio::{AudioEmitter, Playback},
+                file::Record, kinds::Transform, IdText, import::MediaKind,
+            };
+            panel.pause();
+            let event = panel.event()?.to_owned();
+            if arg.is_empty() {
+                self.prompt(Prompt::Command, "cue ")?;
+                return Ok(Request::Handled);
+            }
+            let file = scene.media_file(MediaKind::Sound, arg)?;
+            ensure!(file.is_file(), "Missing sound file {}", file.display());
+            let id = IdText::mint();
+            let mut emitter = Record::new(&id.0, &format!("{arg} @ {event}"))
+                .with(&Transform::default())?
+                .with(&AudioEmitter {
+                    sound: arg.into(),
+                    playback: Playback::OnMarker(event.clone()),
+                    ..Default::default()
+                })?;
+            emitter.parent = Some(scene.id_text(panel.clip.entity).cloned().context("Actor no longer present")?);
+            self.apply_edit(scene, Change::Add(emitter))?;
+            self.status(Some(format!("Bound {arg} to {event}")));
+            return Ok(Request::Changed);
+        }
         let field = match head {
             "marker" => Field::Marker,
             "key" => Field::Key,

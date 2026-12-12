@@ -42,6 +42,7 @@ pub(super) enum Control {
     Lane(usize),
     Edit(Field),
     Remove,
+    Cue,
     Loop,
     Assign,
 }
@@ -445,6 +446,7 @@ impl Editor {
                 }
             }
             KeyM => Edit(Field::Marker),
+            KeyC if !repeat && !shift => Cue,
             KeyI => Edit(if state.timeline.as_ref()?.row == 0 {
                 if state.timeline.as_ref()?.point.is_none() {
                     Field::Marker
@@ -497,6 +499,12 @@ impl Editor {
         panel.refresh(scene, meshes)?;
         match op {
             Open | Close => unreachable!(),
+            Cue => {
+                panel.event()?;
+                panel.pause();
+                self.prompt(Prompt::Command, "cue ")?;
+                return Ok(Request::Handled);
+            }
             Play => {
                 if panel.running.is_some() {
                     panel.pause();

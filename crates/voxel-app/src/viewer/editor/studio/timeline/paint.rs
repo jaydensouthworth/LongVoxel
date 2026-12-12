@@ -189,6 +189,10 @@ impl Panel {
             right -= 74.;
             button(ui, right, 74., "+ event", Edit(Field::Marker), GOLD);
         }
+        if right - x > 82. && self.event().is_ok() {
+            right -= 82.;
+            button(ui, right, 76., "+ sound", Cue, BLUE);
+        }
         if right - x > 82. && can_edit {
             right -= 82.;
             button(ui, right, 76., "+ copy", Edit(Field::Copy), PURPLE);
@@ -229,7 +233,7 @@ impl Panel {
             if let Some(i) = self.point {
                 (
                     format!(
-                        "{}    @ {:.3}s    i  Rename",
+                        "{}    @ {:.3}s    i  Rename    c  Cue",
                         self.clip.markers[i].name, self.time
                     ),
                     Some(Control::Edit(Field::Rename)),

@@ -1,6 +1,6 @@
 //! Spatial mono sources mixed to a 48 kHz stereo listener.
 mod output;
-pub use output::Player;
+pub use output::{Audition, Player};
 mod channel;
 use channel::Channel;
 mod wave;

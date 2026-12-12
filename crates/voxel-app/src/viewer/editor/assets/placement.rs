@@ -65,9 +65,32 @@ impl Placement {
         dir: DVec3,
         hit: VoxelHit<()>,
     ) -> Option<Preview> {
+        let lo = -DVec3::from(grid.pivot) * voxel;
+        let size = DVec3::from_array(grid.size.map(f64::from)) * voxel;
+        self.on_box(
+            Bounds {
+                lo: lo.to_array(),
+                hi: (lo + size).to_array(),
+            },
+            voxel,
+            position,
+            dir,
+            hit,
+        )
+    }
+
+    pub(super) fn on_box(
+        self,
+        bounds: Bounds,
+        voxel: f64,
+        position: DVec3,
+        dir: DVec3,
+        hit: VoxelHit<()>,
+    ) -> Option<Preview> {
         let axis = super::super::brush::entry_face(hit.entry_normal, dir)?;
         let point = position / voxel;
-        let size = DVec3::from_array(grid.size.map(f64::from));
+        let low = DVec3::from(bounds.lo) / voxel;
+        let size = DVec3::from(bounds.hi) / voxel - low;
         let q = rotation(self.angles).quat().as_dquat().normalize();
         let scale = f64::from(self.scale);
         let half = DMat3::from_quat(q).abs() * (size * (0.5 * scale));
@@ -86,7 +109,7 @@ impl Placement {
         let sign = f64::from(hit.entry_normal[axis]);
         center[axis] =
             hit.voxel[axis] as f64 + sign.max(0.) + sign * (half[axis] + self.lift / voxel);
-        let at = (center - q * ((size * 0.5 - DVec3::from(grid.pivot)) * scale)) * voxel;
+        let at = (center - q * ((size * 0.5 + low) * scale)) * voxel;
         Some(Preview {
             at,
             bounds: Bounds {
@@ -99,7 +122,7 @@ impl Placement {
 
 impl Palette {
     pub(in crate::viewer::editor) fn placing(&self) -> bool {
-        self.import.is_none() && self.chosen.is_some()
+        self.import.is_none() && (self.chosen.is_some() || self.media.is_some())
     }
     pub(in crate::viewer::editor) fn model(&self) -> Option<(&str, PrefabGrid)> {
         self.chosen
@@ -113,7 +136,9 @@ impl Palette {
         self.layers.get(self.layer).map(String::as_str)
     }
     pub(in crate::viewer::editor) fn cycle_layer(&mut self, by: isize) {
-        if !self.layers.is_empty() {
+        if let Some(media) = &mut self.media {
+            media.cycle(by);
+        } else if !self.layers.is_empty() {
             self.layer = (self.layer as isize + by).rem_euclid(self.layers.len() as isize) as usize;
         }
     }
@@ -121,14 +146,19 @@ impl Palette {
         &self,
         voxel: f64,
     ) -> Option<(Bounds, SelectionTransform)> {
-        let (_, grid) = self.model()?;
-        let lo = -DVec3::from(grid.pivot) * voxel;
-        let size = DVec3::from_array(grid.size.map(f64::from)) * voxel;
-        Some((
+        let bounds = if let Some(media) = self.media.as_ref() {
+            media.bounds
+        } else {
+            let (_, grid) = self.model()?;
+            let lo = -DVec3::from(grid.pivot) * voxel;
+            let size = DVec3::from_array(grid.size.map(f64::from)) * voxel;
             Bounds {
                 lo: lo.into(),
                 hi: (lo + size).into(),
-            },
+            }
+        };
+        Some((
+            bounds,
             SelectionTransform {
                 rotation: rotation(self.placement.angles)
                     .quat()

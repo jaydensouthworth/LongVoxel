@@ -344,7 +344,7 @@ impl Editor {
                 m.command("Reload from disk", ":reload", "reload");
                 m.action("Save", "^S", A::Save).split = true;
                 m.action("Save as...", "^Sh-S", A::Files(File::SaveAs));
-                m.action("Import model...", "i", A::Import).split = true;
+                m.action("Import asset...", "i", A::Import).split = true;
                 m.command("Save and quit", ":wq", "wq").split = true;
                 m.command("Quit", ":q", "quit");
             }
@@ -420,11 +420,13 @@ impl Editor {
                 m.action("All assets", "", A::Filter(Filter::All));
                 m.action("Models", "", A::Filter(Filter::Models));
                 m.action("Prefabs", "", A::Filter(Filter::Prefabs));
+                m.action("Meshes", "", A::Filter(Filter::Meshes));
+                m.action("Sounds", "", A::Filter(Filter::Sounds));
                 m.action("Materials", "", A::Filter(Filter::Materials));
                 m.action("New material...", "M", A::Material(material::Control::New))
                     .split = true;
                 m.prompt("Edit material...", "m", "editmat ");
-                m.action("Import model...", "i", A::Import);
+                m.action("Import asset...", "i", A::Import);
                 m.prompt("Export prefab...", "", "export ").enabled = selected;
             }
             Tab::Selection => {
@@ -454,15 +456,15 @@ impl Editor {
                     }
                     Some((kind, _)) => {
                         m.action("Place in scene", "Enter", A::Asset(gallery.selected));
-                        if *kind == Filter::Models {
-                            m.action("Reimport model", "R", A::Reimport);
+                        if *kind == Filter::Models || kind.media().is_some() {
+                            m.action("Reimport asset", "R", A::Reimport);
                         }
                     }
                     None => {}
                 }
                 m.action("New material...", "M", A::Material(material::Control::New))
                     .split = true;
-                m.action("Import model...", "i", A::Import);
+                m.action("Import asset...", "i", A::Import);
             }
             Tab::Field => {
                 let ins = &s.inspector;

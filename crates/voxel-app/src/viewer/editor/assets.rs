@@ -1,5 +1,7 @@
 //! Scene model palette and a true-voxel surface preview. A click authors one entity.
 mod import;
+mod media;
+pub(super) use media::Media;
 mod placement;
 pub(super) use placement::{rotation, Placement, Snap};
 pub(super) use import::Import;
@@ -45,6 +47,7 @@ pub(super) struct Palette {
     members: Vec<(String, PrefabGrid)>,
     chosen: Option<(String, PrefabGrid)>,
     template: bool,
+    pub(super) media: Option<Media>,
     pub(super) placement: Placement,
     ghost: Option<(u64, Option<voxel_engine::ghost::Volume>)>,
     revision: Option<std::path::PathBuf>,
@@ -92,6 +95,7 @@ impl Palette {
             members: vec![],
             chosen: None,
             template: false,
+            media: None,
             placement: Placement::default(),
             ghost: None,
             revision: None,
@@ -253,22 +257,19 @@ impl Palette {
         pixel: [f64; 2],
         plane: Option<voxel_engine::grid::Plane>,
     ) -> Result<Option<Preview>> {
-        let Some((_, grid)) = &self.chosen else {
-            return Ok(None);
-        };
+        if !self.placing() {return Ok(None);}
         let Some(dir) = ray(camera, view, pixel) else {
             return Ok(None);
         };
         let Some(hit) = super::brush::visible_surface(scene, live, camera.pos, dir, plane)? else {
             return Ok(None);
         };
-        Ok(self.placement.on_surface(
-            *grid,
-            scene.frame().voxel_m,
-            camera.pos + dir * hit.distance_m,
-            dir,
-            hit,
-        ))
+        let point=camera.pos + dir * hit.distance_m;
+        let voxel=scene.frame().voxel_m;
+        if let Some(media)=&self.media {
+            return Ok(self.placement.on_box(media.bounds, voxel,point,dir,hit))
+        }
+        Ok(self.placement.on_surface(self.chosen.as_ref().unwrap().1,voxel,point,dir,hit))
     }
 }
 
@@ -330,7 +331,7 @@ impl Editor {
     }
 
     pub(super) fn dock_placing(&self) -> bool {
-        self.palette.as_ref().is_some_and(|p| p.import.is_some() || (p.chosen.is_some() && !self.rebuilding()))
+        self.palette.as_ref().is_some_and(|p| p.import.is_some() || (p.placing() && !self.rebuilding()))
     }
 
     pub(super) fn toggle_assets(&mut self, scene: &Scene) -> Result<()> {
@@ -420,7 +421,7 @@ impl Editor {
             return Ok(());
         };
         if p.import.is_some() { return Ok(()); }
-        let (Some(_), Some(panel), Some(cursor)) = (&p.chosen, &self.picture, self.cursor) else {
+        let (true, Some(panel), Some(cursor)) = (p.placing(), &self.picture, self.cursor) else {
             p.clear_query();
             return Ok(());
         };
@@ -567,9 +568,15 @@ impl Editor {
     ) -> Result<()> {
         let p = self.palette.as_ref().context("Choose a model")?;
         let settings = p.placement;
-        let (model, _) = p.chosen.as_ref().context("Choose a model")?;
+        let model = p.media.as_ref().map(|m|&m.name).or_else(||p.chosen.as_ref().map(|(key,_)|key)).context("Choose an asset")?;
         let transform = Transform { at: at.into(), rot: rotation(settings.angles), scale: settings.scale };
-        let (change, id) = if p.template {
+        let (change, id) = if let Some(media)=&p.media {
+            ensure!(scene.media_file(media.kind,model)?==media.file, "Asset changed. Choose it again");
+            let text = IdText::mint();
+            let mut record = media.apply(Record::new(&text.0, model).with(&transform)?)?;
+            record.parent = parent.map(|id| scene.id_text(id).cloned().context("Missing parent")).transpose()?;
+            (Change::Add(record),text.id()?)
+        } else if p.template {
             scene.instantiate(model, parent, transform)?
         } else {
             let (layer, define) = match p.layers.get(p.layer) {
@@ -611,7 +618,11 @@ impl Editor {
     pub(super) fn refresh_asset_layers(&mut self, scene: &Scene) -> Result<()> {
         if let Some(palette) = &mut self.palette {
             let current = Palette::open(scene)?;
-            if current.layers != palette.layers || current.names != palette.names {
+            let changed_media=palette.media.as_ref().is_some_and(|m|scene.media_file(m.kind,&m.name).ok().as_ref()!=Some(&m.file));
+            if changed_media && self.studio.mounted {
+                self.palette=None;
+                self.picture=None;
+            } else if current.layers != palette.layers || current.names != palette.names || changed_media {
                 self.palette = Some(current);
                 self.picture = None;
             } else if let (Some((name, _)), Some(path)) = (&palette.chosen, &palette.revision) {

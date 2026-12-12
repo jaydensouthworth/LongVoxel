@@ -6,7 +6,7 @@ use super::{
     Action, Focus, Prompt, State,
 };
 use std::collections::HashMap;
-use voxel_scene::Scene;
+use voxel_scene::{import::MediaKind, Scene};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub(super) enum Filter {
@@ -14,14 +14,25 @@ pub(super) enum Filter {
     All,
     Models,
     Prefabs,
+    Meshes,
+    Sounds,
     Materials,
 }
 impl Filter {
+    pub fn media(self) -> Option<MediaKind> {
+        match self {
+            Self::Meshes => Some(MediaKind::Mesh),
+            Self::Sounds => Some(MediaKind::Sound),
+            _ => None,
+        }
+    }
     fn label(self) -> &'static str {
         match self {
             Self::All => "all",
             Self::Models => "models",
             Self::Prefabs => "prefabs",
+            Self::Meshes => "meshes",
+            Self::Sounds => "sounds",
             Self::Materials => "materials",
         }
     }
@@ -42,6 +53,7 @@ pub(super) struct Gallery {
     material_version: u64,
     thumbs: HashMap<String, Option<Thumbnail>>,
     templates: HashMap<String, Option<Thumbnail>>,
+    pub media: super::media::Library,
     set: Option<(String, Vec<(String, voxel_engine::source::PrefabGrid)>)>,
 }
 
@@ -51,6 +63,14 @@ impl Gallery {
         self.filter(Filter::Models);
         self.reveal = Some(name.into());
         self.thumbs.remove(name);
+    }
+    pub fn reveal_media(&mut self, kind: MediaKind, name: &str) {
+        self.query.clear();
+        self.filter(match kind {
+            MediaKind::Mesh => Filter::Meshes,
+            MediaKind::Sound => Filter::Sounds,
+        });
+        self.reveal = Some(name.into());
     }
     pub fn reveal_material(&mut self, name: &str) {
         self.query.clear();
@@ -62,6 +82,7 @@ impl Gallery {
         self.revision = None;
         self.thumbs.clear();
         self.templates.clear();
+        self.media.clear();
     }
     pub fn in_set(&self) -> bool {
         self.set.is_some()
@@ -107,6 +128,8 @@ impl Gallery {
                 for (kind, name) in [
                     (Filter::Models, "model"),
                     (Filter::Prefabs, "template"),
+                    (Filter::Meshes, "mesh"),
+                    (Filter::Sounds, "sound"),
                     (Filter::Materials, "material"),
                 ] {
                     if !matches!(self.filter, Filter::All) && kind != self.filter {
@@ -145,6 +168,7 @@ impl Gallery {
         if h <= 0. || w <= 0. {
             return;
         }
+        self.media.shrink(cols * self.rows);
         if self.thumbs.len() + self.templates.len() > 128 {
             self.thumbs.clear();
             self.templates.clear();
@@ -165,6 +189,8 @@ impl Gallery {
                     Thumbnail::new(scene, name)
                 };
                 self.thumbs.insert(name.clone(), thumb);
+            } else if let Some(kind) = kind.media() {
+                self.media.request(scene, kind, name);
             } else if *kind == Filter::Prefabs && !self.templates.contains_key(name) {
                 self.templates
                     .insert(name.clone(), Thumbnail::template(scene, name));
@@ -193,7 +219,7 @@ impl Gallery {
         if let Some(i) = self
             .items
             .iter()
-            .position(|(kind, key)| matches!(kind, Filter::Models | Filter::Prefabs) && key == name)
+            .position(|(kind, key)| *kind != Filter::Materials && key == name)
         {
             self.choose(i);
             true
@@ -250,7 +276,12 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
             (Filter::Models, 66.),
             (Filter::Prefabs, 78.),
             (Filter::Materials, 93.),
+            (Filter::Meshes, 68.),
+            (Filter::Sounds, 68.),
         ] {
+            if filter.media().is_some() && w - x < width + 119. {
+                continue;
+            }
             let active = filter == gallery.filter;
             let hover = ui.target(x, 6., width, 28., Action::Filter(filter));
             if active || hover {
@@ -299,7 +330,8 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
     let reimport = w - x > 380.
         && focus
         && gallery.get().is_some_and(|(k, n)| {
-            *k == Filter::Models && scene.model_file(n).ok().flatten().is_some()
+            k.media().is_some()
+                || (*k == Filter::Models && scene.model_file(n).ok().flatten().is_some())
         });
     let add_material = !reimport && w - x > 208.;
     let right = if reimport || add_material { 216. } else { 110. };
@@ -437,6 +469,24 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
                     thumbnail::albedo(color, 0.67),
                 );
             }
+            Filter::Meshes | Filter::Sounds => {
+                let kind = kind.media().unwrap();
+                gallery.media.draw(ui, kind, key, cx, cy, height);
+                let (icon, color) = match kind {
+                    MediaKind::Sound => (Icon::Sound, BLUE),
+                    MediaKind::Mesh => (Icon::Walker, PURPLE),
+                };
+                ui.icon(icon, x + 13., y + 13., 14., color);
+                if kind == MediaKind::Sound {
+                    let playing = state.listening.as_ref() == Some(key);
+                    ui.small_button(
+                        x + width - 22.,
+                        y + 15.,
+                        if playing { Icon::Stop } else { Icon::Play },
+                        Action::Listen(i - 1),
+                    );
+                }
+            }
             Filter::All => unreachable!(),
         }
         let name = key.rsplit('/').next().unwrap_or(key);
@@ -468,11 +518,11 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
     let label = if rebuilding {
         "Rebuilding world"
     } else if input.busy() {
-        "Converting model"
+        "Reading asset"
     } else if input.replacing().is_some() {
-        "Reimport model"
+        "Reimport asset"
     } else {
-        "Import model"
+        "Import asset"
     };
     ui.label(39., 20., w - 99., Mono, 18., label, WHITE);
     if let Some(name) = input.replacing() {
@@ -500,35 +550,50 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
                 path_w - 28.,
                 Mono,
                 14.,
-                "Drop .vox, .obj or .import.ron here, or paste a path",
+                "Drop a VOX, OBJ, GLB, WAV or .import.ron file here, or paste a path",
                 DIM,
             );
         }
     }
     let line = y + if ui.h > 159. { 42. } else { 34. };
     if !busy {
-        if w > 525. {
-            ui.label(15., line, 126., Mono, 16., "Fallback material", MUTED);
-        }
-        let x = if w > 525. { 148. } else { 14. };
-        let len = (w - x - 153.).clamp(62., 190.);
-        ui.box_at(x, line - 14., len, 28., BASE);
-        for (p, txt, key) in [
-            (x, "‹", KeyCode::ArrowLeft),
-            (x + len - 24., "›", KeyCode::ArrowRight),
-        ] {
-            let hot = ui.target(p, line - 14., 24., 28., Action::ImportKey(key));
-            ui.center(
-                p,
+        if let Some(kind) = input.media() {
+            ui.label(
+                15.,
                 line,
-                24.,
+                w - 160.,
                 Mono,
-                23.,
-                txt,
-                if hot { WHITE } else { ACCENT },
+                15.,
+                match kind {
+                    MediaKind::Mesh => "GLB   Direct mesh with materials, skinning and clips",
+                    MediaKind::Sound => "WAV   Spatial sound   16-bit PCM, mono or stereo",
+                },
+                PURPLE,
             );
+        } else {
+            if w > 525. {
+                ui.label(15., line, 126., Mono, 16., "Fallback material", MUTED);
+            }
+            let x = if w > 525. { 148. } else { 14. };
+            let len = (w - x - 153.).clamp(62., 190.);
+            ui.box_at(x, line - 14., len, 28., BASE);
+            for (p, txt, key) in [
+                (x, "‹", KeyCode::ArrowLeft),
+                (x + len - 24., "›", KeyCode::ArrowRight),
+            ] {
+                let hot = ui.target(p, line - 14., 24., 28., Action::ImportKey(key));
+                ui.center(
+                    p,
+                    line,
+                    24.,
+                    Mono,
+                    23.,
+                    txt,
+                    if hot { WHITE } else { ACCENT },
+                );
+            }
+            ui.center(x + 24., line, len - 48., Mono, 15., input.fallback(), WHITE);
         }
-        ui.center(x + 24., line, len - 48., Mono, 15., input.fallback(), WHITE);
         let hot = ui.target(
             w - 137.,
             line - 14.,

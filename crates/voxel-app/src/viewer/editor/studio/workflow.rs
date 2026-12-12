@@ -1486,3 +1486,93 @@ fn timeline_glb_preview_is_transient_and_event_undo_survives_play() -> Result<()
     assert!(e.tick_timeline(&s, &meshes).is_none());
     Ok(())
 }
+
+#[test]
+fn file_mesh_on_the_ground_and_an_event_emitter_survive_history_and_reload() -> Result<()> {
+    use voxel_scene::{
+        audio::{AudioEmitter, Playback},
+        mesh::MeshActor,
+    };
+    let (dir, mut s, mut e, view, cam) = starter("core:flat")?;
+    let root = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    for (scene, file, name, filter) in [
+        ("audio", "chime.wav", "chime", Filter::Sounds),
+        ("courier", "courier.glb", "courier", Filter::Meshes),
+    ] {
+        keys(&mut e, &mut s, &[KeyI])?;
+        let path = root.scene(scene).parent().unwrap().join(file);
+        enter(&mut e, &mut s, path.to_str().unwrap())?;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = e.poll_import(&mut s, None) {
+                assert!(result?);
+                break;
+            }
+            ensure!(Instant::now() < deadline, "import timed out");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let g = &mut e.studio.state.gallery;
+        g.update(&s, 1400., 230.);
+        assert_eq!(g.get(), Some(&(filter, name.into())));
+    }
+    ex(&mut e, &mut s, "mesh courier")?;
+    keys(&mut e, &mut s, &[KeyL, KeyL])?;
+    let media = e.palette.as_ref().unwrap().media.as_ref().unwrap();
+    let lower = media.bounds.lo[1];
+    assert_eq!(media.setting(), "stride");
+    e.update_scale(1.);
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    let id = e.selected_id().unwrap();
+    let t = s.typed::<Transform>(id).unwrap().clone();
+    assert_eq!(s.typed::<MeshActor>(id).unwrap().clip, "stride");
+    assert!(
+        (t.at[1] + lower).abs() < 1e-5,
+        "rest feet should touch Y=0, got {} + {lower}",
+        t.at[1]
+    );
+    let meshes = s.meshes()?;
+    keys(&mut e, &mut s, &[F8])?;
+    ex(&mut e, &mut s, "time 0.20")?;
+    ex(&mut e, &mut s, "marker step")?;
+    e.tick_timeline(&s, &meshes).context("preview lost")?;
+    keys(&mut e, &mut s, &[KeyC])?;
+    enter(&mut e, &mut s, "chime")?;
+    assert_eq!(e.selected_id(), Some(id));
+    assert_eq!(s.audio().len(), 1);
+    let active = |s: &Scene| match s.audio()[0].cue.as_ref() {
+        Some(voxel_audio::Cue::Named {
+            owner,
+            name,
+            offset,
+        }) => {
+            assert_eq!(*owner, id.0);
+            assert_eq!(&**name, "step");
+            assert_eq!(*offset, glam::DVec3::ZERO);
+        }
+        _ => panic!("missing named cue"),
+    };
+    active(&s);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!(s.audio().is_empty());
+    send(&mut e, &mut s, KeyR, None, Mods::CONTROL)?;
+    active(&s);
+    keys(&mut e, &mut s, &[F8])?;
+    ex(&mut e, &mut s, "sound chime")?;
+    keys(&mut e, &mut s, &[KeyL])?;
+    e.update_scale(1.);
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    let sound = e.selected_id().unwrap();
+    assert_eq!(
+        s.typed::<AudioEmitter>(sound).unwrap().playback,
+        Playback::Loop
+    );
+    s.save()?;
+    let path = Project::find(&dir)?.scene("start");
+    let reopened = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    assert_eq!(reopened.audio().len(), 2);
+    assert!(reopened.audio().iter().any(|x| x.looping));
+    assert!(reopened.audio().iter().any(|x| x.cue.is_some()));
+    assert_eq!(reopened.typed::<MeshActor>(id).unwrap().clip, "stride");
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

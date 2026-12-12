@@ -23,7 +23,7 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 | Run commands | **:** or **Ctrl+P**, then type a few letters. Cycle with **Tab**, **Shift+Tab** or **Ctrl+N/P**. Up and Down recall commands. **Enter** runs one. **Ctrl+U** clears back to the start, **Ctrl+W** deletes the preceding word. |
 | Documents | **Ctrl+N** new, **Ctrl+O** open, **Ctrl+S** save, **Ctrl+Shift+S** copy. `:reload` reloads from disk. A prompt protects unsaved edits. `:wq` saves and quits. `:q!` discards changes. |
 | Viewport | Hold right mouse to fly with **WASD** and **E/Q**, **Shift** fast, **Ctrl** slow. Middle mouse pans, **Shift** + middle orbits, scroll zooms towards the pointer. **F** frames the selection. |
-| Place and edit | In Assets select a model or prefab, then click the surface. **I** imports a model and **R** reimports the asset. In the scene **W E R** select move, rotate or uniform scale. **Ctrl** snaps a drag. **Esc** cancels. In the viewport arrow keys and **Page Up/Down** move by one voxel, **Shift** by one metre. |
+| Place and edit | Select an asset and click a surface. **I** imports a file and **R** reimports the selected asset. In the scene **W E R** select move, rotate or uniform scale. **Ctrl** snaps a drag. **Esc** cancels. In the viewport arrow keys and **Page Up/Down** move by one voxel, **Shift** by one metre. |
 | Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. The inspector edits the active row. |
 | Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture input, **Esc** to release. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
 | History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
@@ -76,6 +76,37 @@ skinned GLB. GLB keys and durations belong to the source file. The
 scene can still edit the event rows and choose the active clip.
 The [marker example](../assets/scenes/footsteps/) uses events to
 trigger sound during play.
+
+## Meshes and audio
+
+Use **I** with a file path or `project://` path. For example, import
+`project://assets/scenes/courier/courier.glb` and
+`project://assets/scenes/audio/chime.wav` into a new flat scene.
+The **meshes** and **sounds** tabs show the actual geometry and waveform.
+Filters, **/** and the command line work on these assets.
+
+- Press **Space** on a sound tile or click its play icon. Repeat to stop.
+  `:listen chime` auditions it at the center of the stereo field.
+  `:listen` stops a preview. This uses an independent audio worker.
+  Leaving Edit stops the preview.
+- Drag the courier onto a surface or use `:mesh courier`. Before placing
+  it, use **L** to cycle between the rest pose and its clips. Click the
+  destination to create a `MeshActor`. The outline and contact offset
+  use the skinned mesh at rest. Motion may extend beyond that box.
+- `:sound chime` arms a spatial `AudioEmitter`. Use **L** for once, loop
+  or manual playback. Drop on an entity to attach it at local zero.
+- Select a courier with the **stride** clip, open **F8**, enter
+  `:time 0.20` and `:marker step`. Press **c** on the selected event
+  or click **+ sound**, then choose `chime` and press **Enter**.
+  The equivalent is `:cue chime`. It adds a child emitter listening for
+  **step** on that actor. **F5** runs the animation and fires its events.
+  Scrubbing remains silent. The binding follows the event name across
+  clips. If you rename an event, change its emitter's playback field too.
+
+With **Ctrl+4** focused on a tile, press **R** after editing the original.
+The importer checks the new file and keeps the previous revision for
+undo. [Project source tracking](asset-index.md#mesh-and-audio-revisions)
+describes what travels with a build.
 
 ## Placing assets
 

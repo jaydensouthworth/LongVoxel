@@ -5,11 +5,11 @@ use super::draw::{Color, Ui};
 use glam::{IVec2, Vec3};
 use voxel_scene::Scene;
 
-const WIDTH: usize = 104;
-const HEIGHT: usize = 80;
+pub(super) const WIDTH: usize = 104;
+pub(super) const HEIGHT: usize = 80;
 
 pub struct Thumbnail {
-    image: Vec<[u8; 4]>,
+    pub(super) image: Vec<[u8; 4]>,
 }
 
 pub(super) fn albedo(c: [f32; 3], light: f32) -> Color {

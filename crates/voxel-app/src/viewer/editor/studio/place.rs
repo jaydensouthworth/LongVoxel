@@ -251,7 +251,20 @@ fn button(ui: &mut Ui, x: f32, y: f32, w: f32, text: &str, op: Control, active: 
 }
 
 pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
-    let Some((name, grid)) = p.model() else {
+    let (name, icon, description) = if let Some(media) = &p.media {
+        let icon = match media.kind {
+            voxel_scene::import::MediaKind::Sound => Icon::Sound,
+            voxel_scene::import::MediaKind::Mesh => Icon::Walker,
+        };
+        (media.name.as_str(), icon, media.description.clone())
+    } else if let Some((name, grid)) = p.model() {
+        let [x, y, z] = grid.size;
+        (
+            name,
+            if p.linked() { Icon::Link } else { Icon::Cube },
+            format!("{x} x {y} x {z} vox"),
+        )
+    } else {
         return;
     };
     let w = ui.w;
@@ -262,24 +275,9 @@ pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
         Icon::Close,
         Action::Placement(Control::Cancel),
     );
-    ui.icon(
-        if p.linked() { Icon::Link } else { Icon::Cube },
-        24.,
-        68.,
-        19.,
-        ACCENT,
-    );
+    ui.icon(icon, 24., 68., 19., ACCENT);
     ui.label(44., 67., w - 58., Bold, 17., name, WHITE);
-    let [x, y, z] = grid.size;
-    ui.label(
-        15.,
-        97.,
-        w - 29.,
-        Mono,
-        14.,
-        &format!("{x} x {y} x {z} vox"),
-        MUTED,
-    );
+    ui.label(15., 97., w - 29., Mono, 14., &description, MUTED);
     ui.box_at(14., 116., w - 28., 1., EDGE);
     ui.label(15., 137., w - 29., Bold, 15., "Transform", BLUE);
     button(ui, w - 83., 137., 69., "reset", Control::Reset, false);
@@ -340,13 +338,21 @@ pub(super) fn draw(ui: &mut Ui, state: &State, p: &Palette, scene: &Scene) {
     );
     y += by;
     if !p.linked() {
-        ui.label(15., y, 70., Mono, 15., "Layer", TEXT);
+        let title = match p.media.as_ref().map(|m| m.kind) {
+            Some(voxel_scene::import::MediaKind::Sound) => "Sound",
+            Some(voxel_scene::import::MediaKind::Mesh) => "Clip",
+            None => "Layer",
+        };
+        ui.label(15., y, 70., Mono, 15., title, TEXT);
         button(
             ui,
             field_x,
             y,
             w - field_x - 15.,
-            p.layer().unwrap_or("+ placements"),
+            p.media
+                .as_ref()
+                .map(|m| m.setting())
+                .unwrap_or_else(|| p.layer().unwrap_or("+ placements")),
             Control::Layer(1),
             false,
         );

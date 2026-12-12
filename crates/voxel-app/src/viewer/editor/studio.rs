@@ -14,6 +14,7 @@ mod input;
 mod inspector;
 mod layout;
 mod material;
+mod media;
 mod menu;
 mod motions;
 mod place;
@@ -90,6 +91,7 @@ enum Action {
     Expand(Id),
     Collapse,
     Asset(usize),
+    Listen(usize),
     Filter(Filter),
     Toggle(usize),
     Enabled,
@@ -145,6 +147,8 @@ struct State {
     world: Option<world::World>,
     material: Option<material::Draft>,
     gallery: gallery::Gallery,
+    audition: voxel_audio::Audition,
+    listening: Option<String>,
     timeline: Option<timeline::Panel>,
     files: Option<files::Picker>,
     menu: Option<menu::Menu>,
@@ -322,6 +326,8 @@ impl Editor {
             panel.pause();
             panel.cancel();
         }
+        self.studio.state.audition.stop();
+        self.studio.state.listening = None;
         self.studio.state.playing = playing;
         self.studio.state.menu = None;
         self.studio.state.dirty = true;
@@ -457,6 +463,19 @@ impl Editor {
         state.placing =
             self.palette.as_ref().is_some_and(|p| p.placing()) && state.playing.is_none();
         let mut regions = std::mem::take(&mut state.repaint);
+        if state.listening.is_some() {
+            if let Some(result) = state.audition.poll() {
+                state.listening = None;
+                regions |= 1 << 4;
+                if let Err(error) = result {
+                    self.notice = Some(format!("Preview failed   {error:#}"));
+                    regions |= STATUS;
+                }
+            }
+        }
+        if state.gallery.media.changed() {
+            regions |= 1 << 4;
+        }
         if state.dirty || self.studio.stamp != Some(stamp) {
             state.update(scene, selected);
             regions = u8::MAX;

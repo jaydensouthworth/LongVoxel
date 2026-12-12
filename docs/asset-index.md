@@ -69,3 +69,18 @@ reg.maker_input("game:town", "data/streets.ron");
 the layer requesting it. Find the enclosing project there. Declaring an
 input associates it with every scene using the maker. The packager also
 accepts `--include FILE` for data read outside the asset graph.
+
+## Mesh and audio revisions
+
+Use `Scene::plan_media_import` for a standalone GLB or 16-bit PCM WAV.
+Pass `MediaKind::Mesh` or `MediaKind::Sound`. The returned job can run on a
+worker while the viewport stays active. `Scene::commit_media_import`
+checks that the target still matches and returns the inverse change.
+A change to the source can go through `plan_media_reimport` and the same
+commit path. A broken GLB revision or removal of a required animation
+clip leaves the old definition intact.
+
+`Scene::media_file` resolves the active file relative to its defining
+layer. `media_source` recovers the tracked input and fingerprint for
+managed revisions. A runtime package needs the active asset. Include
+`--sources` for an editable package with the input and tracking metadata.

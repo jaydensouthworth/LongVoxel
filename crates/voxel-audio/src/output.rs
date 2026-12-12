@@ -30,7 +30,59 @@ mod backend {
     }
 }
 
+/// A single editor preview with its own transport. Never replaces or
+/// advances a game's listener, emitters or pending one-shots.
+#[derive(Default)]
+pub struct Audition {
+    player: Player,
+    done: Option<mpsc::Receiver<Result<()>>>,
+}
+
+impl Audition {
+    const CENTER: Listener = Listener {
+        at: glam::DVec3::ZERO,
+        right: glam::DVec3::X,
+    };
+    /// Replace any outstanding preview and decode the file on the audio thread.
+    pub fn play(&mut self, file: std::path::PathBuf, gain: f32) -> Result<()> {
+        let source = Source {
+            id: 1,
+            file,
+            at: glam::DVec3::ZERO,
+            gain,
+            range_m: 1.,
+            looping: false,
+            cue: None,
+        };
+        source.validate()?;
+        self.stop();
+        let (tx, rx) = mpsc::channel();
+        self.player
+            .submit(&Arc::from([source]), Self::CENTER, false, Some(tx));
+        anyhow::ensure!(self.player.started(), "Cannot start audio worker");
+        self.done = Some(rx);
+        Ok(())
+    }
+    /// Send a reset even after drain so replaying the same file starts at zero.
+    pub fn stop(&mut self) {
+        if self.done.take().is_some() {
+            self.player.update(&Arc::from([]), Self::CENTER, true);
+        }
+    }
+    /// Returns once on completion or error. An explicit stop is silent.
+    pub fn poll(&mut self) -> Option<Result<()>> {
+        let result = match self.done.as_ref()?.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(_) => Err(anyhow::anyhow!("Audio worker disconnected")),
+        };
+        self.stop();
+        Some(result)
+    }
+}
+
 struct State {
+    completion: Option<mpsc::Sender<Result<()>>>,
     sources: Arc<[Source]>,
     paused: bool,
 }
@@ -96,6 +148,15 @@ impl Player {
         self.worker.is_some()
     }
     pub fn update(&mut self, sources: &Arc<[Source]>, listener: Listener, paused: bool) {
+        self.submit(sources, listener, paused, None);
+    }
+    fn submit(
+        &mut self,
+        sources: &Arc<[Source]>,
+        listener: Listener,
+        paused: bool,
+        completion: Option<mpsc::Sender<Result<()>>>,
+    ) {
         if self.worker.is_none() {
             if paused || sources.is_empty() {
                 return;
@@ -136,6 +197,7 @@ impl Player {
             worker.sources = sources.clone();
             worker.paused = paused;
             let _ = worker.sender.send(Command::Scene(State {
+                completion,
                 sources: sources.clone(),
                 paused,
             }));
@@ -166,6 +228,7 @@ fn run(
     let mut loaded: Option<Arc<[Source]>> = None;
     let mut block = [[0.; 2]; 480];
     let mut failed_output = false;
+    let mut completion: Option<mpsc::Sender<Result<()>>> = None;
     let mut commands = 0;
     loop {
         // Limit the work before the next block even if many actors
@@ -211,15 +274,26 @@ fn run(
             continue;
         }
         if let Some(Command::Scene(state)) = state {
+            completion = state.completion;
+            if completion.is_some() {
+                failed_output = false;
+            }
             if loaded
                 .as_ref()
                 .is_none_or(|old| !Arc::ptr_eq(old, &state.sources))
             {
                 if let Err(e) = mixer.sync_clips(&state.sources, |err| {
+                    if completion.is_some() {
+                        return Err(err);
+                    }
                     log::error!("audio clip: {err:#}");
                     Ok(())
                 }) {
-                    log::error!("audio scene: {e:#}");
+                    if let Some(done) = completion.take() {
+                        let _ = done.send(Err(e));
+                    } else {
+                        log::error!("audio scene: {e:#}");
+                    }
                     mixer = Mixer::default();
                     active = false;
                     sink = None;
@@ -231,6 +305,9 @@ fn run(
             paused = state.paused;
             active = !paused && mixer.playing();
             if !active {
+                if let Some(done) = completion.take() {
+                    let _ = done.send(Ok(()));
+                }
                 sink = None;
             }
             continue;
@@ -248,6 +325,9 @@ fn run(
             device.write(&block)?;
             if !mixer.playing() {
                 device.drain()?;
+                if let Some(done) = completion.take() {
+                    let _ = done.send(Ok(()));
+                }
                 active = false;
                 sink = None;
             }
@@ -256,6 +336,14 @@ fn run(
         match result {
             Ok(()) => failed_output = false,
             Err(e) => {
+                if let Some(done) = completion.take() {
+                    // Audition reports device failures immediately. Never replay
+                    // an old preview when a device reconnects.
+                    let _ = done.send(Err(e));
+                    active = false;
+                    sink = None;
+                    continue;
+                }
                 if !failed_output {
                     log::warn!("audio output: {e:#}");
                 }
@@ -263,5 +351,35 @@ fn run(
                 sink = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Audition;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn preview_decode_failure_is_observable_and_a_stop_cancels_delivery() -> anyhow::Result<()> {
+        let mut player = Audition::default();
+        assert!(player.play("missing.wav".into(), f32::NAN).is_err());
+        let missing =
+            std::env::temp_dir().join(format!("lv-no-preview-{}.wav", std::process::id()));
+        for _ in 0..2 {
+            player.play(missing.clone(), 0.4)?;
+            player.stop();
+            assert!(player.poll().is_none());
+            player.play(missing.clone(), 0.4)?;
+            let start = Instant::now();
+            loop {
+                if let Some(result) = player.poll() {
+                    assert!(result.is_err());
+                    break;
+                }
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        Ok(())
     }
 }
