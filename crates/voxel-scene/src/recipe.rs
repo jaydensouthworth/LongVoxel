@@ -1,0 +1,211 @@
+//! Game-provided starting scenes and generator parameter editing.
+//! A recipe writes ordinary layer data once. Only the generator and
+//! other runtime components are needed to play the resulting document.
+use crate::{
+    file::{raw, raw_of},
+    kinds::LayerIs,
+    package::Staging,
+    Change, Fields, Ground, Layer, Overrides, Project, Registry, Role, Scene, Target,
+};
+use anyhow::{ensure, Context, Result};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use voxel_engine::source::{RegionClass, VoxelSource};
+
+type Author = dyn Fn(&Project, &str) -> Result<Layer> + Send + Sync;
+
+#[derive(Clone)]
+pub struct SceneRecipe {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub description: &'static str,
+    author: Arc<Author>,
+}
+
+impl Registry {
+    /// Register alongside a game's generators. The new scene receives
+    /// the caller's name and path. Its references are relative to the
+    /// new scene folder, or project-relative where the kind supports it.
+    pub fn scene_recipe(
+        &mut self,
+        id: &'static str,
+        title: &'static str,
+        description: &'static str,
+        author: impl Fn(&Project, &str) -> Result<Layer> + Send + Sync + 'static,
+    ) {
+        self.recipes.insert(
+            id,
+            SceneRecipe {
+                id,
+                title,
+                description,
+                author: Arc::new(author),
+            },
+        );
+    }
+
+    pub fn scene_recipes(&self) -> impl ExactSizeIterator<Item = &SceneRecipe> {
+        self.recipes.values()
+    }
+}
+
+impl Project {
+    pub(crate) fn destination(&self, name: &str) -> Result<PathBuf> {
+        ensure!(
+            !name.is_empty()
+                && name.trim() == name
+                && !name.starts_with('.')
+                && !name.ends_with('.')
+                && !name
+                    .chars()
+                    .any(|c| c.is_control() || r#"<>:"/\|?*"#.contains(c)),
+            "Use a scene name without a path, leading dot or surrounding spaces"
+        );
+        Ok(self.scene(name))
+    }
+
+    /// Write a fresh scene only after the staged layer and its referenced
+    /// generator, materials and placeable models have opened successfully.
+    pub fn create_scene(&self, reg: &Registry, recipe: &str, name: &str) -> Result<PathBuf> {
+        let dest = self.destination(name)?;
+        let parent = dest.parent().context("missing scene folder")?;
+        let recipe = reg
+            .recipes
+            .get(recipe)
+            .with_context(|| format!("Unknown scene template {recipe:?}"))?;
+        let stage = Staging::new(parent)?;
+        let file = stage.path.join(dest.file_name().unwrap());
+        let mut root = (recipe.author)(self, name)?;
+        ensure!(
+            root.role == Role::Scene,
+            "Scene template must produce a scene root"
+        );
+        root.path = file.clone();
+        root.name = name.into();
+        fs::write(&file, root.text(Some(reg)))?;
+        let scene = Scene::read(&file, reg, &Overrides::default())?;
+        scene.voxels()?;
+        drop(scene);
+        stage.publish(parent)?;
+        Ok(dest)
+    }
+}
+
+/// Includes defaults filled in by the registered Rust parameter type.
+/// Field values are RON, including nested structures and enum variants.
+#[derive(Debug, Clone)]
+pub struct GeneratorParameters {
+    pub layer: String,
+    pub kind: String,
+    pub fields: Fields,
+}
+
+impl Scene {
+    pub fn root_file(&self) -> &Path {
+        let layers = self.stack().layers();
+        &layers[self.stack().file_layer_count() - 1].path
+    }
+
+    pub fn generator_parameters(&self) -> Result<GeneratorParameters> {
+        let (name, kind, with) = self.stage().generator()?;
+        let registered = self
+            .registry()
+            .generators
+            .get(kind.as_str())
+            .context("Unknown generator")?;
+        let fields = (registered.fields)(&with)?;
+        Ok(GeneratorParameters {
+            layer: name.into(),
+            kind,
+            fields,
+        })
+    }
+
+    /// The layer owns the complete generator specification. Change a
+    /// single parameter without rewriting other parameters or pinning
+    /// unrelated defaults. The returned edit works with plan_world_change.
+    pub fn generator_change(&self, field: &str, value: &str) -> Result<Change> {
+        let (layer, kind, with) = self.stage().generator()?;
+        let registered = self
+            .registry()
+            .generators
+            .get(kind.as_str())
+            .context("Unknown generator")?;
+        let all = (registered.fields)(&with)?;
+        ensure!(
+            all.get(field).is_some(),
+            "{kind} has no parameter {field:?}"
+        );
+        let mut written = with.into_rust::<Fields>()?;
+        written.set(field, raw(value)?);
+        let updated = raw(&written.text())?;
+        let typed = (registered.fields)(&updated)?;
+        ensure!(all != typed, "{field} is unchanged");
+        Ok(Change::Set {
+            target: Target::Def("layer".into(), layer.into()),
+            kind: String::new(),
+            field: "is".into(),
+            value: Some(raw_of(&LayerIs::Generator {
+                kind,
+                with: updated,
+            })?),
+        })
+    }
+}
+
+struct Empty;
+impl VoxelSource for Empty {
+    fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+        RegionClass::Empty
+    }
+    fn child_mask(&self, _: [i64; 3], _: i64) -> u64 {
+        0
+    }
+    fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+        0
+    }
+}
+
+pub(crate) fn register(reg: &mut Registry) {
+    reg.generator::<()>("core:empty", |_, _, _| {
+        Ok(Ground {
+            source: Arc::new(Empty),
+            terrain: None,
+        })
+    });
+    reg.scene_recipe(
+        "core:empty",
+        "Empty",
+        "Camera, sun and palette on an empty construction grid",
+        |_, _| {
+            let mut layer = starter()?;
+            layer.defs.entry("layer").entry("base").set(
+                "is",
+                raw_of(&LayerIs::Generator {
+                    kind: "core:empty".to_owned(),
+                    with: raw("()")?,
+                })?,
+            );
+            Ok(layer)
+        },
+    );
+    reg.scene_recipe(
+        "core:flat",
+        "Workshop",
+        "Level ground for building with voxel brushes, models and prefabs",
+        |_, _| starter(),
+    );
+}
+
+fn starter() -> Result<Layer> {
+    Layer::parse(
+        Path::new("starter.scene.ron"),
+        include_str!("recipe/starter.scene.ron"),
+    )
+}
+
+#[cfg(test)]
+mod tests;

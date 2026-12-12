@@ -48,6 +48,8 @@ use voxel_engine::stream::{follow_by, TreeDesc};
 use voxel_engine::window::Windowed;
 use voxel_engine::world::{BuildParams, World};
 
+mod copy;
+pub use copy::SceneCopy;
 mod rebuild;
 pub use rebuild::{RebuildPlan, StagedScene};
 

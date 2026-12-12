@@ -22,7 +22,7 @@ impl AssetIndex {
             });
     }
 
-    pub(super) fn collect(
+    pub(crate) fn collect(
         stack: &Stack,
         stage: &Stage,
         reg: &Registry,

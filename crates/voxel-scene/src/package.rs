@@ -203,7 +203,7 @@ impl Project {
                 name.display()
             );
         }
-        let mut stage = Staging::new(output)?;
+        let stage = Staging::new(output)?;
         for dir in &inputs.dirs {
             fs::create_dir_all(stage.path.join(dir))?;
         }
@@ -238,10 +238,7 @@ impl Project {
             manifest == verified,
             "the staged manifest changed before publication"
         );
-        ensure_new(output)?;
-        fs::rename(&stage.path, output)
-            .with_context(|| format!("publishing {}", output.display()))?;
-        stage.published = true;
+        stage.publish(output)?;
         Ok(manifest)
     }
 }
@@ -249,11 +246,11 @@ impl Project {
 fn ensure_new(output: &Path) -> Result<()> {
     ensure!(
         output.file_name().is_some(),
-        "choose a new directory for the package"
+        "choose a new directory"
     );
     match fs::symlink_metadata(output) {
         Ok(_) => bail!(
-            "{} already exists, choose a new package directory",
+            "{} already exists, choose a new directory",
             output.display()
         ),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -261,13 +258,22 @@ fn ensure_new(output: &Path) -> Result<()> {
     }
 }
 
-struct Staging {
-    path: PathBuf,
+pub(crate) struct Staging {
+    pub(crate) path: PathBuf,
     published: bool,
 }
 impl Staging {
-    fn new(output: &Path) -> Result<Self> {
-        let parent = output.parent().context("no parent for package")?;
+    pub(crate) fn publish(mut self, output: &Path) -> Result<()> {
+        ensure_new(output)?;
+        fs::rename(&self.path, output)
+            .with_context(|| format!("publishing {}", output.display()))?;
+        self.published = true;
+        Ok(())
+    }
+
+    pub(crate) fn new(output: &Path) -> Result<Self> {
+        ensure_new(output)?;
+        let parent = output.parent().context("destination has no parent")?;
         fs::create_dir_all(parent)?;
         let temp = parent.join(format!(
             ".longvoxel-{}-{}.building",

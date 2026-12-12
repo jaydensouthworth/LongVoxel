@@ -1,0 +1,265 @@
+use super::*;
+use crate::{CodeInfo, IdText};
+use voxel_engine::edit::Shape;
+
+struct Scratch(Project);
+
+impl Scratch {
+    fn new() -> Result<Self> {
+        let root = std::env::temp_dir().join(format!("lv-document-{}", IdText::mint()));
+        fs::create_dir(&root)?;
+        fs::write(
+            root.join("project.ron"),
+            r#"(format:1,name:"testing",cache:".cache",scenes:"levels")"#,
+        )?;
+        Ok(Self(Project::find(&root)?))
+    }
+}
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0.root);
+    }
+}
+
+#[test]
+fn publish_only_valid_scenes_inside_project_without_replacing_anything() -> Result<()> {
+    let root = Scratch::new()?;
+    let p = &root.0;
+    let mut reg = Registry::core();
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "/path",
+        "../test",
+        r"sub\folder",
+        "a/b",
+        "../new",
+        "a\nb",
+        ".git",
+        "a:",
+        "trailing ",
+        " a",
+    ] {
+        assert!(
+            p.create_scene(&reg, "core:flat", invalid).is_err(),
+            "{invalid:?}"
+        );
+    }
+    let empty = p.create_scene(&reg, "core:empty", "Test Bay")?;
+    let old = fs::read(&empty)?;
+    let blank = Scene::read(&empty, &reg, &Default::default())?;
+    assert!(blank.terrain()?.is_none());
+    assert_eq!(blank.voxels()?.voxel([-4, -5, 6]), 0);
+    assert_eq!(blank.frame().voxel_m, 0.0625);
+    assert!(blank.generator_parameters()?.fields.0.is_empty());
+    assert!(p.create_scene(&reg, "core:flat", "Test Bay").is_err());
+    assert_eq!(fs::read(&empty)?, old);
+    reg.scene_recipe("broken", "Broken", "", |_, _| {
+        Ok(Layer::new("bad", Role::Scene))
+    });
+    assert!(p.create_scene(&reg, "broken", "Invalid").is_err());
+    assert_eq!(fs::read_dir(&p.scenes_dir)?.count(), 1);
+    assert_eq!(p.scene_files()?["Test Bay"], empty);
+    Ok(())
+}
+
+#[test]
+fn generated_surface_and_authored_voxels_rebuild_undo_and_reopen_independently() -> Result<()> {
+    let root = Scratch::new()?;
+    let reg = Registry::core();
+    let file = root.0.create_scene(&reg, "core:flat", "Land")?;
+    let open = || Scene::read(&file, &reg, &Default::default());
+    let mut scene = open()?;
+    let height = |s: &Scene| s.terrain().unwrap().unwrap().height_m(0., 0., 1.);
+    let point = [-19, 10, 1];
+    let check = |s: &Scene| {
+        assert_eq!(
+            s.voxels().unwrap().voxel(point),
+            s.material("clay").unwrap()
+        )
+    };
+    assert_eq!(height(&scene), 0.);
+    assert_eq!(
+        scene
+            .generator_parameters()?
+            .fields
+            .get("depth_m")
+            .unwrap()
+            .get_ron(),
+        "0.5"
+    );
+    assert!(scene.generator_change("depth_m", "0.5").is_err());
+    assert!(scene.generator_change("height", "4.5").is_err());
+    assert!(scene.generator_change("top_m", "true").is_err());
+    scene.apply(Change::Voxels {
+        layer: "edits".into(),
+        material: "clay".into(),
+        brush: Shape::Box {
+            lo: point,
+            hi: point,
+        },
+    })?;
+    let invalid = scene.generator_change("surface", r#""no-such-material""#)?;
+    assert!(scene.plan_world_change(invalid)?.run().is_err());
+    check(&scene);
+    let change = scene.generator_change("top_m", "0.25")?;
+    let stage = scene.plan_world_change(change)?.run()?;
+    assert_eq!(height(&scene), 0.);
+    assert_eq!(height(stage.scene()), 0.25);
+    check(stage.scene());
+    let (undo, _) = stage.install(&mut scene)?;
+    let (redo, _) = scene.plan_world_change(undo)?.run()?.install(&mut scene)?;
+    assert_eq!(height(&scene), 0.);
+    check(&scene);
+    scene.plan_world_change(redo)?.run()?.install(&mut scene)?;
+    scene.save()?;
+    assert!(!fs::read_to_string(&file)?.contains("depth_m"));
+    let reopened = open()?;
+    check(&reopened);
+    assert_eq!(height(&reopened), 0.25);
+    Ok(())
+}
+
+#[test]
+fn game_code_can_supply_its_own_recipe_and_omitted_fields() -> Result<()> {
+    #[derive(serde::Serialize, serde::Deserialize, Default)]
+    #[serde(default, deny_unknown_fields)]
+    struct Sector {
+        seed: u64,
+        lanes: [f64; 2],
+    }
+
+    let root = Scratch::new()?;
+    let mut reg = Registry::core();
+    reg.pack(
+        "game",
+        CodeInfo {
+            version: 1,
+            fingerprint: 52,
+        },
+    );
+    reg.generator::<Sector>("game:dust", |_, _, _| {
+        Ok(Ground {
+            source: Arc::new(Empty),
+            terrain: None,
+        })
+    });
+    reg.scene_recipe("game:spiral", "Spiral", "", |project, name| {
+        assert_eq!(project.name, "testing");
+        assert_eq!(name, "Spiral 02");
+        let mut doc = starter()?;
+        doc.needs.push("game".into());
+        doc.defs
+            .entry("layer")
+            .entry("base")
+            .set("is", raw(r#"Generator(kind:"game:dust",with:(seed:12))"#)?);
+        Ok(doc)
+    });
+    let file = root.0.create_scene(&reg, "game:spiral", "Spiral 02")?;
+    let mut scene = Scene::read(&file, &reg, &Default::default())?;
+    assert_eq!(scene.generator_parameters()?.kind, "game:dust");
+    let change = scene.generator_change("lanes", "(1.5,2.75)")?;
+    scene
+        .plan_world_change(change)?
+        .run()?
+        .install(&mut scene)?;
+    let updated: Sector = scene.generator_parameters()?.fields.to()?;
+    assert_eq!(updated.lanes, [1.5, 2.75]);
+    assert_eq!(updated.seed, 12);
+    Ok(())
+}
+
+#[test]
+fn save_as_isolates_inherited_stores_and_includes_unsaved_brush_work() -> Result<()> {
+    let project = Scratch::new()?;
+    let p = &project.0;
+    let reg = Registry::core();
+    let base = p.create_scene(&reg, "core:flat", "base")?;
+    let file = p.scene("derived");
+    fs::create_dir(file.parent().unwrap())?;
+    fs::write(
+        &file,
+        r#"(format:1,name:"derived",role:Scene,layers:[File("../base/base.scene.ron")])"#,
+    )?;
+    let open = |path: &Path| Scene::read(path, &reg, &Default::default());
+    let mut s = open(&file)?;
+    let point = [25, 64, 32];
+    let material = |s: &Scene| s.voxels().unwrap().voxel(point);
+    let paint = |name: &str| Change::Voxels {
+        layer: "edits".into(),
+        material: name.into(),
+        brush: Shape::Box {
+            lo: point,
+            hi: point,
+        },
+    };
+    s.apply(paint("jade"))?;
+    s.save()?;
+    let plan = s.plan_save_as("stale")?;
+    s.apply(paint("clay"))?;
+    assert!(plan.run().is_err());
+    assert!(!p.scene("stale").parent().unwrap().exists());
+    s.apply(Change::Rename {
+        id: IdText("view".into()),
+        name: "Scouting camera".into(),
+    })?;
+    let copy = s.plan_save_as("annex")?.run()?;
+    assert!(s.has_unsaved_changes());
+    assert_eq!(material(&open(&base)?), s.material("jade").unwrap());
+    assert_eq!(
+        open(&file)?.stage().entity("view").unwrap().name,
+        "Main camera"
+    );
+    let mut independent = open(&copy)?;
+    assert_eq!(
+        independent.stage().entity("view").unwrap().name,
+        "Scouting camera"
+    );
+    assert_eq!(material(&independent), s.material("clay").unwrap());
+    independent.apply(paint("linen"))?;
+    independent.save()?;
+    assert_eq!(material(&open(&copy)?), s.material("linen").unwrap());
+    assert_eq!(material(&open(&base)?), s.material("jade").unwrap());
+    s.save()?;
+    assert_eq!(material(&open(&base)?), s.material("clay").unwrap());
+    assert_eq!(material(&open(&copy)?), s.material("linen").unwrap());
+    assert!(s.plan_save_as("annex")?.run().is_err());
+    Ok(())
+}
+
+#[test]
+fn save_as_carries_scene_local_templates_and_implicit_store_after_source_moves() -> Result<()> {
+    use crate::package::PackageOptions;
+    let scratch = Scratch::new()?;
+    let reg = Registry::core();
+    let foreign = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = scratch.0.root.join("playground");
+    foreign.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["waystation".into()].into(),
+            ..Default::default()
+        },
+    )?;
+    let p = Project::find(&dir)?;
+    let original = p.scene("waystation");
+    let mut s = Scene::read(&original, &reg, &Default::default())?;
+    let point = [-2, 240, 0];
+    s.apply(Change::Voxels {
+        layer: "edits".into(),
+        material: "gold".into(),
+        brush: Shape::Box {
+            lo: point,
+            hi: point,
+        },
+    })?;
+    let path = s.plan_save_as("crossroads")?.run()?;
+    fs::rename(original.parent().unwrap(), scratch.0.root.join("relocated"))?;
+    let again = Scene::read(&path, &reg, &Default::default())?;
+    assert_eq!(again.stage().entities(), s.stage().entities());
+    assert_eq!(again.voxels()?.voxel(point), s.material("gold").unwrap());
+    assert!(again.asset_index()?.missing().next().is_none());
+    Ok(())
+}

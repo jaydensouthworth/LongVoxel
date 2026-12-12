@@ -336,6 +336,7 @@ pub(crate) struct Subsystem {
 
 /// A registered generator: its parameters' key, and itself.
 pub(crate) struct Generator {
+    pub fields: Box<dyn Fn(&RawValue) -> Result<Fields> + Send + Sync>,
     pub key: Box<dyn Fn(&RawValue) -> Result<u64> + Send + Sync>,
     pub make: Box<dyn Fn(&RawValue, &Tree, &Build) -> Result<Ground> + Send + Sync>,
 }
@@ -367,6 +368,7 @@ pub struct Registry {
     pub(crate) part_order: Vec<&'static str>,
     /// Names kinds used to have, and what each is called now.
     pub(crate) aliases: BTreeMap<&'static str, &'static str>,
+    pub(crate) recipes: BTreeMap<&'static str, crate::SceneRecipe>,
     pub(crate) generators: BTreeMap<&'static str, Arc<Generator>>,
     pub(crate) model_makers: BTreeMap<&'static str, Arc<ModelMaker>>,
     pub(crate) rules: BTreeMap<&'static str, Arc<Rule>>,
@@ -392,6 +394,7 @@ impl Registry {
         let mut reg = Registry::default();
         crate::builtin::register(&mut reg);
         crate::array::register(&mut reg);
+        crate::recipe::register(&mut reg);
         // (what a simulation is made of decides no voxel: it is registered
         // apart from the file whose text is the fingerprint of the worlds
         // made by the engine's own code - and so are the kinds that are
@@ -510,6 +513,7 @@ impl Registry {
         self.generators.insert(
             kind,
             Arc::new(Generator {
+                fields: Box::new(move |with| Fields::of(&read::<P>(kind, with)?)),
                 key: Box::new(move |with| Ok(crate::key::of(&read::<P>(kind, with)?))),
                 make: Box::new(move |with, tree, build| f(&read::<P>(kind, with)?, tree, build)),
             }),
