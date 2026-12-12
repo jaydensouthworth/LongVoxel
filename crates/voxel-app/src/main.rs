@@ -194,6 +194,8 @@ struct Args {
     settle: bool,
     exact_stream: bool,
     bench_speed: Option<f32>,
+    /// Rotate the authored sun during a viewer benchmark.
+    bench_sun: bool,
     /// Height the benchmark flight holds over the ground ahead, metres.
     bench_agl: Option<f32>,
     /// Start from the long view: high over the spawn point, looking out.
@@ -315,6 +317,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         settle: false,
         exact_stream: false,
         bench_speed: None,
+        bench_sun: false,
         bench_agl: None,
         vista: false,
         stream_test: None,
@@ -446,6 +449,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--settle" => a.settle = true,
             "--exact-stream" => a.exact_stream = true,
             "--bench-speed" => a.bench_speed = Some(val().parse().unwrap()),
+            "--bench-sun" => a.bench_sun = true,
             "--bench-agl" => a.bench_agl = Some(val().parse().unwrap()),
             "--vista" => {
                 // (a --yaw, --pitch or --bench-agl after it still applies)
@@ -3428,6 +3432,15 @@ fn main() -> Result<()> {
     let tour = scene.tour()?;
     let vista = if args.vista { scene.view("vista")? } else { None };
     let spawns = scene.stage().carrying::<voxel_scene::kinds::Spawn>()?;
+    let bench_sun = if args.bench_sun {
+        anyhow::ensure!(args.view && args.bench_secs > 0., "--bench-sun requires --view --bench SECONDS");
+        let (record, sun) = scene.stage().carrying::<voxel_scene::kinds::Sun>()?
+            .into_iter().next().context("--bench-sun needs an active Sun")?;
+        log::info!("BENCH rotating {:?} at 12 degrees per second", record.id.0);
+        Some((record.id.id()?, sun))
+    } else {
+        None
+    };
     let mut flight = scene.stage().part::<Flight>(spawns[0].0)?.unwrap_or_default();
     if let Some(speed) = args.bench_speed {
         flight.speed_m_s = speed;
@@ -3712,6 +3725,7 @@ fn main() -> Result<()> {
                 display: display.expect("viewer display options"),
                 temporal_start: !args.no_ts,
                 bench_secs: args.bench_secs,
+                bench_sun,
                 after_settle,
                 exit_after_s: args.exit_after_s,
                 world: world_info,

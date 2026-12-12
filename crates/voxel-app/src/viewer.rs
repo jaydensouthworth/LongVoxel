@@ -55,6 +55,7 @@ pub struct ViewerConfig {
     pub display: crate::display::Display,
     pub temporal_start: bool,
     pub bench_secs: f32, // > 0: scripted flight, print stats, exit
+    pub bench_sun: Option<(voxel_scene::Id, voxel_scene::kinds::Sun)>,
     /// See [`AfterSettle`].
     pub after_settle: Option<AfterSettle>,
     /// > 0: the viewer closes after this many seconds.
@@ -957,6 +958,11 @@ impl App {
             // case - near geometry streaming in at speed, the whole valley
             // in view - and it never points the camera into a hillside.
             let t = self.bench_present.map_or(0.0, |start| now.duration_since(start).as_secs_f32());
+            if let Some((id, start)) = &self.cfg.bench_sun {
+                let mut sun = start.clone();
+                sun.azimuth_deg = (start.azimuth_deg + t * 12.).rem_euclid(360.);
+                self.scene.set(*id, &sun)?;
+            }
             let step = if self.bench_present.is_some() { dt.min(0.05) } else { 0.0 };
             if t >= BENCH_WARMUP_S && self.bench_skip.is_none() {
                 self.bench_skip = Some(self.dts.len());
