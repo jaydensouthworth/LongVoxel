@@ -740,7 +740,7 @@ void main() {
         light = slot;
         settled = 0u;
         if (slot != LC_NONE) {
-            uvec2 v = lcTouch(slot);
+            uvec2 v = lcTouch(slot, litAt, s, false);
             uint cnt = v.y & 0xFFu;
             bool seeded = (v.y & LC_SEEDED) != 0u;
             if (claimed) {

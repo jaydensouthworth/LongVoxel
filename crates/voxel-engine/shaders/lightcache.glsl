@@ -16,9 +16,11 @@ const uint LC_SLOTS_LOG2 = 24u;
 const uint LC_BUCKET_MASK = (1u << (LC_SLOTS_LOG2 - 2u)) - 1u;
 // value was copied from the coarser texel this surface used a moment ago
 const uint LC_SEEDED = 1u << 24;
-// Bits 26..31 hold one plus the new sun sample count while the
+// Bits 26..30 hold one plus the new sun sample count while the
 // direction changes gradually. Keep sky and local lighting converged.
 const uint LC_RELIGHT = 1u << 26;
+const uint LC_SUN_COUNT = 31u << 26;
+const uint LC_LAMP = 1u << 31;
 // stamps advance every 8 frames; entries unused this long may be evicted
 const uint LC_STALE = 96u;
 
@@ -115,7 +117,7 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
     return LC_NONE;
 }
 
-uvec2 lcTouch(uint slot) {
+uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree) {
     uvec2 v = lcValue(slot);
     uint stamp = lcStamp(slot);
     uint y = (v.y & 0xFF0000FFu) | (stamp << 8);
@@ -124,7 +126,21 @@ uvec2 lcTouch(uint slot) {
     // eight-frame tick containing the last change. The flag persists
     // even if this frame has no room in its queue for that texel.
     if (pc.phase.w > 0. && (v.y & 255u) != 0u && lcAge(v.y, slot) + 1u >= uint(pc.phase.w)) {
-        y = (y & 0x01FFFFFFu) | LC_RELIGHT;
+        y = (y & 0x81FFFFFFu) | LC_RELIGHT;
+    }
+    if (pc.lampMotion[0].w > 0. && (v.y & (255u | LC_SEEDED)) != 0u) {
+        uint age = lcAge(v.y, slot);
+        if (age + 1u >= uint(pc.lampMotion[0].w)) {
+            // A cached texel can be shared by several surface points.
+            // Expand the box by its width and err on the side of
+            // resampling, including a visit older than the swept bounds.
+            float unitM = VOXEL_M * (farTree ? pc.misc3.z : 1.);
+            vec3 at = (farTree ? point - pc.farAt.xyz : point) * unitM;
+            float pad = unitM * width;
+            if (age >= uint(pc.lampMotion[1].w) ||
+                (all(greaterThanEqual(at, pc.lampMotion[0].xyz - pad)) &&
+                 all(lessThanEqual(at, pc.lampMotion[1].xyz + pad)))) y |= LC_LAMP;
+        }
     }
     if (y != v.y) LC_Y(slot) = y;
     v.y = y;

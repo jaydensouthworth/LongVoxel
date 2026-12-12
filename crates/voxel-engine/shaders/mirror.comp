@@ -222,7 +222,7 @@ void main() {
     // (with no texel to be had: most of the sun, most of the sky)
     uint light = 39321u | (49151u << 16);
     if (slot != LC_NONE) {
-        uvec2 v = lcTouch(slot);
+        uvec2 v = lcTouch(slot, hp, s, tree != 0u);
         uint cnt = v.y & 0xFFu;
         bool seeded = (v.y & LC_SEEDED) != 0u;
         if (claimed) {

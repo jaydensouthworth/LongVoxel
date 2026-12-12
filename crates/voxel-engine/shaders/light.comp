@@ -79,6 +79,30 @@ void main() {
     float s = r.posS.w;
     float cs = r.nrmC.w;
     vec3 nrm = r.nrmC.xyz;
+    uvec2 v = lcValue(r.slot);
+    uint cnt = v.y & 0xFFu;
+    float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
+    bool relighting = (v.y & LC_SUN_COUNT) != 0u;
+    bool lampMoved = (v.y & LC_LAMP) != 0u;
+    v.y &= ~LC_LAMP;
+    vec3 geometric = nrm, shading = nrm;
+    vec3 incoming = vec3(0);
+    if (usesLocalIrradiance() && (!relighting || lampMoved || float(cnt) < want)) {
+        uint face = r.pad & 7u;
+        geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
+        shading = (r.pad & 8u) == 0u ? nrm : geometric;
+        incoming = sampleLocalLights(r.posS.xyz, shading, geometric, cs, farTree, volumetric);
+        if (lampMoved && float(cnt) >= want) {
+            // Lamp radiance is deterministic. Replace it in one visit
+            // and retain the separately accumulated indirect term.
+            if (pc.localLights.z != 0u) incoming += localUnpack(lcEmission[r.slot]);
+            LC_LOCAL(r.slot) = localPack(incoming);
+            if (!relighting) {
+                LC_Y(r.slot) = v.y;
+                return;
+            }
+        }
+    }
     // A face texel starts half a cell out, in the middle of the empty
     // neighbour; a coarse texel starts above the staircase its LOD cells
     // make of the surface.
@@ -144,21 +168,17 @@ void main() {
         }
     }
 
-    uvec2 v = lcValue(r.slot);
-    uint cnt = v.y & 0xFFu;
-    float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
     float sunAvg = float(v.x & 0xFFFFu);
-    bool relighting = v.y >= LC_RELIGHT;
     if (relighting) {
         // Follow a moving disc without restarting the sky or a lamp.
         // Once it rests, accumulate an unbiased estimate at the final
         // angle. A settled texel needs only the sun ray above.
-        uint sampleNumber = v.y >> 26;
+        uint sampleNumber = (v.y & LC_SUN_COUNT) >> 26;
         float gain = pc.phase.w == 1. ? 0.5 : 1. / float(sampleNumber);
         sunAvg += (sunVis * 65535. - sunAvg) * gain;
         if (pc.phase.w != 1.) {
             v.y = (v.y & (LC_RELIGHT - 1u)) |
-                (float(sampleNumber) >= want ? 0u : (sampleNumber + 1u) << 26);
+                (float(sampleNumber) >= min(want, 31.) ? 0u : (sampleNumber + 1u) << 26);
         }
         if (float(cnt) >= want) {
             LC_X(r.slot) = (v.x & 0xFFFF0000u) | uint(clamp(sunAvg, 0., 65535.) + 0.5);
@@ -206,10 +226,6 @@ void main() {
         }
     }
     if (usesLocalIrradiance()) {
-        uint face = r.pad & 7u;
-        vec3 geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
-        vec3 shading = (r.pad & 8u) == 0u ? nrm : geometric;
-        vec3 incoming = sampleLocalLights(r.posS.xyz, shading, geometric, cs, farTree, volumetric);
         if (pc.localLights.z != 0u) {
             vec3 dir = normalize(shading + sphere);
             vec3 indirect = vec3(0);
@@ -217,9 +233,14 @@ void main() {
                 vec3 bias = (volumetric ? dir : geometric) * (max(cs, 1.) * 0.501);
                 indirect = sampleEmission(r.posS.xyz + bias, dir, farTree);
             }
-            incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming + indirect, w);
-            if (pc.localLights.x != 0u)
-                lcEmission[r.slot] = localPack(mix(localUnpack(lcEmission[r.slot]), indirect, w));
+            if (pc.localLights.x != 0u) {
+                vec3 learned = mix(localUnpack(lcEmission[r.slot]), indirect, w);
+                lcEmission[r.slot] = localPack(learned);
+                if (lampMoved) incoming += learned;
+                else incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming + indirect, w);
+            } else {
+                incoming = mix(localUnpack(LC_LOCAL(r.slot)), indirect, w);
+            }
         }
         LC_LOCAL(r.slot) = localPack(incoming);
     }

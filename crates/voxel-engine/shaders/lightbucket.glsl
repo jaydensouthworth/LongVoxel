@@ -2,7 +2,8 @@
 // fingerprints. Values and local irradiance share their cache line.
 // x = sun and sky visibility, UNORM16 each. y = sample count (low 8),
 // last-used stamp (next 16), seed and recheck flags (bits 24/25)
-// and a gradual sun change's refinement counter (bits 26..31).
+// a gradual sun change's refinement counter (bits 26..30) and
+// a pending point-light update (bit 31).
 struct LightBucket {
     uvec4 key;
     uvec2 value[4];

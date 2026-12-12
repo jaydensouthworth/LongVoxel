@@ -56,6 +56,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 phase;       // x = blade tremble (turns), y,z = swash at the corner (radians), w = ticks since gradual sun change plus one, or zero
     uvec4 localLights; // BVH node count, cache generation, emissive materials present, bodies within lamp reach
     uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
+    vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
 } pc;
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }

@@ -125,6 +125,9 @@ pub struct FrameParams {
     pub local_lights: [u32; 4],
     /// Origin and stride of the recovery rays in the geometry buffer.
     pub hole_rect: [u32; 4],
+    /// Bounds in metres of recently changed lights, relative to the
+    /// drawing origin. w components are lighting-cache tick counts.
+    pub lamp_motion: [[f32; 4]; 2],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

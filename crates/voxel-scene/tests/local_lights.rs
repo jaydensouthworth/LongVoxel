@@ -467,3 +467,85 @@ fn continuous_sun_changes_cannot_exhaust_the_shadow_cache() -> Result<()> {
     );
     Ok(())
 }
+
+// Exercise a moving light when the camera is still, and a change
+// remembered only by cached surfaces outside the current view.
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn carried_lamp_replaces_radiance_in_view_and_on_return() -> Result<()> {
+    let (x, z) = (2_000_000, -2_000_000);
+    let mut scene = room(x, z)?;
+    scene.apply(Change::SetOff {
+        target: Target::Entity(IdText("lamp".into())),
+        off: false,
+    })?;
+    let cache = std::env::temp_dir().join(format!("longvoxel-carried-lamp-{}", std::process::id()));
+    std::fs::create_dir_all(&cache)?;
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: cache.clone(),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let mut gpu = Gpu::new(false)?;
+    let world = GpuWorld::new(&mut gpu, &built.world, 64, 256)?;
+    let mut view = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    view.inner
+        .bind_world(&gpu, &world.nodes, &world.mats, &world.normals, built.info);
+    view.inner.set_materials(&mut gpu, scene.materials())?;
+    let mut env = scene.env();
+    env.sun_intensity = 0.;
+    env.haze = 0.;
+    view.inner.set_environment(env);
+    let setup = frame(x, z);
+    let mut behind = setup;
+    behind.camera.yaw = std::f32::consts::PI;
+    let warm = scene.local_lights().1[0];
+    let cool = voxel_engine::local_light::PointLight {
+        color: [0.025, 0.2, 1.],
+        ..warm
+    };
+    let mut sample = |lamp, frames, cut, camera: &FrameSetup| -> Result<_> {
+        if cut {
+            view.inner.discard_camera_history();
+        }
+        view.inner.set_local_lights(&mut gpu, &[lamp])?;
+        for _ in 0..frames {
+            view.render(&mut gpu, camera)?;
+        }
+        Ok(patch(&view.read_pixels(&gpu)?, WIDTH / 2, HEIGHT / 2))
+    };
+    let awake = sample(warm, 96, false, &setup)?;
+    let blue = sample(cool, 32, false, &setup)?;
+    let mut far = cool;
+    far.position[2] += 44.;
+    let away = sample(far, 32, false, &setup)?;
+    let back = sample(warm, 32, false, &setup)?;
+    // Turn away. The older lamp location has left the retained sweep
+    // when we see the same receiver again.
+    sample(far, 139, true, &behind)?;
+    far.position[2] += 4.;
+    sample(far, 6, false, &behind)?;
+    let returned = sample(far, 16, true, &setup)?;
+    let mut relit = [0.; 3];
+    for i in 0..90 {
+        env.sun_dir = glam::Vec3::new(1., 1., i as f32 * 0.001).normalize();
+        view.inner.set_environment(env);
+        let mut moving = warm;
+        moving.position[0] += 0.1 * (i as f64 / 5.).sin();
+        view.inner.set_local_lights(&mut gpu, &[moving])?;
+        view.render(&mut gpu, &setup)?;
+        if i == 89 {
+            relit = patch(&view.read_pixels(&gpu)?, WIDTH / 2, HEIGHT / 2);
+        }
+    }
+    view.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    std::fs::remove_dir_all(cache)?;
+    eprintln!("carried lamp {awake:?} to {blue:?}, out {away:?}, back {back:?}, revisit {returned:?}, both moving {relit:?}");
+    assert!(awake[0] > awake[2] + 35.);
+    assert!(blue[2] > blue[0] + 35.);
+    assert!(away.iter().chain(&returned).all(|value| *value < 12.));
+    assert!((awake[0] - back[0]).abs() < 10.);
+    assert!((awake[0] - relit[0]).abs() < 20.);
+    Ok(())
+}

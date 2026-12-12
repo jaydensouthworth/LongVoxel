@@ -307,6 +307,7 @@ pub struct TraceRenderer {
     local_buffer: Buffer,
     emission_cache: Option<Buffer>,
     local_tree: crate::local_light::LightTree,
+    lamp_motion: crate::local_light::Motion,
     local_generation: u32,
     /// Last frame that changed only the direction of the sun by a
     /// fraction of the apparent disc. Converged sky samples stay useful.
@@ -937,6 +938,7 @@ impl TraceRenderer {
                 emission_cache: None,
                 local_tree: Default::default(),
                 local_generation: 0,
+                lamp_motion: Default::default(),
                 sun_changed: None,
                 environment_changed: None,
                 emissive_materials: false,
@@ -1145,9 +1147,18 @@ impl TraceRenderer {
             gpu.destroy_buffer(std::mem::replace(&mut self.local_buffer, buffer));
             self.local_uploaded = [None; 2];
         }
+        // The first or last lamp changes the cache layout. Otherwise
+        // the same surface keys, sky and emissive samples stay useful.
+        if self.local_tree.len() == 0 || node_count == 0 {
+            self.local_generation = self.local_generation.wrapping_add(1).max(1);
+            self.lamp_motion = Default::default();
+        } else if !self.lamp_motion.record(self.frame_index, &update) {
+            self.local_tree.apply(update);
+            return Ok(());
+        }
         let writes = self.local_tree.apply(update);
         for slot in &mut self.local_pending { slot.merge(&writes); }
-        self.local_generation = self.local_generation.wrapping_add(1).max(1);
+        if self.initialized { self.environment_changed = Some(self.frame_index); }
         self.note_world_changed();
         Ok(())
     }
@@ -1622,6 +1633,7 @@ impl TraceRenderer {
             misc3: self.world.far,
             local_lights: [self.local_tree.len() as u32, self.local_generation, u32::from(self.emissive_materials), 0],
             hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
+            lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {

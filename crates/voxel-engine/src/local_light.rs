@@ -5,7 +5,9 @@ use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 
 mod edit;
+mod motion;
 mod upload;
+pub(crate) use motion::Motion;
 pub(crate) use upload::LightWrites;
 #[cfg(test)]
 mod profile;
