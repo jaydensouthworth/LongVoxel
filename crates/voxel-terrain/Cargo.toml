@@ -1,0 +1,12 @@
+[package]
+name = "voxel-terrain"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+description = "Optional CPU tools for procedural LongVoxel sources"
+
+[dependencies]
+voxel-engine = {path = "../voxel-engine"}
+anyhow.workspace = true
+glam.workspace = true
+rayon.workspace = true

@@ -541,7 +541,13 @@ impl Registry {
     /// A generator of ground. `P`: its parameters, as their own type -
     /// what a `layer` row's `with` is read as, and what the cached
     /// world's key is taken of, defaults filled in (`key.rs`).
-    pub fn generator<P: Serialize + DeserializeOwned + 'static>(&mut self, kind: &'static str, f: fn(&P, &Tree, &Build) -> Result<Ground>) {
+    /// A closure can share immutable resources between several scenes in one
+    /// project. Every input affecting generated voxels must still be represented
+    /// in the serialized parameters or the pack fingerprint for disk caching.
+    pub fn generator<P: Serialize + DeserializeOwned + 'static>(
+        &mut self, kind: &'static str,
+        f: impl Fn(&P, &Tree, &Build) -> Result<Ground> + Send + Sync + 'static,
+    ) {
         self.generator_checks.remove(kind);
         self.generators.insert(
             kind,
