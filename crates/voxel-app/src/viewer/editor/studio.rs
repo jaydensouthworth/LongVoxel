@@ -1,6 +1,7 @@
 //! The window editor. Authored edits go through the same scene and undo
 //! history as the viewport. Docks occupy window pixels outside the view.
 mod chrome;
+mod command;
 mod draw;
 mod gallery;
 mod icons;
@@ -45,6 +46,9 @@ enum Action {
     Focus(Focus),
     Prompt(Prompt),
     Clear(Prompt),
+    Complete(usize),
+    Child,
+    RemovePart(String),
     Entity(Id),
     Expand(Id),
     Collapse,
@@ -92,6 +96,7 @@ struct State {
     inspector: inspector::Inspector,
     gallery: gallery::Gallery,
     input: Option<Input>,
+    line: command::Line,
     chord: Option<KeyCode>,
     preview: Option<Id>,
     quality: Option<TraceRate>,
@@ -115,8 +120,13 @@ impl State {
         let l = self.layout;
         let s = l.scale as f32;
         self.tree.update(scene, selected, l.tree.h as f32 / s);
-        self.gallery
-            .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
+        if let Some(input) = self.input.as_ref().filter(|p| p.prompt == Prompt::Command) {
+            self.line
+                .update(scene, selected, input, l.assets.h as f32 / s);
+        } else {
+            self.gallery
+                .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
+        }
         self.inspector
             .update(scene, selected, l.inspector.h as f32 / s);
         self.modified = !scene.stack().dirty().is_empty();
@@ -310,6 +320,8 @@ impl Editor {
             docks[4].paint(layout.assets, s, fonts, hover, |ui| {
                 if let Some(import) = importing {
                     gallery::import(ui, import, rebuilding);
+                } else if state.editing(Prompt::Command) {
+                    state.line.draw(ui, self.notice.as_deref())
                 } else {
                     gallery::draw(ui, state, scene)
                 }

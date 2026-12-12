@@ -176,13 +176,9 @@ impl CreateMenu {
     }
 }
 
-impl Editor {
-    fn begin_creation(&mut self, scene: &Scene, eye: Camera, exposure: f32) {
-        let parent = match self.browser.as_ref().map(|b| &b.page) {
-            Some(Page::Children { parent }) => *parent,
-            _ => self.selected_id(),
-        };
-        let menu = CreateMenu {
+impl CreateMenu {
+    fn new(scene: &Scene, eye: Camera, exposure: f32, parent: Option<Id>) -> Self {
+        Self {
             parent: parent.and_then(|id| scene.id_text(id)).cloned(),
             file: format!(
                 "File    {}",
@@ -203,7 +199,34 @@ impl Editor {
                 .map(|e| e.name.clone())
                 .collect(),
             effect: 0,
+        }
+    }
+}
+
+impl Editor {
+    pub(in crate::viewer::editor) fn create_docked(
+        &mut self, scene: &mut Scene, eye: Camera, child: bool, kind: &str, name: &str,
+    ) -> Result<()> {
+        let parent = if child { Some(self.selected_id().context("Select a parent")?) } else { None };
+        let mut menu = CreateMenu::new(scene, eye, scene.env().exposure, parent);
+        menu.kind = match kind {
+            "camera" => 0,
+            "light" => 1,
+            "emitter" => 2,
+            "empty" => 3,
+            _ => anyhow::bail!("Choose camera, light, emitter or empty"),
         };
+        menu.name = name.into();
+        let (change, id) = menu.change(scene)?;
+        self.apply_and_select(scene, change, Some(id))
+    }
+
+    fn begin_creation(&mut self, scene: &Scene, eye: Camera, exposure: f32) {
+        let parent = match self.browser.as_ref().map(|b| &b.page) {
+            Some(Page::Children { parent }) => *parent,
+            _ => self.selected_id(),
+        };
+        let menu = CreateMenu::new(scene, eye, exposure, parent);
         if self.browser.is_none() {
             self.show_browser(scene, Browser::list(scene, self.selected_id()));
         }

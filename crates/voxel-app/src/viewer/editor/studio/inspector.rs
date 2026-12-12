@@ -60,6 +60,29 @@ fn angles(rot: Rot) -> [f32; 3] {
         [a, b, 0.]
     }
 }
+/// Round rather than silently clipping significant digits. The expanded
+/// field and command line retain the authored precision, even at planet scale.
+fn compact_number(value: f64, columns: usize) -> String {
+    let exact = value.to_string();
+    if exact.len() <= columns {
+        return exact;
+    }
+    for decimals in (0..=columns.min(8)).rev() {
+        let rounded = format!("{value:.decimals$}");
+        if rounded.len() <= columns && rounded.parse::<f64>().is_ok_and(|v| v != 0. || value == 0.)
+        {
+            return rounded;
+        }
+    }
+    for decimals in (0..=columns.min(8)).rev() {
+        let exp = format!("{value:.decimals$e}");
+        if exp.len() <= columns {
+            return exp;
+        }
+    }
+    "…".into()
+}
+
 fn decimal(v: f64) -> String {
     if v == 0. {
         return "0".into();
@@ -221,10 +244,10 @@ impl Inspector {
                 name: text.into(),
             },
             Property::Parent => {
-                let p = if value.is_empty() {
+                let p = if matches!(value, "" | "/") {
                     None
                 } else {
-                    Some(scene.id(value).context("Unknown parent ID")?)
+                    Some(super::input::resolve_entity(scene, value)?)
                 };
                 scene.reparent_branch(id, p, ReparentMode::KeepWorld)?
             }
@@ -290,20 +313,27 @@ fn value(
     let hot = ui.target(x, y, w, 25., Action::Prompt(prompt));
     let focus = state.focus == Focus::Inspector && state.inspector.cursor == index;
     let editing = state.editing(prompt);
-    ui.box_at(x, y, w, 25., if hot && !editing { HOVER } else { BASE });
-    ui.border(
+    ui.box_at(
         x,
         y,
         w,
         25.,
         if editing {
-            ACCENT
+            BASE
         } else if focus {
-            [70, 121, 107]
+            ACTIVE
+        } else if hot {
+            HOVER
         } else {
-            EDGE
+            BASE
         },
     );
+    if focus || editing {
+        ui.box_at(x, y, 2., 25., ACCENT);
+        if editing {
+            ui.box_at(x, y + 24., w, 1., ACCENT);
+        }
+    }
     let pad = if let Some((c, name)) = prefix {
         ui.label(x + 6., y + 12., 18., Mono, 13., name, c);
         18.
@@ -313,9 +343,17 @@ fn value(
     if editing {
         ui.editor_text(x + pad, y + 12., w - pad - 4., state, 15.);
     } else {
+        let available = w - pad - 4.;
+        let rounded;
         let shown = match &v.property {
-            Property::Name if v.text.is_empty() => "Use entity ID",
-            Property::Parent if v.text.is_empty() => "Scene root",
+            Property::Axis(_) | Property::Turn(_) | Property::Scale => {
+                let cell = ui.width(Mono, 15., "0");
+                let n = (available / cell).floor() as usize;
+                rounded = v.text.parse::<f64>().ok().map(|v| compact_number(v, n));
+                rounded.as_deref().unwrap_or(&v.text)
+            }
+            Property::Name if v.text.is_empty() => "<entity id>",
+            Property::Parent if v.text.is_empty() => "<root>",
             _ => &v.text,
         };
         ui.label(
@@ -325,7 +363,17 @@ fn value(
             Mono,
             15.,
             shown,
-            if v.text.is_empty() { DIM } else { TEXT },
+            if v.text.is_empty() {
+                DIM
+            } else if v.text.starts_with('"') {
+                ACCENT
+            } else if v.text.starts_with('(') || v.text.parse::<f64>().is_ok() {
+                GOLD
+            } else if matches!(v.text.as_str(), "true" | "false") {
+                PURPLE
+            } else {
+                TEXT
+            },
         );
     }
 }
@@ -337,25 +385,15 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     ui.target(0., 0., w, ui.h, Action::Focus(Focus::Inspector));
     ui.bar(focus);
     ui.box_at(0., 0., 1., ui.h, EDGE);
-    ui.icon(
-        Icon::Tune,
-        22.,
-        20.,
-        16.,
-        if focus { ACCENT } else { MUTED },
-    );
-    ui.label(40., 20., w - 102., Sans, 18., "Inspector", WHITE);
-    if w > 218. {
-        ui.key(w - 38., 20., 23., "C", MUTED);
-    }
+    ui.pane(focus, "^3", Icon::Tune, "inspector", w - 10.);
     let Some(row) = selected.and_then(|id| scene.row_of(id)) else {
         ui.icon(Icon::Frame, w * 0.5, 154., 35., DIM);
-        ui.center(8., 204., w - 16., Sans, 19., "No selection", TEXT);
+        ui.center(8., 204., w - 16., Mono, 19., "No selection", TEXT);
         ui.center(
             8.,
             233.,
             w - 16.,
-            Sans,
+            Mono,
             15.,
             "Select a row or click in the scene",
             MUTED,
@@ -374,9 +412,8 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     } else {
         icons::entity(rec)
     };
-    ui.box_at(14., 54., 42., 42., ACTIVE);
-    ui.icon(icon, 35., 75., 24., ACCENT);
-    ui.label(68., 65., w - 127., Sans, 20., name, WHITE);
+    ui.icon(icon, 30., 74., 24., ACCENT);
+    ui.label(55., 64., w - 110., Bold, 18., name, WHITE);
     let source = if let Some(from) = &rec.from {
         format!("{from}  /  prefab")
     } else {
@@ -388,21 +425,22 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             .to_string_lossy()
             .into_owned()
     };
-    ui.label(69., 87., w - 117., Mono, 13., &source, MUTED);
+    ui.label(55., 87., w - 108., Mono, 13., &source, MUTED);
     let enabled = !rec.off;
     let hot = ui.target(w - 48., 55., 38., 40., Action::Enabled);
-    ui.box_at(w - 41., 65., 27., 16., if enabled { ACTIVE } else { HOVER });
-    ui.box_at(
-        w - if enabled { 28. } else { 38. },
-        68.,
-        11.,
-        10.,
+    ui.label(
+        w - 40.,
+        74.,
+        36.,
+        Bold,
+        16.,
+        if enabled { "[x]" } else { "[ ]" },
         if hot {
             WHITE
         } else if enabled {
             ACCENT
         } else {
-            MUTED
+            DIM
         },
     );
     ui.box_at(15., 112., w - 30., 1., EDGE);
@@ -427,32 +465,40 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
                     14.,
                     MUTED,
                 );
-                ui.label(38., y + 13., w - 104., Sans, 16., kind, WHITE);
+                ui.label(38., y + 13., w - 104., Bold, 16., kind, BLUE);
                 if kind == "Transform" {
-                    ui.label(w - 64., y + 13., 50., Mono, 13., "Local", MUTED);
+                    ui.label(w - 64., y + 13., 50., Mono, 13., "local", MUTED);
                 } else if kind == "View" {
-                    let hot = ui.target(w - 86., y, 82., 27., Action::Preview);
+                    let hot = ui.target(w - 112., y, 78., 27., Action::Preview);
                     let active = state.preview == selected;
                     ui.icon(
                         Icon::Eye,
-                        w - 70.,
+                        w - 96.,
                         y + 13.,
                         14.,
                         if hot || active { ACCENT } else { TEXT },
                     );
                     ui.label(
-                        w - 56.,
+                        w - 82.,
                         y + 13.,
                         46.,
-                        Sans,
+                        Mono,
                         15.,
                         if active { "Exit" } else { "Pilot" },
                         MUTED,
                     );
                 }
+                if kind != "Transform" {
+                    ui.small_button(
+                        w - 19.,
+                        y + 13.,
+                        Icon::Close,
+                        Action::RemovePart(kind.clone()),
+                    );
+                }
             }
             Row::Triple(first, title) => {
-                ui.label(15., y + 12., side - 16., Sans, 15., title, MUTED);
+                ui.label(15., y + 12., side - 16., Mono, 15., title, MUTED);
                 let width = (w - side - 11.) / 3.;
                 for axis in 0..3 {
                     let prefix = if *title == "Position" {
@@ -474,7 +520,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             }
             Row::Single(index) => {
                 let v = &inspection.values[*index];
-                ui.label(15., y + 12., side - 19., Sans, 15., &v.label, MUTED);
+                ui.label(15., y + 12., side - 19., Mono, 15., &v.label, MUTED);
                 value(ui, state, *index, side, y, w - side - 15., None);
             }
         }
@@ -498,7 +544,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         if hot { ACTIVE } else { HOVER },
     );
     ui.icon(Icon::Add, 32., y, 15., ACCENT);
-    ui.label(47., y, w - 144., Sans, 16., "Add component", TEXT);
+    ui.label(47., y, w - 144., Mono, 16., "add component", TEXT);
     ui.small_button(w - 64., y, Icon::Duplicate, Action::Duplicate);
     ui.small_button(w - 27., y, Icon::Trash, Action::Delete);
 }

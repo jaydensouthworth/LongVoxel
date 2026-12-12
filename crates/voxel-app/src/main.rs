@@ -3215,6 +3215,11 @@ fn main() -> Result<()> {
             std::process::exit(if same { 0 } else { 1 });
         }
     }
+    if std::env::args().nth(1).as_deref() == Some("--font-licenses") {
+        print!("{}\n{}", include_str!("../assets/fonts/JetBrainsMono-OFL.txt"),
+               include_str!("../../voxel-engine/assets/fonts/OFL.txt"));
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("--assets") {
         return assets::run(std::env::args().skip(2));
     }

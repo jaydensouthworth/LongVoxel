@@ -19,10 +19,10 @@ pub(super) enum Filter {
 impl Filter {
     fn label(self) -> &'static str {
         match self {
-            Self::All => "All",
-            Self::Models => "Models",
-            Self::Prefabs => "Prefabs",
-            Self::Materials => "Materials",
+            Self::All => "all",
+            Self::Models => "models",
+            Self::Prefabs => "prefabs",
+            Self::Materials => "materials",
         }
     }
 }
@@ -68,6 +68,12 @@ impl Gallery {
         self.query.clear();
         self.filter(Filter::Models);
         self.set = Some((name, members));
+    }
+    pub fn search(&mut self, value: String) {
+        self.query = value;
+        self.revision = None;
+        self.offset = 0;
+        self.selected = 0;
     }
     pub fn filter(&mut self, filter: Filter) {
         self.filter = filter;
@@ -198,19 +204,18 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
     ui.target(0., 0., w, ui.h, Action::Focus(Focus::Assets));
     ui.bar(focus);
     ui.box_at(0., 0., w, 1., EDGE);
-    ui.icon(
+    ui.pane(
+        focus,
+        "^4",
         if gallery.filter == Filter::Materials {
             Icon::Grid
         } else {
             Icon::Folder
         },
-        22.,
-        20.,
-        16.,
-        if focus { ACCENT } else { MUTED },
+        "assets",
+        118.,
     );
-    ui.label(38., 20., 63., Sans, 18., "Assets", WHITE);
-    let mut x = 109.;
+    let mut x = 129.;
     if let Some((set, _)) = &gallery.set {
         let width = (w - 242.).clamp(60., 318.);
         let hot = ui.target(x, 6., width, 28., Action::Filter(Filter::Models));
@@ -229,10 +234,10 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
         x += width;
     } else if w > 656. {
         for (filter, width) in [
-            (Filter::All, 39.),
+            (Filter::All, 42.),
             (Filter::Models, 66.),
-            (Filter::Prefabs, 69.),
-            (Filter::Materials, 81.),
+            (Filter::Prefabs, 78.),
+            (Filter::Materials, 93.),
         ] {
             let active = filter == gallery.filter;
             let hover = ui.target(x, 6., width, 28., Action::Filter(filter));
@@ -243,7 +248,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
                 x,
                 20.,
                 width,
-                Sans,
+                Mono,
                 16.,
                 filter.label(),
                 if active { ACCENT } else { TEXT },
@@ -263,7 +268,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
             w - right - search_w,
             7.,
             search_w,
-            "Search assets",
+            "filter assets",
             &gallery.query,
             Prompt::Assets,
             state,
@@ -272,15 +277,15 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
     if reimport {
         let hot = ui.target(w - 206., 5., 101., 30., Action::Reimport);
         ui.box_at(w - 206., 6., 101., 28., if hot { ACTIVE } else { HOVER });
-        ui.label(w - 196., 20., 72., Sans, 16., "Reimport", TEXT);
+        ui.label(w - 196., 20., 72., Mono, 16., "reimport", TEXT);
         ui.label(w - 127., 20., 16., Mono, 14., "R", MUTED);
     }
     if w > 190. {
         let hot = ui.target(w - 100., 5., 92., 30., Action::Import);
         ui.box_at(w - 100., 6., 91., 28., if hot { ACTIVE } else { HOVER });
         ui.icon(Icon::Import, w - 84., 20., 15., ACCENT);
-        ui.label(w - 70., 20., 48., Sans, 16., "Import", TEXT);
-        ui.center(w - 27., 20., 18., Mono, 14., "I", MUTED);
+        ui.label(w - 72., 20., 52., Mono, 15., "import", TEXT);
+        ui.center(w - 23., 20., 18., Mono, 14., "I", MUTED);
     }
     let columns = gallery.columns;
     let width = (w - 20.) / columns as f32;
@@ -291,7 +296,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
             20.,
             ui.h * 0.5 + 16.,
             w - 40.,
-            Sans,
+            Mono,
             17.,
             "No matching assets",
             MUTED,
@@ -409,7 +414,7 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
     } else {
         "Import model"
     };
-    ui.label(39., 20., w - 99., Sans, 18., label, WHITE);
+    ui.label(39., 20., w - 99., Mono, 18., label, WHITE);
     if let Some(name) = input.replacing() {
         ui.label(184., 20., w - 298., Mono, 14., name, ACCENT);
     }
@@ -454,7 +459,7 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
     let line = y + if ui.h > 159. { 42. } else { 34. };
     if !busy {
         if w > 525. {
-            ui.label(15., line, 126., Sans, 16., "Fallback material", MUTED);
+            ui.label(15., line, 126., Mono, 16., "Fallback material", MUTED);
         }
         let x = if w > 525. { 148. } else { 14. };
         let len = (w - x - 153.).clamp(62., 190.);
@@ -468,7 +473,7 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
                 p,
                 line,
                 24.,
-                Sans,
+                Mono,
                 23.,
                 txt,
                 if hot { WHITE } else { ACCENT },
@@ -493,7 +498,7 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
             w - 125.,
             line,
             65.,
-            Sans,
+            Mono,
             16.,
             if input.replacing().is_some() {
                 "Replace"

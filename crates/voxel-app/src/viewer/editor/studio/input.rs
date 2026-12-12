@@ -145,6 +145,9 @@ impl Editor {
             }
         };
         self.focus_dock(focus);
+        if p == Prompt::Command {
+            self.studio.state.line.begin();
+        }
         self.studio.state.input = Some(input);
         self.status(None);
         Ok(())
@@ -159,8 +162,7 @@ impl Editor {
                 state.tree.rebuild();
             }
             Prompt::Assets => {
-                state.gallery.query = value;
-                state.gallery.filter(state.gallery.filter);
+                state.gallery.search(value);
             }
             _ => return,
         }
@@ -182,6 +184,21 @@ impl Editor {
             self.status(None);
             return Ok(Request::Handled);
         }
+        if input.prompt == Prompt::Command {
+            let selected = self.selected_id();
+            let state = &mut self.studio.state;
+            state.line.update(
+                scene,
+                selected,
+                &input,
+                state.layout.assets.h as f32 / state.layout.scale as f32,
+            );
+            if state.line.key(&mut input, key, mods) {
+                state.input = Some(input);
+                self.notice = None;
+                return Ok(Request::Handled);
+            }
+        }
         if matches!(key, KeyCode::Enter | KeyCode::NumpadEnter) {
             let result = (|| -> Result<Request> {
                 let selected = self.selected_id();
@@ -199,7 +216,11 @@ impl Editor {
                     Prompt::Assets => {
                         self.studio.state.gallery.choose(0);
                     }
-                    Prompt::Command => return self.ex(scene, live, &input.text),
+                    Prompt::Command => {
+                        let request = self.ex(scene, live, &input.text)?;
+                        self.studio.state.line.remember(&input.text);
+                        return Ok(request);
+                    }
                     Prompt::Value(i) => {
                         ensure!(
                             input.target.is_some()
@@ -223,6 +244,9 @@ impl Editor {
             return result;
         }
         input.edit(key, text, mods);
+        if input.prompt == Prompt::Command {
+            self.studio.state.line.begin();
+        }
         self.filter_dock(input.prompt, input.text.clone());
         self.studio.state.input = Some(input);
         self.notice = None;
@@ -326,21 +350,17 @@ impl Editor {
                     _ => TraceRate::Quarter,
                 });
             }
-            Action::Create => {
+            Action::Create | Action::Child => {
                 self.cancel_assets();
                 self.close_brush();
-                let eye = self.studio.state.camera.context("Viewport not ready")?;
-                if let Some(r) = self.creation_key(
-                    scene,
-                    eye,
-                    scene.env().exposure,
-                    KeyN,
-                    None,
-                    Mods::empty(),
-                    false,
-                ) {
-                    return r.map(Into::into);
-                }
+                self.prompt(
+                    Prompt::Command,
+                    if action == Action::Child {
+                        "child "
+                    } else {
+                        "new "
+                    },
+                )?;
             }
             Action::ImportKey(key) => {
                 if let Some(changed) = self.import_key(scene, key, None, Mods::empty()) {
@@ -404,6 +424,7 @@ impl Editor {
                 return Ok(Request::Changed);
             }
             Action::AddPart => self.prompt(Prompt::Command, "add ")?,
+            Action::RemovePart(kind) => self.prompt(Prompt::Command, &format!("remove {kind}"))?,
             Action::Preview => {
                 let selected = self.selected_id();
                 let state = &mut self.studio.state;
@@ -431,14 +452,58 @@ impl Editor {
             "redo" => Action::Redo,
             "play" => Action::Play,
             "f" | "frame" => Action::Frame,
-            "new" => Action::Create,
+            "" => return Ok(Request::Handled),
+            "help" => Action::Prompt(Prompt::Command),
+            "delete" => Action::Delete,
+            "new" | "child" if arg.is_empty() => {
+                if head == "child" {
+                    Action::Child
+                } else {
+                    Action::Create
+                }
+            }
+            "new" | "child" => {
+                let (kind, name) = arg.split_once(char::is_whitespace).unwrap_or((arg, ""));
+                let eye = self.studio.state.camera.context("Viewport not ready")?;
+                self.stop_piloting();
+                self.cancel_assets();
+                self.close_brush();
+                self.create_docked(scene, eye, head == "child", kind, name)?;
+                self.focus_dock(Focus::Inspector);
+                return Ok(Request::Changed);
+            }
+            "enable" | "disable" | "reset" | "unpack" | "export" => {
+                let id = self.selected_id().context("Select an entity")?;
+                let change = match head {
+                    "reset" => scene.reset_template_overrides(id)?,
+                    "unpack" => scene.unpack_instance(id)?,
+                    "export" => scene.export_template(id, arg)?.1,
+                    _ => Change::SetOff {
+                        target: Target::Entity(
+                            scene.id_text(id).context("unknown entity")?.clone(),
+                        ),
+                        off: head == "disable",
+                    },
+                };
+                self.apply_and_select(scene, change, Some(id))?;
+                if head == "export" {
+                    self.focus_dock(Focus::Assets);
+                    let g = &mut self.studio.state.gallery;
+                    g.filter(Filter::Prefabs);
+                    g.search(String::new());
+                    g.update(scene, 0., 0.);
+                    g.find(arg);
+                    self.status(Some(format!("Exported linked prefab {arg}")));
+                }
+                return Ok(Request::Changed);
+            }
             "duplicate" => Action::Duplicate,
             "import" if arg.is_empty() => Action::Import,
             "import" => {
                 self.import_dropped(scene, std::path::Path::new(arg))?;
                 return Ok(Request::Handled);
             }
-            "find" | "select" => Action::Entity(scene.id(arg).context("Unknown entity ID")?),
+            "find" | "select" => Action::Entity(resolve_entity(scene, arg)?),
             "place" | "prefab" => {
                 let g = &mut self.studio.state.gallery;
                 g.query.clear();
@@ -468,7 +533,7 @@ impl Editor {
                         if matches!(arg, "" | "/") {
                             None
                         } else {
-                            Some(scene.id(arg).context("Unknown parent ID")?)
+                            Some(resolve_entity(scene, arg)?)
                         },
                         voxel_scene::ReparentMode::KeepWorld,
                     )?,
@@ -489,6 +554,16 @@ impl Editor {
                             _ => kind,
                         };
                         let adding = head == "add";
+                        let kind = if adding {
+                            scene
+                                .registry()
+                                .part_kinds()
+                                .find(|k| k.name.eq_ignore_ascii_case(kind))
+                                .context("Unknown component kind")?
+                                .name
+                        } else {
+                            kind
+                        };
                         ensure!(
                             rec.parts.get(kind).is_some() != adding,
                             "Component {kind} is {}",
@@ -497,7 +572,7 @@ impl Editor {
                         let fields = if !adding {
                             None
                         } else if data.is_empty() {
-                            Some(Fields::default())
+                            Some(scene.registry().part_kind(kind).and_then(|k|k.blank()).with_context(|| format!("{kind} needs fields. Supply a RON struct after its name"))?)
                         } else {
                             Some(ron::from_str::<Fields>(data)?)
                         };
@@ -563,6 +638,13 @@ impl Editor {
         let plain = mods.is_empty();
         let handle = Some(Request::Handled);
         let action = match key {
+            Digit1 if mods.control_key() => Action::Focus(Focus::Tree),
+            Digit2 if mods.control_key() => Action::Focus(Focus::Viewport),
+            Digit3 if mods.control_key() => Action::Focus(Focus::Inspector),
+            Digit4 if mods.control_key() => Action::Focus(Focus::Assets),
+            KeyP if mods.control_key() => Action::Prompt(Prompt::Command),
+            KeyN if plain => Action::Create,
+            KeyN if shift => Action::Child,
             KeyW if mods.control_key() && !repeat => {
                 self.studio.state.chord = Some(KeyW);
                 self.studio.state.dirty = true;
@@ -777,6 +859,21 @@ impl Editor {
             state.resize = Some(split);
             return Ok(Some(Request::Handled));
         }
+        if let Some(Action::Complete(index)) = self.studio.action(p).cloned() {
+            let state = &mut self.studio.state;
+            let Some(input) = state.input.as_mut().filter(|i| i.prompt == Prompt::Command) else {
+                return Ok(Some(Request::Handled));
+            };
+            let run = state.line.complete(input, index);
+            state.dirty = true;
+            self.notice = None;
+            return Ok(Some(if run {
+                self.edit_input(scene, live, KeyCode::Enter, None, Mods::empty())?
+            } else {
+                Request::Handled
+            }));
+        }
+        let state = &mut self.studio.state;
         if let Some(input) = state.input.take() {
             self.filter_dock(input.prompt, input.original);
         }
@@ -823,11 +920,34 @@ impl Editor {
         } else if l.inspector.holds(p) {
             state.inspector.scroll(lines);
         } else if l.assets.holds(p) {
-            state.gallery.scroll(lines.signum());
+            if state.editing(Prompt::Command) {
+                state.line.scroll(lines);
+            } else {
+                state.gallery.scroll(lines.signum());
+            }
         } else {
             return false;
         }
         state.dirty = true;
         true
     }
+}
+
+pub(super) fn resolve_entity(scene: &Scene, key: &str) -> Result<Id> {
+    if let Some(id) = scene.id(key) {
+        return Ok(id);
+    }
+    ensure!(!key.is_empty(), "Choose an entity");
+    let mut matches = scene
+        .stage()
+        .entities()
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.name.eq_ignore_ascii_case(key));
+    let (row, _) = matches.next().context("Unknown entity name or ID")?;
+    ensure!(
+        matches.next().is_none(),
+        "Several entities share this name. Use an ID"
+    );
+    Ok(scene.stage().id(row))
 }

@@ -12,40 +12,44 @@ use voxel_engine::{
 };
 
 pub type Color = [u8; 3];
-pub const BASE: Color = [20, 23, 27];
-pub const RAIL: Color = [24, 28, 33];
-pub const BAR: Color = [29, 33, 39];
-pub const EDGE: Color = [48, 55, 62];
-pub const DIM: Color = [115, 129, 143];
-pub const MUTED: Color = [156, 169, 183];
-pub const TEXT: Color = [209, 218, 226];
-pub const WHITE: Color = [240, 245, 247];
-pub const ACCENT: Color = [112, 226, 183];
-pub const ACTIVE: Color = [36, 73, 66];
-pub const HOVER: Color = [40, 48, 56];
-pub const GOLD: Color = [242, 192, 116];
-pub const RED: Color = [246, 134, 132];
-pub const BLUE: Color = [116, 184, 237];
-pub const PURPLE: Color = [188, 161, 231];
+pub const BASE: Color = [10, 13, 18];
+pub const RAIL: Color = [15, 18, 25];
+pub const BAR: Color = [21, 26, 35];
+pub const EDGE: Color = [43, 51, 64];
+pub const DIM: Color = [112, 128, 149];
+pub const MUTED: Color = [155, 172, 194];
+pub const TEXT: Color = [207, 219, 233];
+pub const WHITE: Color = [243, 247, 252];
+pub const ACCENT: Color = [112, 236, 190];
+pub const ACTIVE: Color = [27, 60, 57];
+pub const HOVER: Color = [31, 39, 53];
+pub const GOLD: Color = [255, 199, 123];
+pub const RED: Color = [255, 134, 141];
+pub const BLUE: Color = [126, 190, 255];
+pub const PURPLE: Color = [194, 164, 251];
 
 #[derive(Clone, Copy)]
 pub enum Font {
-    Sans,
+    Bold,
     Mono,
 }
 pub use Font::*;
 pub struct Fonts {
-    sans: OverlayFont,
+    bold: OverlayFont,
     mono: OverlayFont,
 }
 impl Default for Fonts {
     fn default() -> Self {
         let mono = FontArc::try_from_slice(include_bytes!(
-            "../../../../assets/fonts/LiberationMono-Regular.ttf"
+            "../../../../assets/fonts/JetBrainsMono-Medium.ttf"
         ))
-        .expect("editor monospace font");
+        .expect("editor regular font");
+        let bold = FontArc::try_from_slice(include_bytes!(
+            "../../../../assets/fonts/JetBrainsMono-Bold.ttf"
+        ))
+        .expect("editor bold font");
         Self {
-            sans: OverlayFont::default(),
+            bold: OverlayFont::new(bold),
             mono: OverlayFont::new(mono),
         }
     }
@@ -53,9 +57,23 @@ impl Default for Fonts {
 impl Fonts {
     fn get(&mut self, font: Font) -> &mut OverlayFont {
         match font {
-            Sans => &mut self.sans,
+            Bold => &mut self.bold,
             Mono => &mut self.mono,
         }
+    }
+    // Maintain a shared cell width for labels, values, command input and hints.
+    // JetBrains Mono advances 600 units on a 1320 unit line.
+    fn pixels(scale: f32, px: f32) -> u16 {
+        let cell = if px <= 14. {
+            7.
+        } else if px <= 16.5 {
+            8.
+        } else if px <= 18.5 {
+            9.
+        } else {
+            10.
+        };
+        (cell * scale * 2.2).round().max(1.) as u16
     }
 }
 
@@ -253,10 +271,7 @@ impl Ui<'_> {
     }
 
     pub fn width(&mut self, face: Font, px: f32, text: &str) -> f32 {
-        self.fonts
-            .get(face)
-            .width((px * self.s).round() as u16, text)
-            / self.s
+        self.fonts.get(face).width(Fonts::pixels(self.s, px), text) / self.s
     }
 
     /// Text at the vertical centre of a row, clipped to its allocated column.
@@ -266,7 +281,7 @@ impl Ui<'_> {
         }
         let clip = self.canvas.clip().intersect(self.clip(x, 0., w, self.h));
         let old = self.canvas.set_clip(Some(clip));
-        let px = (px * self.s).round() as u16;
+        let px = Fonts::pixels(self.s, px);
         let start = Vec2::new(
             (x * self.s).round(),
             (cy * self.s - 0.5 * px as f32).round(),
@@ -286,17 +301,31 @@ impl Ui<'_> {
             c,
         );
     }
-    pub fn key(&mut self, x: f32, y: f32, w: f32, text: &str, c: Color) {
-        self.box_at(x, y - 9., w, 18., BASE);
-        self.border(x, y - 9., w, 18., EDGE);
-        self.center(x, y, w, Mono, 13., text, c);
-    }
     pub fn bar(&mut self, focused: bool) {
-        self.box_at(0., 0., self.w, 39., BAR);
-        self.box_at(0., 39., self.w, 1., EDGE);
-        if focused {
-            self.box_at(0., 38., self.w, 2., ACCENT);
-        }
+        self.box_at(0., 0., self.w, 39., if focused { BAR } else { RAIL });
+        self.box_at(0., 39., self.w, 1., if focused { ACCENT } else { EDGE });
+    }
+    /// Numbered pane labels also advertise the Ctrl+number motion.
+    pub fn pane(
+        &mut self,
+        focused: bool,
+        key: &str,
+        icon: super::icons::Icon,
+        name: &str,
+        width: f32,
+    ) {
+        let tint = if focused { ACCENT } else { DIM };
+        self.label(12., 20., 23., Mono, 14., key, tint);
+        self.icon(icon, 42., 20., 15., if focused { ACCENT } else { MUTED });
+        self.label(
+            58.,
+            20.,
+            width - 58.,
+            Bold,
+            16.,
+            name,
+            if focused { ACCENT } else { TEXT },
+        );
     }
     pub fn scroll(&mut self, top: f32, h: f32, offset: usize, total: usize, visible: usize) {
         if h <= 12. || total <= visible || visible == 0 {

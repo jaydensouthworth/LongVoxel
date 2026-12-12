@@ -22,11 +22,11 @@ impl Ui<'_> {
         let active = state.editing(prompt);
         let hot = self.target(x, y, w, 26., Action::Prompt(prompt));
         self.box_at(x, y, w, 26., BASE);
-        self.border(
+        self.box_at(
             x,
-            y,
+            y + 25.,
             w,
-            26.,
+            1.,
             if active {
                 ACCENT
             } else if hot {
@@ -45,7 +45,7 @@ impl Ui<'_> {
         if active {
             self.editor_text(x + 27., y + 13., w - 37., state, 15.);
         } else if value.is_empty() {
-            self.label(x + 27., y + 13., w - 52., Sans, 15., label, MUTED);
+            self.label(x + 27., y + 13., w - 52., Mono, 15., label, MUTED);
             self.center(x + w - 24., y + 13., 20., Mono, 15., "/", DIM);
         } else {
             self.label(x + 27., y + 13., w - 50., Mono, 15., value, TEXT);
@@ -60,11 +60,11 @@ impl Ui<'_> {
         };
         let mut first = 0;
         let mut cursor = self.width(Mono, px, &i.text[..i.cursor]);
-        if cursor > width - 5. {
+        if cursor > width - 10. {
             for (byte, c) in i.text[..i.cursor].char_indices() {
                 first = byte + c.len_utf8();
                 cursor -= self.width(Mono, px, &i.text[byte..first]);
-                if cursor <= width - 5. {
+                if cursor <= width - 10. {
                     break;
                 }
             }
@@ -73,7 +73,12 @@ impl Ui<'_> {
             self.box_at(x - 1., cy - 9., (cursor + 2.).min(width), 18., ACTIVE);
         }
         self.label(x, cy, width, Mono, px, &i.text[first..], WHITE);
-        self.box_at(x + cursor, cy - 8., 1.5, 16., ACCENT);
+        let caret = x + cursor;
+        let cell = self.width(Mono, px, " ");
+        self.box_at(caret, cy - 9., cell, 18., ACCENT);
+        if let Some(ch) = i.text[i.cursor..].chars().next() {
+            self.label(caret, cy, cell, Mono, px, &ch.to_string(), BASE);
+        }
     }
 }
 
@@ -94,15 +99,28 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
     ] {
         ui.box_at(16. + dx, y - 11.5 + dy, 7., 7., c);
     }
-    ui.label(50., y, 104., Sans, 22., "LongVoxel", WHITE);
+    ui.label(52., y, 110., Bold, 19., "LongVoxel", WHITE);
     let mid = w * 0.5;
-    if w > 730. {
-        ui.icon(Icon::Chevron, 159., y, 14., DIM);
-        ui.icon(Icon::Layers, 185., y, 16., MUTED);
-        ui.label(201., y, mid - 305., Mono, 16., scene.name(), TEXT);
-        if state.modified {
-            let x = 201. + ui.width(Mono, 16., scene.name()).min(mid - 305.) + 9.;
-            ui.line([x, y], [x, y], 6., GOLD);
+    if w > 740. {
+        let available = mid - if state.playing.is_some() { 320. } else { 250. };
+        if available > 32. {
+            let file = format!("{}.scene.ron", scene.name());
+            let prefix = if available > 270. { "~/scenes/" } else { "~/" };
+            let used = ui.width(Mono, 15., prefix);
+            ui.label(166., y, used + 1., Mono, 15., prefix, DIM);
+            ui.label(
+                166. + used,
+                y,
+                available - used - 29.,
+                Mono,
+                15.,
+                &file,
+                BLUE,
+            );
+            if state.modified {
+                let x = 166. + used + ui.width(Mono, 15., &file).min(available - used - 29.) + 6.;
+                ui.label(x, y, 28., Bold, 14., "[+]", GOLD);
+            }
         }
     }
     if let Some(paused) = state.playing {
@@ -135,7 +153,7 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
                 },
             );
             ui.icon(icon, x + 14., y, 14., if i == 0 { ACCENT } else { TEXT });
-            ui.label(x + 27., y, 59., Sans, 16., label, WHITE);
+            ui.label(x + 27., y, 59., Mono, 16., label, WHITE);
             ui.label(x + 85., y, 21., Mono, 13., hint, MUTED);
         }
         if w > 940. {
@@ -144,18 +162,28 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
         return;
     }
     if w >= 530. {
-        let start = mid - 80.;
-        let hot = ui.target(start, y - 15., 80., 30., Action::Play);
-        ui.box_at(
-            start,
-            y - 15.,
-            80.,
-            30.,
-            if hot { [145, 242, 207] } else { ACCENT },
+        let x = mid - 60.;
+        let hot = ui.target(x, y - 16., 120., 32., Action::Play);
+        ui.box_at(x, y - 14., 120., 28., if hot { ACCENT } else { ACTIVE });
+        ui.label(
+            x + 10.,
+            y,
+            38.,
+            Bold,
+            14.,
+            "[F5]",
+            if hot { BASE } else { ACCENT },
         );
-        ui.icon(Icon::Play, start + 20., y, 14., BASE);
-        ui.label(start + 36., y, 43., Sans, 18., "Play", BASE);
-        ui.label(start + 91., y, 62., Mono, 14., "F5", DIM);
+        ui.icon(Icon::Play, x + 58., y, 13., if hot { BASE } else { ACCENT });
+        ui.label(
+            x + 72.,
+            y,
+            41.,
+            Bold,
+            16.,
+            "play",
+            if hot { BASE } else { ACCENT },
+        );
     }
     if w > 725. {
         ui.small_button(w - 288., y, Icon::Undo, Action::Undo);
@@ -172,8 +200,8 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
             16.,
             if state.modified { ACCENT } else { TEXT },
         );
-        ui.label(w - 184., y, 48., Sans, 16., "Save", TEXT);
-        ui.label(w - 143., y, 47., Mono, 13., "^S", MUTED);
+        ui.label(w - 184., y, 48., Mono, 16., "save", TEXT);
+        ui.label(w - 141., y, 34., Mono, 13., "^S", MUTED);
     }
     if w > 275. {
         ui.small_button(w - 89., y, Icon::Command, Action::Prompt(Prompt::Command));
@@ -188,7 +216,7 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
     ui.bar(focus);
     if let Some(paused) = state.playing {
         ui.icon(Icon::Camera, 21., 20., 17., ACCENT);
-        ui.label(40., 20., 62., Sans, 18., "Game", WHITE);
+        ui.label(40., 20., 62., Mono, 18., "Game", WHITE);
         ui.label(
             109.,
             20.,
@@ -204,35 +232,44 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
     ui.target(0., 0., w, ui.h, Action::Focus(Focus::Viewport));
     let mut x = 10.;
     if w > 560. {
-        ui.icon(
-            Icon::World,
-            21.,
-            20.,
-            16.,
-            if focus { ACCENT } else { MUTED },
-        );
-        ui.label(39., 20., 55., Sans, 18., "Scene", WHITE);
-        ui.box_at(98., 10., 1., 20., EDGE);
-        x = 110.;
+        ui.pane(focus, "^2", Icon::World, "scene", 112.);
+        ui.box_at(111., 10., 1., 20., EDGE);
+        x = 122.;
     }
-    for (icon, key, label, active) in [
-        (Icon::Move, KeyCode::KeyW, "W", tool == Tool::Move && !brush),
+    let words = w >= 900.;
+    let labels = w > 468.;
+    for (icon, key, letter, word, active) in [
+        (
+            Icon::Move,
+            KeyCode::KeyW,
+            "w",
+            "move",
+            tool == Tool::Move && !brush,
+        ),
         (
             Icon::Rotate,
             KeyCode::KeyE,
-            "E",
+            "e",
+            "rotate",
             tool == Tool::Rotate && !brush,
         ),
         (
             Icon::Scale,
             KeyCode::KeyR,
-            "R",
+            "r",
+            "scale",
             tool == Tool::Scale && !brush,
         ),
-        (Icon::Brush, KeyCode::KeyB, "B", brush),
-        (Icon::Frame, KeyCode::KeyF, "F", false),
+        (Icon::Brush, KeyCode::KeyB, "b", "brush", brush),
+        (Icon::Frame, KeyCode::KeyF, "f", "frame", false),
     ] {
-        let width = if w > 450. { 47. } else { 29. };
+        let width = if words {
+            64. + 8. * word.len() as f32
+        } else if labels {
+            47.
+        } else {
+            30.
+        };
         let action = if key == KeyCode::KeyF {
             Action::Frame
         } else {
@@ -243,15 +280,26 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
             ui.box_at(x, 6., width, 28., if active { ACTIVE } else { HOVER });
         }
         ui.icon(icon, x + 15., 20., 16., if active { ACCENT } else { TEXT });
-        if width > 30. {
+        if words {
             ui.label(
                 x + 29.,
                 20.,
-                17.,
+                width - 50.,
                 Mono,
+                15.,
+                word,
+                if active { ACCENT } else { TEXT },
+            );
+        }
+        if labels {
+            ui.center(
+                x + width - 24.,
+                20.,
+                20.,
+                Bold,
                 14.,
-                label,
-                if active { ACCENT } else { MUTED },
+                letter,
+                if active { ACCENT } else { DIM },
             );
         }
         x += width + 2.;
@@ -269,7 +317,7 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
         if hot {
             ui.box_at(w - 185., 6., 131., 28., HOVER);
         }
-        ui.label(w - 174., 20., 64., Sans, 16., "Preview", MUTED);
+        ui.label(w - 174., 20., 64., Mono, 16., "trace", MUTED);
         ui.label(w - 108., 20., 36., Mono, 15., mode, TEXT);
         ui.icon(Icon::Down, w - 67., 20., 13., MUTED);
         ui.box_at(w - 48., 10., 1., 20., EDGE);
@@ -311,21 +359,43 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
     } else {
         ("NORMAL", ACCENT)
     };
-    ui.box_at(0., 0., 83., h, c);
-    ui.center(0., y, 83., Mono, 15., mode, BASE);
+    ui.box_at(0., 0., 192., h, BAR);
+    ui.box_at(0., 0., 84., h, c);
+    for i in 0..10 {
+        let j = i as f32 * h * 0.05;
+        ui.box_at(84. + i as f32, j, 1., h - 2. * j, c);
+    }
+    ui.center(0., y, 84., Bold, 15., mode, BASE);
     let name = match state.focus {
-        Focus::Tree => "Hierarchy",
-        Focus::Assets => "Assets",
-        Focus::Inspector => "Inspector",
-        Focus::Viewport => "Viewport",
+        Focus::Tree => "hierarchy",
+        Focus::Assets => "assets",
+        Focus::Inspector => "inspector",
+        Focus::Viewport => "viewport",
     };
-    ui.label(99., y, 82., Mono, 14., name, TEXT);
+    ui.center(96., y, 94., Mono, 15., name, c);
+    ui.target(192., 0., w - 192., h, Action::Prompt(Prompt::Command));
+    let precision = if state.focus == Focus::Inspector && state.input.is_none() {
+        state
+            .inspector
+            .get(state.inspector.cursor)
+            .filter(|v| v.text.len() > 5)
+            .map(|v| {
+                format!(
+                    "{} = {}    i  Edit    j/k  Move    :  Command",
+                    v.label, v.text
+                )
+            })
+    } else {
+        None
+    };
     let content = if state.chord == Some(KeyCode::KeyW) {
         "^W  h j k l  Choose panel"
     } else if state.chord == Some(KeyCode::KeyG) {
         "g  Top"
     } else if let Some(n) = notice {
         n
+    } else if let Some(p) = &precision {
+        p.as_str()
     } else if state.input.is_some() {
         "Enter  Apply    Esc  Cancel"
     } else {
@@ -340,9 +410,9 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
         }
     };
     ui.label(
-        192.,
+        208.,
         y,
-        w - 192. - if w > 1060. { 276. } else { 12. },
+        w - 208. - if w > 1060. { 276. } else { 12. },
         Mono,
         14.,
         content,
@@ -365,7 +435,11 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
             89.,
             Mono,
             14.,
-            if state.modified { "Modified" } else { "Saved" },
+            if state.modified {
+                "[+] edited"
+            } else {
+                "written"
+            },
             if state.modified { GOLD } else { ACCENT },
         );
     }

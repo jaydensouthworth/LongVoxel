@@ -1,0 +1,338 @@
+//! The prompt belongs to the window. Results reuse the bottom pane so the
+//! scene camera, selection and inspector stay in place while typing.
+use super::{draw::*, Action, Id, Input, KeyCode, Scene};
+use std::collections::VecDeque;
+use winit::keyboard::ModifiersState as Mods;
+
+// Trailing space means completion continues with a name or value.
+const COMMANDS: &[(&str, &str, &str)] = &[
+    ("find ", "Jump to an entity by name or ID", "/"),
+    ("new ", "Create a scene root", "n"),
+    ("child ", "Create under the selected entity", "N"),
+    ("add ", "Add a registered component", ""),
+    ("remove ", "Remove a component", ""),
+    ("parent ", "Reparent without moving in world space", ""),
+    ("rename ", "Set the selected entity's name", ""),
+    ("duplicate", "Duplicate the selected branch", "^D"),
+    ("delete", "Delete the selected branch", "Del"),
+    ("enable", "Enable the selected branch", ""),
+    ("disable", "Disable the selected branch", ""),
+    ("frame", "Frame the selection", "f"),
+    ("place ", "Place a model or linked prefab", ""),
+    ("prefab ", "Place a linked prefab", ""),
+    ("export ", "Save this branch as a new prefab", ""),
+    ("reset", "Revert linked member or instance overrides", ""),
+    (
+        "unpack",
+        "Turn a linked instance into ordinary scene entities",
+        "",
+    ),
+    ("import", "Import a model file", "i"),
+    ("write", "Write modified source files", "^S"),
+    ("undo", "Undo one edit", "u"),
+    ("redo", "Redo one edit", "^R"),
+    ("play", "Play a disposable copy of the scene", "F5"),
+    ("settings", "Open graphics settings", "F2"),
+    ("tree", "Focus the hierarchy", "^1"),
+    ("scene", "Focus the viewport", "^2"),
+    ("inspector", "Focus selected components", "^3"),
+    ("assets", "Browse scene assets", "^4"),
+    ("layout", "Restore the default pane sizes", ""),
+];
+
+#[derive(Default)]
+pub(super) struct Line {
+    history: VecDeque<String>,
+    walking: Option<(usize, String)>,
+    results: Vec<Choice>,
+    highlighted: Option<usize>,
+    key: Option<(String, Option<Id>, u64)>,
+    offset: usize,
+    page: usize,
+}
+struct Choice {
+    text: String,
+    detail: String,
+    hint: &'static str,
+    run: bool,
+}
+
+impl Line {
+    pub fn begin(&mut self) {
+        self.walking = None;
+        self.reset();
+    }
+    fn reset(&mut self) {
+        self.key = None;
+        self.highlighted = None;
+        self.offset = 0;
+    }
+
+    pub fn remember(&mut self, cmd: &str) {
+        let text = cmd.trim();
+        if !text.is_empty() && self.history.back().is_none_or(|s| s != text) {
+            if self.history.len() >= 100 {
+                self.history.pop_front();
+            }
+            self.history.push_back(text.into());
+        }
+        self.begin();
+    }
+    fn assign(input: &mut Input, text: &str) {
+        input.text.clear();
+        input.text.push_str(text);
+        input.cursor = input.text.len();
+        input.replace = false;
+    }
+
+    pub fn update(&mut self, scene: &Scene, selected: Option<Id>, input: &Input, h: f32) {
+        self.page = (((h - 46.) / 26.).floor() as usize).max(1);
+        if self.key.as_ref().is_some_and(|(last, id, rev)| {
+            *last == input.text && *id == selected && *rev == scene.inspection_revision()
+        }) {
+            return;
+        }
+        self.key = Some((input.text.clone(), selected, scene.inspection_revision()));
+        self.highlighted = None;
+        self.offset = 0;
+        self.results.clear();
+        let text = input.text.trim_start();
+        let Some((head, rest)) = text.split_once(char::is_whitespace) else {
+            for &(cmd, detail, hint) in COMMANDS {
+                if cmd.starts_with(text) {
+                    self.results.push(Choice {
+                        text: cmd.into(),
+                        detail: detail.into(),
+                        hint,
+                        run: !cmd.ends_with(' ') && cmd != "delete",
+                    });
+                }
+            }
+            return;
+        };
+        let arg = rest.trim_start();
+        let term = arg.to_ascii_lowercase();
+        let matches = |s: &str| {
+            term.is_empty()
+                || s.as_bytes()
+                    .windows(term.len())
+                    .any(|w| w.eq_ignore_ascii_case(term.as_bytes()))
+        };
+        let selected = selected.and_then(|id| scene.row_of(id));
+        let record = selected.map(|i| &scene.stage().entities()[i]);
+        let mut add = |key: &str, detail: &str, run: bool| {
+            self.results.push(Choice {
+                text: format!("{head} {key}"),
+                detail: detail.into(),
+                hint: "",
+                run,
+            })
+        };
+        match head {
+            "find" | "select" | "parent" => {
+                if head == "parent" && matches("/") {
+                    add("/", "Scene root", true);
+                }
+                let mut emitted = 0;
+                for (i, r) in scene.stage().entities().iter().enumerate() {
+                    if head == "parent" && Some(i) == selected {
+                        continue;
+                    }
+                    if matches(&r.id.0) || matches(&r.name) {
+                        add(
+                            &r.id.0,
+                            if r.name.is_empty() {
+                                r.from.as_deref().unwrap_or("entity")
+                            } else {
+                                &r.name
+                            },
+                            true,
+                        );
+                        // Never build one UI string per unit in a large scene.
+                        emitted += 1;
+                        if emitted >= 128 {
+                            break;
+                        }
+                    }
+                }
+            }
+            "add" => {
+                if let Some(r) = record {
+                    for kind in scene.registry().part_kinds() {
+                        if r.parts.get(kind.name).is_none() && matches(kind.name) {
+                            let mut info = kind.fields().join("  ");
+                            let default = kind.blank().is_some();
+                            if !default {
+                                info = format!("fields required   {info}");
+                            }
+                            add(kind.name, &info, default);
+                        }
+                    }
+                }
+            }
+            "remove" => {
+                if let Some(r) = record {
+                    for (key, _) in r.parts.iter() {
+                        if matches(key) {
+                            add(key, "Remove component", false);
+                        }
+                    }
+                }
+            }
+            "place" | "prefab" => {
+                for (kind, label) in [("model", "Model"), ("template", "Linked prefab")] {
+                    if head == "prefab" && kind == "model" {
+                        continue;
+                    }
+                    for (key, _) in scene.defs(kind) {
+                        if matches(key) {
+                            add(key, label, true);
+                        }
+                    }
+                }
+            }
+            "new" | "child" => {
+                for (kind, description) in [
+                    ("empty", "Empty entity"),
+                    ("camera", "Camera from viewport"),
+                    ("light", "Point light"),
+                    ("emitter", "Particle emitter"),
+                ] {
+                    if matches(kind) {
+                        add(kind, description, true);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn scroll(&mut self, delta: isize) {
+        self.offset = self
+            .offset
+            .saturating_add_signed(delta)
+            .min(self.results.len().saturating_sub(self.page));
+    }
+
+    /// Retain the original set while cycling, including through intervening redraws.
+    pub fn complete(&mut self, input: &mut Input, index: usize) -> bool {
+        let Some(choice) = self.results.get(index) else {
+            return false;
+        };
+        Self::assign(input, &choice.text);
+        if let Some((key, _, _)) = &mut self.key {
+            key.clone_from(&input.text);
+        }
+        self.highlighted = Some(index);
+        self.offset = self
+            .offset
+            .clamp((index + 1).saturating_sub(self.page.max(1)), index);
+        choice.run
+    }
+
+    pub fn key(&mut self, input: &mut Input, key: KeyCode, mods: Mods) -> bool {
+        use KeyCode::*;
+        match key {
+            Tab | KeyP | KeyN if key == Tab || mods.control_key() => {
+                let n = self.results.len();
+                if n != 0 {
+                    let backwards = key == KeyP || mods.shift_key();
+                    let i = if backwards {
+                        self.highlighted.map_or(n - 1, |i| (i + n - 1) % n)
+                    } else {
+                        self.highlighted.map_or(0, |i| (i + 1) % n)
+                    };
+                    self.complete(input, i);
+                }
+                true
+            }
+            ArrowUp | ArrowDown => {
+                let n = self.history.len();
+                let (index, draft) = self.walking.get_or_insert_with(|| (n, input.text.clone()));
+                *index = if key == ArrowUp {
+                    index.saturating_sub(1)
+                } else {
+                    (*index + 1).min(n)
+                };
+                Self::assign(input, self.history.get(*index).unwrap_or(draft));
+                self.reset();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn draw(&self, ui: &mut Ui, notice: Option<&str>) {
+        ui.bar(true);
+        let w = ui.w;
+        ui.label(16., 20., 105., Bold, 16., ">_ command", ACCENT);
+        if let Some(error) = notice {
+            ui.label(130., 20., w - 148., Mono, 15., error, RED);
+        } else if w > 410. {
+            ui.label(
+                141.,
+                20.,
+                w - 197.,
+                Mono,
+                14.,
+                "Tab / S-Tab  complete    ↑ ↓  history    Enter  run    Esc  close",
+                MUTED,
+            );
+            ui.center(
+                w - 58.,
+                20.,
+                50.,
+                Mono,
+                14.,
+                &self.results.len().to_string(),
+                DIM,
+            );
+        }
+        let slot = (w * 0.38).min(342.);
+        for (i, item) in self
+            .results
+            .iter()
+            .enumerate()
+            .skip(self.offset)
+            .take(self.page)
+        {
+            let y = 44. + 26. * (i - self.offset) as f32;
+            let hot = ui.target(4., y, w - 8., 26., Action::Complete(i));
+            let selected = self.highlighted == Some(i);
+            if hot || selected {
+                ui.box_at(6., y, w - 12., 26., if selected { ACTIVE } else { HOVER });
+            }
+            ui.label(
+                16.,
+                y + 13.,
+                slot - 20.,
+                Mono,
+                15.,
+                &format!(":{}", item.text.trim_end()),
+                if selected || hot { ACCENT } else { WHITE },
+            );
+            ui.label(
+                slot,
+                y + 13.,
+                w - slot - 79.,
+                Mono,
+                14.,
+                &item.detail,
+                MUTED,
+            );
+            ui.center(w - 69., y + 13., 57., Mono, 14., item.hint, BLUE);
+        }
+        if self.results.is_empty() {
+            ui.label(
+                16.,
+                65.,
+                w - 32.,
+                Mono,
+                15.,
+                "Enter to execute the command as typed",
+                MUTED,
+            );
+        }
+        ui.scroll(43., ui.h - 45., self.offset, self.results.len(), self.page);
+    }
+}

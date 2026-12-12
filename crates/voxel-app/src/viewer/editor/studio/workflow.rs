@@ -207,3 +207,70 @@ fn linked_asset_preview_matches_placed_members_and_history() -> Result<()> {
     assert!(s.row_of(light).is_some());
     Ok(())
 }
+
+#[test]
+fn command_history_contextual_completion_and_nested_creation() -> Result<()> {
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &p.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    let start = s.start();
+    let start_at = start.at;
+    e.studio.state.camera = Some(Camera {
+        pos: start.at.into(),
+        yaw: 0.,
+        pitch: 0.,
+        fov_y: start.fov_deg.to_radians(),
+    });
+    send(&mut e, &mut s, Digit3, None, Mods::CONTROL)?;
+    assert_eq!(e.studio.state.focus, Focus::Inspector);
+    keys(&mut e, &mut s, &[KeyN])?;
+    enter(&mut e, &mut s, "empty Plaza")?;
+    let root = e.selected_id().context("missing new root")?;
+    assert_eq!(s.stage().entities()[s.row_of(root).unwrap()].name, "Plaza");
+    send(&mut e, &mut s, KeyP, None, Mods::CONTROL)?;
+    send(&mut e, &mut s, KeyA, Some("add Li"), Mods::empty())?;
+    keys(&mut e, &mut s, &[Tab])?;
+    assert_eq!(e.studio.state.input.as_ref().unwrap().text, "add Light");
+    keys(&mut e, &mut s, &[Enter])?;
+    assert!(s.typed::<voxel_scene::effects::Light>(root).is_some());
+    // History restores the draft when returning past the newest item.
+    send(&mut e, &mut s, Semicolon, Some(":"), Mods::SHIFT)?;
+    send(&mut e, &mut s, KeyA, Some("parent "), Mods::empty())?;
+    keys(&mut e, &mut s, &[ArrowUp])?;
+    assert_eq!(e.studio.state.input.as_ref().unwrap().text, "add Light");
+    keys(&mut e, &mut s, &[ArrowDown])?;
+    assert_eq!(e.studio.state.input.as_ref().unwrap().text, "parent ");
+    keys(&mut e, &mut s, &[Escape])?;
+    ex(&mut e, &mut s, "remove Light")?;
+    assert!(s.typed::<voxel_scene::effects::Light>(root).is_none());
+    send(&mut e, &mut s, KeyN, None, Mods::SHIFT)?;
+    enter(&mut e, &mut s, "camera Lookout")?;
+    let cam = e.selected_id().unwrap();
+    assert_eq!(
+        s.stage().entities()[s.row_of(cam).unwrap()].parent.as_ref(),
+        s.id_text(root)
+    );
+    let at = s.stage().placed(s.row_of(cam).unwrap()).at;
+    assert_eq!(at, start_at);
+    ex(&mut e, &mut s, "find Plaza")?;
+    assert_eq!(e.selected_id(), Some(root));
+    ex(&mut e, &mut s, "disable")?;
+    assert_eq!(e.selected_id(), Some(root));
+    assert!(!s.stage().in_use(s.row_of(cam).unwrap()));
+    ex(&mut e, &mut s, "enable")?;
+    assert!(s.stage().in_use(s.row_of(cam).unwrap()));
+    Ok(())
+}

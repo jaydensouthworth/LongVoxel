@@ -158,20 +158,13 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     let focus = state.focus == Focus::Tree;
     ui.bar(focus);
     ui.target(0., 0., w, 39., Action::Focus(Focus::Tree));
-    ui.icon(
-        Icon::Tree,
-        22.,
-        20.,
-        16.,
-        if focus { ACCENT } else { MUTED },
-    );
-    ui.label(38., 20., w - 88., Sans, 18., "Hierarchy", WHITE);
+    ui.pane(focus, "^1", Icon::Tree, "hierarchy", w - 44.);
     ui.small_button(w - 21., 20., Icon::Add, Action::Create);
     ui.search(
         10.,
         48.,
         w - 20.,
-        "Find entities",
+        "filter entities",
         &tree.query,
         Prompt::Tree,
         state,
@@ -179,8 +172,16 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
 
     let fold = ui.target(4., 84., w - 8., 28., Action::Collapse);
     ui.icon(Icon::Down, 18., 98., 15., if fold { ACCENT } else { MUTED });
-    ui.icon(Icon::Layers, 38., 98., 16., ACCENT);
-    ui.label(54., 98., w - 106., Mono, 15., scene.name(), TEXT);
+    ui.icon(Icon::Layers, 38., 98., 16., BLUE);
+    ui.label(
+        54.,
+        98.,
+        w - 106.,
+        Bold,
+        15.,
+        &format!("{}/", scene.name()),
+        BLUE,
+    );
     ui.center(
         w - 52.,
         98.,
@@ -204,7 +205,13 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         let enabled = stage.in_use(row);
         let hot = ui.target(2., y, w - 4., STEP, Action::Entity(id));
         let indent = (level.min(8) as f32 * 16.).min(w * 0.45);
-        let x = 16. + indent;
+        let number = tree.offset + index + 1;
+        let gutter = if w > 240. {
+            (tree.visible.len().max(10).ilog10() as f32 + 1.) * 7. + 16.
+        } else {
+            0.
+        };
+        let x = gutter + 12. + indent;
         if current || hot {
             ui.box_at(0., y, w - 1., STEP, if current { ACTIVE } else { HOVER });
             if current {
@@ -212,10 +219,26 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             }
         }
         let cy = y + STEP * 0.5;
+        if gutter > 0. {
+            let num = number.to_string();
+            let width = ui.width(Mono, 13., &num);
+            ui.label(
+                gutter - width - 8.,
+                cy,
+                width + 2.,
+                Mono,
+                13.,
+                &num,
+                if current { ACCENT } else { DIM },
+            );
+        }
         for j in 0..level.min(8) {
-            let stem = 16. + j as f32 * 16.;
+            let stem = gutter + 12. + j as f32 * 16.;
             if stem >= x {
                 break;
+            }
+            if j + 1 == level {
+                ui.box_at(stem, cy, 9., 1., EDGE);
             }
             ui.box_at(
                 stem,
@@ -269,7 +292,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             x + 35.,
             cy,
             w - x - if icon.is_some() { 68. } else { 47. },
-            Sans,
+            Mono,
             16.5,
             label,
             if !enabled {
@@ -289,7 +312,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             16.,
             TOP + 17.,
             w - 32.,
-            Sans,
+            Mono,
             16.,
             "No matching entities",
             MUTED,
@@ -309,7 +332,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         w - 20.,
         Mono,
         13.,
-        "j k  Move    h l  Fold",
+        "j/k move   h/l fold",
         MUTED,
     );
     ui.box_at(w - 1., 0., 1., ui.h, EDGE);

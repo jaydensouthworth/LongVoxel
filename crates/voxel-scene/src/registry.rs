@@ -469,6 +469,12 @@ impl Registry {
         self.aliases.get(name).copied().unwrap_or(name)
     }
 
+    /// Components available to scene tools, including registrations from game packs.
+    /// Names are stable across machines and sorted by the serialized component name.
+    pub fn part_kinds(&self) -> impl ExactSizeIterator<Item = &Kind> {
+        self.parts.values()
+    }
+
     /// What is known of the kind of part registered under this name.
     pub fn part_kind(&self, name: &str) -> Option<&Kind> {
         self.parts.get(name)
