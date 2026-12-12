@@ -93,6 +93,16 @@ pub(super) struct Dock {
 }
 
 impl Dock {
+    #[cfg(test)]
+    pub(super) fn pixels(&self) -> &[[u8; 4]] {
+        self.canvas.pixels()
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_version(&self) -> u64 {
+        self.version
+    }
+
     pub fn action(&self, p: [f64; 2]) -> Option<&Action> {
         if !self.rect.holds(p) {
             return None;

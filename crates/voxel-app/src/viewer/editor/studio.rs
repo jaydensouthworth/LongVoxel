@@ -110,8 +110,14 @@ struct Input {
     cursor: usize,
 }
 
+const INSPECTOR: u8 = 1 << 3;
+
 #[derive(Default)]
 struct State {
+    // Subset of the six persistent docks invalidated by pointer motion.
+    // Structure, selection and layout changes paint all of them.
+    repaint: u8,
+    hover_region: u8,
     layout: Layout,
     sizes: Sizes,
     focus: Focus,
@@ -183,7 +189,15 @@ pub(super) struct Studio {
 
 impl Studio {
     fn action(&self, p: [f64; 2]) -> Option<&Action> {
-        self.docks.iter().find_map(|d| d.action(p))
+        self.hit(p).1
+    }
+
+    fn hit(&self, p: [f64; 2]) -> (u8, Option<&Action>) {
+        self.docks
+            .iter()
+            .enumerate()
+            .find_map(|(index, d)| d.action(p).map(|action| (1 << index, Some(action))))
+            .unwrap_or((0, None))
     }
 
     pub fn destroy(&mut self, gpu: &mut Gpu) {
@@ -372,6 +386,14 @@ impl Editor {
         if !self.docked() {
             return Ok(());
         }
+        self.paint_docks(scene, camera);
+        for dock in &mut self.studio.docks {
+            dock.upload(gpu, slot, format)?;
+        }
+        Ok(())
+    }
+
+    fn paint_docks(&mut self, scene: &Scene, camera: &voxel_engine::types::Camera) {
         let selected = self.selected_id();
         let tool = self.tool();
         let brush = self.brush.is_some();
@@ -383,55 +405,67 @@ impl Editor {
         let fonts = self.studio.fonts.get_or_insert_with(Fonts::default);
         let docks = &mut self.studio.docks;
         state.camera = Some(*camera);
+        let mut regions = std::mem::take(&mut state.repaint);
         if state.dirty || self.studio.stamp != Some(stamp) {
             state.update(scene, selected);
-            let layout = layout;
+            regions = u8::MAX;
+        }
+        if regions != 0 {
             let hover = state.hover.as_ref();
             let s = layout.scale;
-            docks[0].paint(layout.title, s, fonts, hover, |ui| {
-                chrome::title(ui, state, scene)
-            });
-            docks[1].paint(layout.tools, s, fonts, hover, |ui| {
-                chrome::tools(ui, state, tool, brush)
-            });
-            docks[2].paint(layout.tree, s, fonts, hover, |ui| {
-                tree::draw(ui, state, scene, selected, &self.group)
-            });
-            docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
-                if let Some(draft) = &state.material {
-                    material::draw(ui, state, draft);
-                } else if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none()) {
-                    brush::draw(ui, state, scene, b);
-                } else if let Some(panel) = &state.world {
-                    world::draw(ui, state, scene, panel)
-                } else {
-                    inspector::draw(ui, state, scene, selected, self.group.len());
-                    if let Some(panel) = &state.control {
-                        panel.draw(ui);
+            if regions & (1 << 0) != 0 {
+                docks[0].paint(layout.title, s, fonts, hover, |ui| {
+                    chrome::title(ui, state, scene)
+                });
+            }
+            if regions & (1 << 1) != 0 {
+                docks[1].paint(layout.tools, s, fonts, hover, |ui| {
+                    chrome::tools(ui, state, tool, brush)
+                });
+            }
+            if regions & (1 << 2) != 0 {
+                docks[2].paint(layout.tree, s, fonts, hover, |ui| {
+                    tree::draw(ui, state, scene, selected, &self.group)
+                });
+            }
+            if regions & INSPECTOR != 0 {
+                docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
+                    if let Some(draft) = &state.material {
+                        material::draw(ui, state, draft);
+                    } else if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none())
+                    {
+                        brush::draw(ui, state, scene, b);
+                    } else if let Some(panel) = &state.world {
+                        world::draw(ui, state, scene, panel)
+                    } else {
+                        inspector::draw(ui, state, scene, selected, self.group.len());
+                        if let Some(panel) = &state.control {
+                            panel.draw(ui);
+                        }
                     }
-                }
-            });
-            docks[4].paint(layout.assets, s, fonts, hover, |ui| {
-                if let Some(files) = &state.files {
-                    files.draw(ui, scene, self.notice.as_deref());
-                } else if let Some(import) = importing {
-                    gallery::import(ui, import, rebuilding);
-                } else if state.editing(Prompt::Command) {
-                    state.line.draw(ui, self.notice.as_deref())
-                } else {
-                    gallery::draw(ui, state, scene)
-                }
-            });
-            docks[5].paint(layout.status, s, fonts, hover, |ui| {
-                chrome::status(ui, state, scene, self.notice.as_deref(), &self.group)
-            });
+                });
+            }
+            if regions & (1 << 4) != 0 {
+                docks[4].paint(layout.assets, s, fonts, hover, |ui| {
+                    if let Some(files) = &state.files {
+                        files.draw(ui, scene, self.notice.as_deref());
+                    } else if let Some(import) = importing {
+                        gallery::import(ui, import, rebuilding);
+                    } else if state.editing(Prompt::Command) {
+                        state.line.draw(ui, self.notice.as_deref())
+                    } else {
+                        gallery::draw(ui, state, scene)
+                    }
+                });
+            }
+            if regions & (1 << 5) != 0 {
+                docks[5].paint(layout.status, s, fonts, hover, |ui| {
+                    chrome::status(ui, state, scene, self.notice.as_deref(), &self.group)
+                });
+            }
             self.studio.stamp = Some(stamp);
             state.dirty = false;
         }
-        for dock in docks {
-            dock.upload(gpu, slot, format)?;
-        }
-        Ok(())
     }
 
     pub(super) fn record_docks(

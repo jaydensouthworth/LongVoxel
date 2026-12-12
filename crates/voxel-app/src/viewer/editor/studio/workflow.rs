@@ -943,3 +943,96 @@ fn component_choices_retain_custom_marker_values_and_restore_saved_identity() ->
     assert!(!s.has_unsaved_changes());
     Ok(())
 }
+
+#[test]
+fn moving_between_docks_matches_a_fresh_full_redraw() -> Result<()> {
+    let (dir, mut s, mut e, _, cam) = starter("core:flat")?;
+    for &p in &[
+        [34., 74.],
+        [304., 73.],
+        [75., 201.],
+        [1550., 251.],
+        [464., 802.],
+        [379., 911.],
+        [921., 24.],
+        [851., 544.],
+    ] {
+        e.paint_docks(&s, &cam);
+        e.dock_motion(p);
+        e.paint_docks(&s, &cam);
+        let partial = e.studio.docks.each_ref().map(|dock| dock.pixels().to_vec());
+        e.studio.state.dirty = true;
+        e.paint_docks(&s, &cam);
+        for (i, (d, before)) in e.studio.docks.iter().zip(partial).enumerate() {
+            assert!(d.pixels() == before, "hover {p:?} stale dock {i}");
+        }
+    }
+    ex(&mut e, &mut s, "editmat clay")?;
+    e.paint_docks(&s, &cam);
+    e.cursor = Some([1588., 207.]);
+    e.material_control(&mut s, material::Control::Pick(color::Axis::Tone))?;
+    e.paint_docks(&s, &cam);
+    let mut redraw = [0; 6];
+    for i in 1..5 {
+        let versions = e.studio.docks.each_ref().map(|d| d.test_version());
+        e.dock_motion([1588. + i as f64 * 10., 234.]);
+        e.paint_docks(&s, &cam);
+        for (j, dock) in e.studio.docks.iter().enumerate() {
+            if dock.test_version() != versions[j] {
+                redraw[j] += 1;
+            }
+        }
+    }
+    assert_eq!(redraw, [0, 0, 0, 4, 0, 0]);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "CPU timing of the rasterized editor panels"]
+fn profile_inspector_during_a_color_drag() -> Result<()> {
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &p.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    let cam = Camera {
+        pos: s.start().at.into(),
+        yaw: 0.,
+        pitch: 0.,
+        fov_y: 1.,
+    };
+    e.layout_docks(
+        vk::Extent2D {
+            width: 2560,
+            height: 1440,
+        },
+        1.25,
+    );
+    ex(&mut e, &mut s, "editmat warm")?;
+    e.cursor = Some([2230., 213.]);
+    e.material_control(&mut s, material::Control::Pick(color::Axis::Tone))?;
+    e.paint_docks(&s, &cam);
+    for all in [true, false, true, false] {
+        let mut samples = Vec::new();
+        for i in 0..330 {
+            let t = Instant::now();
+            e.dock_motion([2110. + (i * 7 % 400) as f64, 190. + (i * 3 % 120) as f64]);
+            e.studio.state.dirty |= all;
+            e.paint_docks(&s, &cam);
+            if i >= 30 {
+                samples.push(t.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        samples.sort_by(f64::total_cmp);
+        eprintln!(
+            "2560x1440 paint all={all} n=300 p50={:.3} p99={:.3} ms",
+            samples[150], samples[297]
+        );
+    }
+    Ok(())
+}

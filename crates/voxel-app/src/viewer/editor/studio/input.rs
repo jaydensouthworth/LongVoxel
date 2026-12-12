@@ -1312,22 +1312,23 @@ impl Editor {
         if !self.docked() || self.graphics_open() {
             return;
         }
-        let action = self.studio.action(p).cloned();
+        let (region, action) = self.studio.hit(p);
+        let action = action.cloned();
         let state = &mut self.studio.state;
         if let Some(scrub) = state.scrub.as_mut() {
             scrub.motion(p[0], state.layout.scale, &state.inspector);
-            state.dirty = true;
+            state.repaint |= INSPECTOR;
             return;
         }
         if let Some(panel) = state.control.as_mut() {
             if panel.motion(state.layout, p) {
-                state.dirty = true;
+                state.repaint |= INSPECTOR;
                 return;
             }
         }
         if let Some(d) = state.material.as_mut() {
             if d.motion(state.layout, p) {
-                state.dirty = true;
+                state.repaint |= INSPECTOR;
                 return;
             }
         }
@@ -1341,9 +1342,10 @@ impl Editor {
         if let Some(split) = state.resize {
             state.layout.resize(&mut state.sizes, split, p);
             state.dirty = true;
-        } else if state.hover != action {
+        } else if state.hover != action || state.hover_region != region {
+            state.repaint |= state.hover_region | region;
+            state.hover_region = region;
             state.hover = action;
-            state.dirty = true;
         }
     }
     pub fn dock_release(&mut self) {
