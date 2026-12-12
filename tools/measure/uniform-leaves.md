@@ -72,6 +72,6 @@ The sparse-leaf CPU test covers occupied mask bits in both words, a high materia
 
 ```sh
 cargo test -p voxel-engine --lib
-cargo test -p voxel-app --bin voxel a_painted_face
+cargo test -p voxel-app --lib a_painted_face
 cargo test -p voxel-scene --test distant_landmarks
 ```

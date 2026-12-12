@@ -400,7 +400,7 @@ whole group and **Ctrl+Y** restores it. The managed revisions stay on disk
 for redo. Save the scene to keep the definitions.
 
 To exercise large lists on CPU run
-`cargo test -p voxel-app --bin voxel large_project_search -- --ignored --nocapture`.
+`cargo test -p voxel-app --lib large_project_search -- --ignored --nocapture`.
 It generates 20,000 extra model definitions and 84,000 source files in a
 temporary project, checks matches while typing and deleting query prefixes,
 and reports scan and filter times. It also selects everything, opens
@@ -736,7 +736,7 @@ The native gamepad backend supports one Linux controller. The viewer reads the f
 
 Project control names include `PadSouth`, `PadEast`, `PadNorth`, `PadWest`, `PadStart`, `PadSelect`, `PadGuide`, and `PadDpadUp` (also Down, Left, Right). Either side can supply a shoulder, trigger, thumb click, or stick direction, for example `PadLeftShoulder`, `PadRightTrigger`, `PadLeftThumb`, and `PadRightStickDown`. The Controls panel displays the exact name when you capture a binding.
 
-**Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S. Run `cargo test -p voxel-scene --lib input::tests` to check held actions, alternate keys, repeat events and runtime rebinding. Run `cargo test -p voxel-app --bin voxel viewer::input::tests` to check physical control names, saved overrides and reserved keys. On Linux, `cargo test -p voxel-app --bin voxel viewer::gamepad` checks stick scaling, trigger and D-pad mapping, and recentering after a focus change.
+**Tab**, **Escape** and **F11** are reserved for the viewer. Gameplay bindings take precedence over other viewer tools during manual navigation. The editor keeps its own shortcuts, including arrows, Page Up/Down and Ctrl+S. Run `cargo test -p voxel-scene --lib input::tests` to check held actions, alternate keys, repeat events and runtime rebinding. Run `cargo test -p voxel-app --lib viewer::input::tests` to check physical control names, saved overrides and reserved keys. On Linux, `cargo test -p voxel-app --lib viewer::gamepad` checks stick scaling, trigger and D-pad mapping, and recentering after a focus change.
 
 ## Selecting and editing entities
 
@@ -756,7 +756,7 @@ The editor updates affected rows directly when adding, duplicating, deleting or 
 
 Placing a model checks its layer, source, transform and bounds before publishing geometry to a running viewport. Inactive entities and hidden layers have no visible instances. A model keeps its parent in the transform index even when its last sibling goes away. The final user of a model slot releases its grid and coarse levels. Another live instance or a retained undo pose can still own that data.
 
-Run `cargo test --release -p voxel-app --bin voxel structural_100k_profile -- --ignored --nocapture` to measure New, cancel, duplicate, delete and undo with selection and inspector drawing on 100,000 entities. The profile samples local deletion and undo near the beginning, middle and end of the authored order, plus an inherited leaf in the middle. Set `LV_STRUCTURE_FAMILY=32` to give the scene 3,125 families. Set `LV_STRUCTURE_LIGHTS=100` to exercise Point Light commands with a light every hundredth entity, or `1` to give all 99,999 non-spawn entities a light. Timings include the CPU command, selection, inspector refresh and overlay rasterization.
+Run `cargo test --release -p voxel-app --lib structural_100k_profile -- --ignored --nocapture` to measure New, cancel, duplicate, delete and undo with selection and inspector drawing on 100,000 entities. The profile samples local deletion and undo near the beginning, middle and end of the authored order, plus an inherited leaf in the middle. Set `LV_STRUCTURE_FAMILY=32` to give the scene 3,125 families. Set `LV_STRUCTURE_LIGHTS=100` to exercise Point Light commands with a light every hundredth entity, or `1` to give all 99,999 non-spawn entities a light. Timings include the CPU command, selection, inspector refresh and overlay rasterization.
 
 On a Ryzen 7 9800X3D, 100,000 rows with 1,000 active point lights took 0.25–0.42 ms median and up to 3.49 ms p99 for add, duplicate, delete and undo (100 samples per command). Full scene composition took 52.9–57.5 ms median for these commands before the change (60 samples per command). With 99,999 lights in 3,125 families, local delete and undo near the beginning of the file took 1.12 ms p99 each (120 samples).
 
@@ -816,7 +816,7 @@ Add `LV_STRUCTURE_REPARENT=1` to the branch profile to time the scene operation,
 
 Changing a point light updates its entry in the scene's light list. A parent transform updates its affected descendants in a single revision. Moving other effects, such as a particle emitter on that parent, still requires rebuilding their table. The scene checks every active light position before publishing any change.
 
-`LV_HIERARCHY_LIGHTS=1 cargo test --release -p voxel-app --bin voxel hierarchy_100k_profile -- --ignored --nocapture` exercises 99,998 lights. In four runs on the same four CPU cores in control, new, new, control order, an intensity edit and its undo including inspector refresh fell from 20.84–21.52 ms to 0.066–0.067 ms p99. A live parent transform moving two lights fell from 10.29–10.36 ms to 0.0099–0.0100 ms p99. Each operation had 256 samples. With a single light in the same number of entities, the edit and undo pair took 0.066 ms before and 0.059 ms after. These measurements end before renderer upload.
+`LV_HIERARCHY_LIGHTS=1 cargo test --release -p voxel-app --lib hierarchy_100k_profile -- --ignored --nocapture` exercises 99,998 lights. In four runs on the same four CPU cores in control, new, new, control order, an intensity edit and its undo including inspector refresh fell from 20.84–21.52 ms to 0.066–0.067 ms p99. A live parent transform moving two lights fell from 10.29–10.36 ms to 0.0099–0.0100 ms p99. Each operation had 256 samples. With a single light in the same number of entities, the edit and undo pair took 0.066 ms before and 0.059 ms after. These measurements end before renderer upload.
 
 Batching the light indices reduced median undo time for a 256-light deletion from 1.63–1.64 to 1.04–1.05 ms in four alternating runs. The p99 ranges overlapped at 1.69–1.71 and 1.09–1.75 ms respectively. With simultaneous world generation and a release build the new p99 was 5.02 ms with a 10.49 ms maximum.
 
@@ -936,7 +936,7 @@ Point at a world surface and click once per stamp. The mint outline shows the ad
 
 The viewport computes moving brush previews on a single background worker. The outline appears when the exact result for the current pointer is ready. Clicking a completed outline reuses its terrain hit after checking current edits and occluders. Clicking before it appears resolves that ray immediately.
 
-To measure moving-pointer costs on the authored Alpine scene, run `cargo test --release -p voxel-app --bin voxel alpine_hover_latency -- --ignored --nocapture`. It compares 80 directions at spawn and 800 m above it, checking the exact result against a synchronous surface query. It reports UI submission and collection time, preview latency and the cached press time separately.
+To measure moving-pointer costs on the authored Alpine scene, run `cargo test --release -p voxel-app --lib alpine_hover_latency -- --ignored --nocapture`. It compares 80 directions at spawn and 800 m above it, checking the exact result against a synchronous surface query. It reports UI submission and collection time, preview latency and the cached press time separately.
 
 ## Camera lenses and preview
 

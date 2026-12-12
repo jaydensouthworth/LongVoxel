@@ -22,6 +22,7 @@ impl Layers {
         extent: vk::Extent2D,
         prefabs: Option<&PrefabTable>,
         live: Option<&Live>,
+        actors: Option<&crate::runtime::Actors>,
     ) -> Result<Self> {
         let mut bodies =
             voxel_engine::bodies::BodyRenderer::new(gpu, renderer.set_layout(), format, extent)?;
@@ -38,7 +39,12 @@ impl Layers {
                     meshes.joint_count(),
                 )?;
                 let units = &live.animation.formations.units;
-                bodies.set_crowd(gpu, units.models(), units.len())?;
+                if let Some(actors) = actors {
+                    anyhow::ensure!(units.is_empty(), "game instances and scene formations both own the crowd stream");
+                    bodies.set_crowd(gpu, &actors.models, actors.capacity)?;
+                } else {
+                    bodies.set_crowd(gpu, units.models(), units.len())?;
+                }
                 for (slot, shape) in live.broken_off() {
                     bodies.set_dynamic(slot, shape.dims, &shape.mats)?;
                 }
@@ -300,6 +306,7 @@ impl App {
                 swap.surface.extent,
                 prefabs.as_deref(),
                 Some(&live),
+                None,
             )
         })();
         let layers = match layers {

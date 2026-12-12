@@ -105,7 +105,7 @@ The earliest measured interval in each run had a cluster of GPU trace spikes, in
 
 ### Latency of a large model and its child
 
-Run `RAYON_NUM_THREADS=4 cargo test --release -p voxel-app --bin voxel rotate_large_model_without_blocking_the_editor -- --ignored --nocapture --test-threads=1`. The profile applies 40 different free rotations to an 8 MiB asset with a separately scaled child. It measures time to publication in the scene, which precedes streaming and display. Each poll includes any work needed to apply a ready result.
+Run `RAYON_NUM_THREADS=4 cargo test --release -p voxel-app --lib rotate_large_model_without_blocking_the_editor -- --ignored --nocapture --test-threads=1`. The profile applies 40 different free rotations to an 8 MiB asset with a separately scaled child. It measures time to publication in the scene, which precedes streaming and display. Each poll includes any work needed to apply a ready result.
 
 After moving coarse preparation into the worker, four runs on four pinned CPU cores alternated the original coarse builder, two runs of the dense builder, then the original again. The dense builder reduces 16-voxel blocks from occupied row masks. Every measured material share, occupancy, directional coverage, gain and band matched the reference on solid, clipped sparse and clipped multicolour grids.
 

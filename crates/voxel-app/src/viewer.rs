@@ -45,6 +45,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 pub type AfterSettle = Box<dyn FnOnce() -> Option<std::thread::JoinHandle<()>> + Send>;
 
 pub struct ViewerConfig {
+    pub client: Option<crate::runtime::Client>,
     pub walk_step_m: f64,
     pub hud: bool,
     pub edit: bool,
@@ -323,6 +324,9 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
     };
     let result = event_loop.run_app(&mut app);
     result?;
+    if app.error.is_none() {
+        if let Some(client) = &mut app.cfg.client { client.game.finish()?; }
+    }
     match app.error.take() { Some(error) => Err(error), None => Ok(()) }
 }
 
@@ -708,6 +712,7 @@ impl App {
             let renderer = self.renderer.as_ref().context("renderer before swapchain")?;
             let layers = documents::Layers::new(
                 gpu, renderer, format.format, extent, self.cfg.prefabs.as_deref(), self.live.as_ref(),
+                self.cfg.client.as_ref().and_then(|c| c.actors.as_ref()),
             )?;
             self.swap = Some(layers.attach(surface));
         }
@@ -934,7 +939,7 @@ impl App {
             let first = self.swap.is_none();
             if !self.recreate()? { return Ok(()); }
             if first {
-                if self.cfg.edit { self.set_editor(true)?; } else { self.set_locked(true); }
+                if self.cfg.edit { self.set_editor(true)?; } else if self.cfg.client.is_none() { self.set_locked(true); }
             }
             if self.cfg.bench_secs > 0.0 {
                 // The compositor can change the fullscreen format after
@@ -991,7 +996,7 @@ impl App {
         // (between the last frame's end and this one's start: the event
         // loop's turn)
         let between = (t_begin - self.draw_end).as_secs_f32() * 1e3;
-        if self.cfg.bench_secs <= 0.0 { self.poll_gamepads(); }
+        if self.cfg.bench_secs <= 0.0 && self.cfg.client.is_none() { self.poll_gamepads(); }
         if self.tour_on && self.cfg.bench_secs <= 0.0 {
             self.tour_step();
         } else if self.cfg.bench_secs > 0.0 {
@@ -1015,27 +1020,29 @@ impl App {
                     g.start_measurement();
                 }
             }
-            self.cam.yaw = self.cfg.start_camera.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
-            let (sy, cy) = self.cam.yaw.sin_cos();
-            let heading = Vec3::new(cy, 0.0, sy);
-            if !self.cfg.bench_tripod {
-                self.cam.pos += (heading * self.cfg.flight.speed_m_s * step).as_dvec3();
-                // stay above the highest ground on the way ahead
-                let p = self.cam.pos;
-                let mut g: f64 = (self.cfg.ground)(p.x, p.z);
-                for ahead in self.cfg.flight.look_ahead_m {
-                    let q = p + (heading * ahead).as_dvec3();
-                    g = g.max((self.cfg.ground)(q.x, q.z));
+            if self.cfg.client.is_none() {
+                self.cam.yaw = self.cfg.start_camera.yaw + self.cfg.flight.weave_rad * (t * 0.17).sin();
+                let (sy, cy) = self.cam.yaw.sin_cos();
+                let heading = Vec3::new(cy, 0.0, sy);
+                if !self.cfg.bench_tripod {
+                    self.cam.pos += (heading * self.cfg.flight.speed_m_s * step).as_dvec3();
+                    // stay above the highest ground on the way ahead
+                    let p = self.cam.pos;
+                    let mut g: f64 = (self.cfg.ground)(p.x, p.z);
+                    for ahead in self.cfg.flight.look_ahead_m {
+                        let q = p + (heading * ahead).as_dvec3();
+                        g = g.max((self.cfg.ground)(q.x, q.z));
+                    }
+                    let want = g + self.cfg.flight.over_ground_m as f64;
+                    self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
                 }
-                let want = g + self.cfg.flight.over_ground_m as f64;
-                self.cam.pos.y += (want - self.cam.pos.y) * (step as f64 * 1.5).min(1.0);
+                self.cam.pitch = self.cfg.start_camera.pitch + 0.05 * (t * 0.23).sin();
+                if let Some(id) = self.cfg.bench_lamp {
+                    let at = self.cam.pos + 6. * heading.as_dvec3();
+                    self.scene.set(id, &voxel_scene::kinds::Transform { at: at.to_array(), ..Default::default() })?;
+                }
+                if self.cfg.bench_orders { self.exercise_orders(t-BENCH_WARMUP_S,view_size)?; }
             }
-            self.cam.pitch = self.cfg.start_camera.pitch + 0.05 * (t * 0.23).sin();
-            if let Some(id) = self.cfg.bench_lamp {
-                let at = self.cam.pos + 6. * heading.as_dvec3();
-                self.scene.set(id, &voxel_scene::kinds::Transform { at: at.to_array(), ..Default::default() })?;
-            }
-            if self.cfg.bench_orders { self.exercise_orders(t-BENCH_WARMUP_S,view_size)?; }
             if t > BENCH_WARMUP_S + self.cfg.bench_secs {
                 if self.cfg.bench_screenshot { self.shots.request(true)?; }
                 self.exit_requested = true;
@@ -1043,7 +1050,7 @@ impl App {
         } else {
             if self.navigation.active() {
                 self.navigation.update(&mut self.cam, f64::from(dt.min(0.1)));
-            } else if !self.playtest.as_ref().is_some_and(|play| play.paused()) {
+            } else if self.cfg.client.is_none() && !self.playtest.as_ref().is_some_and(|play| play.paused()) {
                 self.integrate_input(dt.min(0.1))?;
             }
             // (--exit-after: a window that closes itself, for checks run
@@ -1051,6 +1058,21 @@ impl App {
             if self.cfg.exit_after_s > 0.0 && self.time0.elapsed().as_secs_f32() > self.cfg.exit_after_s {
                 self.exit_requested = true;
             }
+        }
+        if let Some(client) = &mut self.cfg.client {
+            let shown = shown_area(view_size[0], view_size[1], extent).extent;
+            let benchmark = (self.cfg.bench_secs > 0.).then(|| {
+                self.bench_present.map_or(0., |start| now.duration_since(start).as_secs_f64()) - f64::from(BENCH_WARMUP_S)
+            });
+            let (lock, quit) = client.update(
+                f64::from(dt), now.duration_since(self.time0).as_secs_f64(), benchmark,
+                self.low_fps, [shown.width,shown.height], scale as f32, &mut self.cam, &mut self.scene, &mut self.audio,
+            )?;
+            for (lo, hi) in client.dirty.drain(..) {
+                self.live.as_mut().unwrap().changed(lo, hi, Who::Hand, self.renderer.as_mut());
+            }
+            self.exit_requested |= quit;
+            if self.locked != lock { self.set_locked(lock); }
         }
         let mut rate = self.cfg.display.settings.trace_rate;
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
@@ -1170,7 +1192,7 @@ impl App {
             self.lamp_version = version;
         }
         let guides = self.editor.guides_enabled();
-        let overlay = self.hud_enabled || guides || self.orders.is_some();
+        let overlay = self.hud_enabled || guides || self.orders.is_some() || self.cfg.client.is_some();
         if self.editor.docked() {
             if self.editor.active { self.editor.refresh(&self.scene, self.live.as_ref())?; }
             if let Some(play) = &self.playtest {
@@ -1204,6 +1226,9 @@ impl App {
             if let (Some(orders),Some(live))=(&self.orders,&self.live) {
                 orders.draw(list,font,&setup.camera,area,scale,self.editor.cursor,&live.animation.formations.status,
                     &self.scene, self.playtest.as_ref().is_some_and(|p|p.paused()));
+            }
+            if let Some(client) = &mut self.cfg.client {
+                client.game.hud(crate::runtime::Hud { size, scale, camera: &setup.camera, overlay: list, font });
             }
             draw.prepare(gpu, slot, list)?;
         }
@@ -1351,7 +1376,11 @@ impl App {
         if self.editor.mesh_status() == editor::PreviewStatus::Ready {
             self.swap.as_mut().unwrap().bodies.upload_meshes(renderer.next_parity(), live.animation.poses.frame())?;
         }
-        if live.animation.formations.any() {
+        if let Some(client) = self.cfg.client.as_mut().filter(|c| c.actors.is_some()) {
+            let actors = client.actors.as_ref().unwrap();
+            client.game.actors(&mut client.batch.begin(&actors.models, self.cam, view_size)?);
+            self.swap.as_mut().unwrap().bodies.upload_crowd(renderer.next_parity(), &client.batch)?;
+        } else if live.animation.formations.any() {
             live.animation.collect_units(self.cam, view_size)?;
             self.swap.as_mut().unwrap().bodies.upload_crowd(renderer.next_parity(), &live.animation.formations.frame)?;
         }
@@ -2222,7 +2251,7 @@ impl App {
 impl App {
     fn open_window(&mut self, el: &ActiveEventLoop) -> Result<()> {
         let mut attrs = Window::default_attributes()
-            .with_title("LongVoxel")
+            .with_title(self.cfg.client.as_ref().map_or("LongVoxel", |client| client.game.title()))
             .with_inner_size(PhysicalSize::new(self.cfg.width, self.cfg.height));
         if self.cfg.display.settings.fullscreen {
             // (LV_MONITOR: on the screen of that name - DP-4, say - or of
@@ -2278,8 +2307,9 @@ impl App {
         self.needs_recreate = !self.create_swapchain().context("create swapchain")?;
         if !self.needs_recreate {
             if self.cfg.edit { self.set_editor(true)?; }
-            else { self.set_locked(true); }
+            else if self.cfg.client.is_none() { self.set_locked(true); }
         }
+        if self.cfg.client.is_some() { return Ok(()); }
         log::info!("Tab toggles edit mode. Click an object to inspect its transform. B opens the voxel brush. A opens assets. H opens the entity hierarchy.");
         log::info!("controls: {}. Mouse looks around, scroll adjusts fly speed, F2 opens graphics settings, F3 shows the HUD and light ranges, F11 toggles fullscreen and Esc releases the cursor. When available, P jumps 4,096 m ahead and N shifts the detailed tree.", control_labels(&self.input));
         Ok(())
@@ -2299,6 +2329,13 @@ impl App {
     }
 
     fn handle_window_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
+        if let Some(client) = &mut self.cfg.client {
+            let origin = self.swap.as_ref().map_or(glam::Vec2::ZERO, |swap| {
+                let offset = shown_area(self.cfg.width, self.cfg.height, swap.surface.extent).offset;
+                glam::Vec2::new(offset.x as f32, offset.y as f32)
+            });
+            if client.input.event(&event, origin, self.locked) { return; }
+        }
         if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
         if self.editor.rebuilding() {
             match &event {
@@ -2760,6 +2797,10 @@ impl ApplicationHandler for App {
 
     fn device_event(&mut self, _el: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if let Some(client) = &mut self.cfg.client {
+                if self.locked { client.input.motion += glam::Vec2::new(dx as f32, dy as f32); }
+                return;
+            }
             if self.navigation.active() {
                 self.navigation.motion(&mut self.cam, dx, dy);
             } else if self.locked {

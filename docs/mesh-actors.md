@@ -133,7 +133,7 @@ for interruptible blending between named clips and the rest pose.
 
 ```sh
 cargo test -p voxel-scene --test mesh
-cargo test -p voxel-app --bin voxel mesh_picking_follows
+cargo test -p voxel-app --lib mesh_picking_follows
 LONGVOXEL_VALIDATE=1 cargo test -p voxel-scene --test mesh_render --test body_reflections -- --ignored --nocapture --test-threads=1
 ```
 
