@@ -10,3 +10,5 @@ mod columns;
 pub use columns::{sample_columns, Column, Columns};
 mod raster;
 pub use raster::RasterSearch;
+mod catchments;
+pub use catchments::{Catchments, Join};
