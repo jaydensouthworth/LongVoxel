@@ -25,6 +25,54 @@ The default policy allows four fixed updates per frame. A hitch executes up to t
 
 `set_paused(true)` freezes the clock and its interpolation phase. `step_once` consumes one tick of input and shows the resulting pose. Resuming includes only the elapsed time the host supplies after the pause. A failed callback or physics step puts the loop in `State::Failed` so a partial update cannot be replayed. Call `stop` to join the worker, discard Play changes and collect the changed voxel bounds for a renderer. Dropping the loop also restores the scene.
 
+## Switching scenes in a windowed game
+
+The standalone `voxel_app::runtime::Game` host keeps its window, renderer
+and game object alive during travel. Store an `Option<Arrival<T>>` with
+the current game state. Request travel once from `Game::update`. A worker
+can prepare the next scene and a typed payload such as its controllers.
+
+```rust
+let registry = frame.scene.registry().clone();
+self.arrival = Some(frame.open_scene(move || {
+    let scene = Scene::read(&path, &registry, &Overrides::default())?;
+    let mut next = Destination::new(scene);
+    next.actors = ActorSet::Shared;
+    Ok((next, destination_id))
+})?);
+```
+
+Poll before using the camera or scene each frame. On success the host has
+already installed the destination. Apply the new game state in the same
+update so the first draw and HUD agree. On failure the old scene is still
+live. Poll each receipt only until its first result.
+
+```rust
+if let Some(result) = self.arrival.as_ref().and_then(Arrival::poll) {
+    self.arrival = None;
+    match result {
+        Ok(id) => self.active = id,
+        Err(error) => self.notice = Some(error.to_string()),
+    }
+}
+```
+
+* Only one request may run at a time. `frame.loading()` reports generation,
+  upload progress and startup. `frame.cancel_loading()` requests cancellation
+  and delivers an error to the same receipt. A running generator may still
+  finish offscreen. Keep its work independent of mutable campaign state.
+* A new destination uses the scene's own formations. `ActorSet::Shared`
+  requires an existing game actor library. It retains the library and the
+  game supplies fresh instances from `Game::actors`. Use
+  `ActorSet::Replace(actors)` for different models.
+* An uncached destination can set `anchor` to its entry coordinates and
+  `initial_bias` above one to generate a lighter first pass while streaming
+  catches up. This does not move the player or the scene origin.
+  A `cache_dir` is for the authored start with the default settings.
+* The game owns the state it wants to take through the door. Capture any
+  gameplay, clock or edit state before requesting travel. No previous scene
+  is kept running after successful publication.
+
 ## Slow motion and fast-forward
 
 Set the multiplier between frames with `game.set_time_scale(0.25)?` for

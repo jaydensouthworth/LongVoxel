@@ -4,6 +4,7 @@
 use super::*;
 use crate::{
     live::{Options, Preview, Run},
+    runtime::{Accept, ActorSet, Destination, Loading, Prepare},
     scene_sim,
     world_budget::{self, Budget},
 };
@@ -24,16 +25,17 @@ const UPLOAD_BYTES: u64 = 1 << 20;
 enum Candidate {
     Edit(Box<StagedScene>),
     Open(Box<Scene>, Option<String>),
+    Game(Box<Scene>, ActorSet, Accept),
 }
 impl Candidate {
     fn scene(&self) -> &Scene {
         match self {
             Self::Edit(s) => s.scene(),
-            Self::Open(s, _) => s,
+            Self::Open(s, _) | Self::Game(s, ..) => s,
         }
     }
     fn opening(&self) -> bool {
-        matches!(self, Self::Open(..))
+        !matches!(self, Self::Edit(..))
     }
 }
 
@@ -67,6 +69,7 @@ pub(super) struct Ready {
     info: WorldInfo,
     prefabs: Option<Arc<PrefabTable>>,
     live: Live,
+    angle: f64,
 }
 
 impl Settings {
@@ -76,9 +79,51 @@ impl Settings {
         Ok(self.generated(staged, built))
     }
 
-    fn open(mut self, load: documents::Load, effects: bool) -> Result<Generated> {
+    fn open(self, load: documents::Load, effects: bool) -> Result<Generated> {
         let (scene, cache_dir, locate) = load.open()?;
-        self.at = scene.anchor();
+        self.build(
+            Candidate::Open(Box::new(scene), locate),
+            effects,
+            Some(cache_dir),
+            None,
+            1.,
+        )
+    }
+
+    fn game(mut self, job: Prepare, effects: bool, previous_fov: f32) -> Result<Generated> {
+        let (
+            Destination {
+                scene,
+                actors,
+                cache_dir,
+                anchor,
+                initial_bias,
+            },
+            accept,
+        ) = job()?;
+        // The pixel budget belongs to the display. The angle subtended
+        // by a pixel changes when a game switches camera lenses.
+        let fov = scene.start().fov_deg.to_radians();
+        self.angle *= f64::from((fov * 0.5).tan()) / f64::from((previous_fov * 0.5).tan());
+        self.build(
+            Candidate::Game(Box::new(scene), actors, accept),
+            effects,
+            cache_dir,
+            anchor,
+            initial_bias,
+        )
+    }
+
+    fn build(
+        mut self,
+        staged: Candidate,
+        effects: bool,
+        cache_dir: Option<std::path::PathBuf>,
+        anchor: Option<[f64; 3]>,
+        initial_bias: f64,
+    ) -> Result<Generated> {
+        let scene = staged.scene();
+        self.at = anchor.unwrap_or_else(|| scene.anchor());
         self.sun = scene.env().sun_dir;
         self.wind = Vec3::from(voxel_scene::sim::gas_wind(if effects {
             scene.effects().wind.as_ref()
@@ -87,12 +132,38 @@ impl Settings {
         }));
         self.follow &= scene.follows();
         self.simulate &= scene.simulates();
-        let built = scene.build_voxels(&voxel_scene::OpenOptions {
-            cache_dir,
-            gen_angle: self.angle,
-            quick: None,
-        })?;
-        Ok(self.generated(Candidate::Open(Box::new(scene), locate), built))
+        let built = if let Some(cache_dir) = cache_dir.filter(|_| anchor.is_none()) {
+            scene.build_voxels(&voxel_scene::OpenOptions {
+                cache_dir,
+                gen_angle: self.angle,
+                quick: None,
+            })?
+        } else {
+            let bias = if self.options.streaming {
+                initial_bias
+            } else {
+                1.
+            };
+            let mut built = scene.build_voxels_at(self.at, self.angle * bias)?;
+            if bias > 1. {
+                // Match quick start's room for the finer leaves. The
+                // terrain provider can supply a larger worst-case hint.
+                let growth = bias.powf(1.85) * 1.05;
+                let resident = [
+                    built.world.nodes.len() as f64,
+                    built.world.material_count as f64,
+                ];
+                let estimate = scene
+                    .terrain()?
+                    .map(|g| g.streaming_estimate(self.angle))
+                    .unwrap_or_default();
+                for (i, n) in built.room.iter_mut().enumerate() {
+                    *n = n.max(resident[i] * growth).max(f64::from(estimate[i]));
+                }
+            }
+            built
+        };
+        Ok(self.generated(staged, built))
     }
 
     fn generated(self, staged: Candidate, built: voxel_scene::Built) -> Generated {
@@ -113,7 +184,12 @@ impl Launch {
     fn start(self, world: World, [node_cap, mat_cap]: [u32; 2]) -> Result<Ready> {
         let s = self.settings;
         let scene = self.staged.scene();
-        let actors = scene.preview_animations()?;
+        let editing = !matches!(self.staged, Candidate::Game(..));
+        let actors = if editing {
+            scene.preview_animations()?
+        } else {
+            scene.animations()?
+        };
         let simulation = if let Some(preview) = s.preview {
             let mut replacement = scene_sim::simulation(scene)?;
             preview.restore(&mut replacement.sim.world)?;
@@ -147,7 +223,7 @@ impl Launch {
             live.animation.meshes = scene.meshes()?;
         }
         live.animation.formations = crate::animation::Formations::new(scene.crowd()?);
-        live.edit_mode(true);
+        live.edit_mode(editing);
         if let Some(sim) = simulation {
             live.simulate(sim, Run::Apart, s.sun, s.wind);
         }
@@ -155,6 +231,7 @@ impl Launch {
             staged: self.staged,
             live,
             info: self.info,
+            angle: s.angle,
             prefabs: world.prefabs,
         })
     }
@@ -183,6 +260,7 @@ fn poll<T>(rx: &Receiver<Result<T>>) -> Result<Option<T>> {
 
 pub(super) enum Pending {
     Generating(Receiver<Result<Generated>>),
+    Reserving(Box<Launch>),
     Uploading {
         transfer: WorldUpload,
         launch: Box<Launch>,
@@ -215,15 +293,16 @@ impl Pending {
     pub(super) fn destroy(self, gpu: &mut Gpu) {
         match self {
             Self::Generating(_) => {}
+            Self::Reserving(_) => WorldUpload::cancel_request(gpu),
             Self::Uploading { transfer, .. } => transfer.cancel(gpu),
-            Self::Starting { world, .. } => world.destroy(gpu),
+            Self::Starting { world, .. } => world.retire(gpu),
         }
     }
 }
 
 impl App {
-    pub(super) fn begin_open(&mut self, load: documents::Load) -> Result<()> {
-        let settings = Settings {
+    fn settings_for_open(&self) -> Result<Settings> {
+        Ok(Settings {
             at: self.cam.pos.to_array(),
             angle: self.cfg.generation_angle,
             follow: self.cfg.allow_follow,
@@ -233,7 +312,11 @@ impl App {
             simulate: self.cfg.allow_sim,
             sun: self.cfg.env.sun_dir,
             wind: Vec3::ZERO,
-        };
+        })
+    }
+
+    pub(super) fn begin_open(&mut self, load: documents::Load) -> Result<()> {
+        let settings = self.settings_for_open()?;
         let effects = self.cfg.effects_enabled;
         self.rebuild = Some(Box::new(Pending::Generating(worker(move || {
             settings.open(load, effects)
@@ -242,6 +325,36 @@ impl App {
         Ok(())
     }
 
+    pub(super) fn poll_transition(&mut self) {
+        let Some(request) = self.cfg.client.as_mut().and_then(|c| c.request.as_mut()) else {
+            return;
+        };
+        let start = request.prepare.take();
+        let result = if request.cancelled {
+            Err(anyhow::anyhow!("Travel cancelled"))
+        } else if let Some(job) = start {
+            self.begin_transition(job)
+        } else {
+            self.advance_rebuild()
+        };
+        if let Err(error) = result {
+            log::info!("scene change stopped: {error:#}");
+            self.drop_rebuild();
+            if let Some(request) = self.cfg.client.as_mut().and_then(|c| c.request.take()) {
+                request.fail(error);
+            }
+        }
+    }
+    fn begin_transition(&mut self, job: Prepare) -> Result<()> {
+        ensure!(self.rebuild.is_none(), "already building a scene");
+        let settings = self.settings_for_open()?;
+        let effects = self.cfg.effects_enabled;
+        let fov = self.cfg.start_camera.fov_y;
+        self.rebuild = Some(Box::new(Pending::Generating(worker(move || {
+            settings.game(job, effects, fov)
+        })?)));
+        Ok(())
+    }
     pub(super) fn poll_rebuild(&mut self) {
         if !self.editor.rebuilding() {
             return;
@@ -252,15 +365,18 @@ impl App {
         }
     }
     pub(super) fn cancel_rebuild(&mut self, why: String) {
+        self.drop_rebuild();
+        self.editor.cancel_rebuild(why);
+    }
+    fn drop_rebuild(&mut self) {
         if let (Some(gpu), Some(task)) = (&mut self.gpu, self.rebuild.take()) {
-            if !matches!(&*task, Pending::Generating(_)) {
+            if !matches!(&*task, Pending::Generating(_) | Pending::Reserving(_)) {
                 unsafe {
                     let _ = gpu.device.device_wait_idle();
                 }
             }
             task.destroy(gpu);
         }
-        self.editor.cancel_rebuild(why);
     }
     fn advance_rebuild(&mut self) -> Result<()> {
         if let Some(plan) = self.editor.take_rebuild() {
@@ -292,7 +408,7 @@ impl App {
                         staged.check(&self.scene)?;
                         gpu.memory_available().map(Budget::replacement)
                     }
-                    Candidate::Open(..) => gpu
+                    Candidate::Open(..) | Candidate::Game(..) => gpu
                         .memory_available()
                         .map(|free| Budget::new(free, self.cfg.width, self.cfg.height)),
                 };
@@ -303,20 +419,32 @@ impl App {
                     true,
                     gpu.props.limits.max_storage_buffer_range,
                 )?;
-                let transfer = WorldUpload::new(gpu, result.world, nodes, mats)?;
+                WorldUpload::request(gpu, result.world, nodes, mats)?;
+                self.rebuild = Some(Box::new(Pending::Reserving(Box::new(result.launch))));
+            }
+            Pending::Reserving(_) => {
+                let Some(transfer) = WorldUpload::poll(gpu)? else {
+                    return Ok(());
+                };
+                let Pending::Reserving(launch) = *self.rebuild.take().unwrap() else {
+                    unreachable!()
+                };
                 let (_, total) = transfer.progress();
-                self.editor.status(Some(format!(
-                    "Uploading {:.1} MB   Esc cancel",
-                    total as f64 * 1e-6
-                )));
-                self.rebuild = Some(Box::new(Pending::Uploading {
-                    transfer,
-                    launch: Box::new(result.launch),
-                }));
+                if let Some(q) = self.cfg.client.as_mut().and_then(|c| c.request.as_mut()) {
+                    q.loading = Loading::Uploading { bytes: 0, total };
+                } else {
+                    self.editor.status(Some(format!(
+                        "Uploading {:.1} MB   Esc cancel",
+                        total as f64 * 1e-6
+                    )));
+                }
+                self.rebuild = Some(Box::new(Pending::Uploading { transfer, launch }));
             }
             Pending::Uploading { transfer, .. } if !transfer.ready() => {
                 let (done, total) = transfer.progress();
-                if done != 0 && (done / UPLOAD_BYTES) % 16 == 0 {
+                if let Some(q) = self.cfg.client.as_mut().and_then(|c| c.request.as_mut()) {
+                    q.loading = Loading::Uploading { bytes: done, total };
+                } else if done != 0 && (done / UPLOAD_BYTES) % 16 == 0 {
                     self.editor.status(Some(format!(
                         "Uploading {}% of {:.1} MB   Esc cancel",
                         done * 100 / total,
@@ -342,8 +470,12 @@ impl App {
                         return Err(error);
                     }
                 }
-                self.editor
-                    .status(Some("Starting preview   Esc cancel".into()));
+                if let Some(q) = self.cfg.client.as_mut().and_then(|c| c.request.as_mut()) {
+                    q.loading = Loading::Starting;
+                } else {
+                    self.editor
+                        .status(Some("Starting preview   Esc cancel".into()));
+                }
             }
             Pending::Starting { receiver, .. } => {
                 let Some(ready) = poll(receiver)? else {
@@ -357,7 +489,42 @@ impl App {
     fn install_rebuild(&mut self, mut ready: Ready) -> Result<()> {
         let staged = match ready.staged {
             Candidate::Open(scene, locate) => {
-                return self.publish_document(*scene, locate, ready.live, ready.info, ready.prefabs)
+                return self.publish_document(
+                    *scene,
+                    locate,
+                    ready.live,
+                    ready.info,
+                    ready.prefabs,
+                    &ActorSet::Scene,
+                )
+            }
+            Candidate::Game(scene, actors, accept) => {
+                ensure!(self.cfg.client.is_some(), "missing game client");
+                self.publish_document(
+                    *scene,
+                    None,
+                    ready.live,
+                    ready.info,
+                    ready.prefabs,
+                    &actors,
+                )?;
+                self.cfg.generation_angle = ready.angle;
+                let client = self.cfg.client.as_mut().unwrap();
+                let old = match actors {
+                    ActorSet::Scene => client.actors.take(),
+                    ActorSet::Shared => None,
+                    ActorSet::Replace(next) => client.actors.replace(next),
+                };
+                // A ticket is accepted only after every required resource is
+                // installed. The next update precedes the first HUD and draw.
+                client.request.take();
+                accept();
+                if let Some(actors) = old {
+                    let _ = std::thread::Builder::new()
+                        .name("actors-retire".into())
+                        .spawn(move || drop(actors));
+                }
+                return Ok(());
             }
             Candidate::Edit(staged) => staged,
         };

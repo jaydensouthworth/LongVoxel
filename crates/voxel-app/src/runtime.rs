@@ -16,6 +16,10 @@ pub use winit::{
     keyboard::{KeyCode, ModifiersState},
 };
 
+mod transition;
+pub(crate) use transition::{Accept, Prepare, Request};
+pub use transition::{ActorSet, Arrival, Destination, Loading};
+
 /// Edges are ordered and carry their original pointer position or text.
 /// Use the held state for continuous movement.
 #[derive(Clone, Debug)]
@@ -171,6 +175,7 @@ pub struct Frame<'a> {
     /// any samples from the previous projection on this frame.
     pub camera_cut: bool,
     dirty: &'a mut Vec<([i64; 3], [i64; 3])>,
+    request: &'a mut Option<Request>,
 }
 
 impl Frame<'_> {
@@ -243,6 +248,7 @@ pub fn play(
         batch: Batch::default(),
         input: Controls::default(),
         dirty: Vec::new(),
+        request: None,
     });
     crate::execute(args, registry, client)
 }
@@ -253,18 +259,13 @@ pub(crate) struct Client {
     pub batch: Batch,
     pub input: Controls,
     pub dirty: Vec<([i64; 3], [i64; 3])>,
+    pub request: Option<Request>,
 }
 
 impl Client {
     pub(crate) fn attach(&mut self, scene: &mut Scene) -> Result<()> {
         self.actors = self.game.start(scene)?;
-        if let Some(actors) = &self.actors {
-            ensure!(
-                !actors.models.is_empty() && actors.capacity > 0,
-                "an actor stream needs models and a nonzero capacity"
-            );
-        }
-        Ok(())
+        transition::check_actors(self.actors.as_ref())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -295,6 +296,7 @@ impl Client {
             quit: false,
             camera_cut: false,
             dirty: &mut self.dirty,
+            request: &mut self.request,
         };
         self.game.update(&mut frame)?;
         let result = (

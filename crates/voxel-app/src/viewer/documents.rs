@@ -2,6 +2,7 @@
 //! display, input settings and dock layout, the new scene has the same
 //! resources it would get from a clean application start.
 use super::*;
+use crate::runtime::ActorSet;
 use std::{path::PathBuf, sync::Arc};
 use voxel_engine::world::PrefabTable;
 use voxel_scene::{Overrides, Project, Registry, Scene};
@@ -40,7 +41,10 @@ impl Layers {
                 )?;
                 let units = &live.animation.formations.units;
                 if let Some(actors) = actors {
-                    anyhow::ensure!(units.is_empty(), "game instances and scene formations both own the crowd stream");
+                    anyhow::ensure!(
+                        units.is_empty(),
+                        "game instances and scene formations both own the crowd stream"
+                    );
                     bodies.set_crowd(gpu, &actors.models, actors.capacity)?;
                 } else {
                     bodies.set_crowd(gpu, units.models(), units.len())?;
@@ -243,7 +247,14 @@ impl App {
         live: Live,
         info: WorldInfo,
         prefabs: Option<Arc<PrefabTable>>,
+        library: &ActorSet,
     ) -> Result<()> {
+        let shared = self.cfg.client.as_ref().and_then(|g| g.actors.as_ref());
+        let actors = match library {
+            ActorSet::Shared => Some(shared.context("no active game actor library to share")?),
+            ActorSet::Replace(a) => Some(a),
+            ActorSet::Scene => None,
+        };
         let start = scene.start();
         let cam = Camera {
             pos: start.at.into(),
@@ -265,9 +276,14 @@ impl App {
             .transpose()?
             .flatten()
             .unwrap_or_default();
-        let mut editor = self.editor.for_document(&scene, &live, locate.as_deref())?;
+        let mut edit = self
+            .cfg
+            .client
+            .is_none()
+            .then(|| self.editor.for_document(&scene, &live, locate.as_deref()))
+            .transpose()?;
         let mut preview_cam = cam;
-        if locate.is_some() {
+        if let Some(editor) = edit.as_mut().filter(|_| locate.is_some()) {
             let scale = self.window.as_ref().map_or(1., |w| w.scale_factor());
             let extent = self
                 .swap
@@ -287,44 +303,83 @@ impl App {
         let Some(rebuild::Pending::Starting { world, .. }) = self.rebuild.as_deref_mut() else {
             unreachable!()
         };
+        let phase = std::time::Instant::now();
+        // Games commonly switch geography while keeping the same palette
+        // and character library. If neither world owns any other resident
+        // object/simulation data we can retain the draw resources too.
+        // Be conservative. A sheet, gas grid or emitter can reuse an ID
+        // and revision from another simulation without sharing its state.
+        let basic = |l: &Live| {
+            !l.simulated()
+                && l.render_models().is_empty()
+                && l.animation.meshes.assets().next().is_none()
+                && l.animation.formations.units.models().is_empty()
+        };
+        let reuse = self.cfg.client.is_some()
+            && (matches!(library, ActorSet::Shared) || (shared.is_none() && actors.is_none()))
+            && self
+                .world
+                .as_ref()
+                .is_some_and(|w| w.material_pairs == world.material_pairs)
+            && self.cfg.prefabs.as_ref().is_none_or(|t| t.dims.is_empty())
+            && prefabs.as_ref().is_none_or(|t| t.dims.is_empty())
+            && self.cfg.effects.particle_effects.is_empty()
+            && effects.particle_effects.is_empty()
+            && self.live.as_ref().is_some_and(basic)
+            && basic(&live)
+            && self.scene.materials().gpu_bytes() == scene.materials().gpu_bytes();
+        let (lamp_version, lights) = scene.local_lights();
         unsafe {
             gpu.device.device_wait_idle()?;
         }
-        let mut renderer = TraceRenderer::for_world(gpu, self.cfg.width, self.cfg.height, world)?;
-        let (lamp_version, lights) = scene.local_lights();
-        let layers = (|| {
-            renderer.bind_world(gpu, &world.nodes, &world.mats, &world.normals, info);
-            renderer.set_materials(gpu, scene.materials())?;
-            renderer.set_environment(scene.env());
+        let waited = phase.elapsed();
+        if reuse {
+            let renderer = self.renderer.as_mut().context("missing active renderer")?;
+            // set_local_lights validates and allocates before publishing.
+            // All subsequent bindings use resources already owned here.
             renderer.set_local_lights(gpu, lights)?;
             renderer.set_effects(gpu, &effects)?;
-            renderer.light_budget = self.cfg.light_budget;
-            Layers::new(
-                gpu,
-                &renderer,
-                swap.surface.format,
-                swap.surface.extent,
-                prefabs.as_deref(),
-                Some(&live),
-                None,
-            )
-        })();
-        let layers = match layers {
-            Ok(layers) => layers,
-            Err(error) => {
-                renderer.destroy(gpu);
-                return Err(error);
+            renderer.set_environment(scene.env());
+            renderer.bind_world(gpu, &world.nodes, &world.mats, &world.normals, info);
+        } else {
+            let mut renderer =
+                TraceRenderer::for_world(gpu, self.cfg.width, self.cfg.height, world)?;
+
+            let layers = (|| {
+                renderer.bind_world(gpu, &world.nodes, &world.mats, &world.normals, info);
+                renderer.set_materials(gpu, scene.materials())?;
+                renderer.set_environment(scene.env());
+                renderer.set_local_lights(gpu, lights)?;
+                renderer.set_effects(gpu, &effects)?;
+                renderer.light_budget = self.cfg.light_budget;
+                Layers::new(
+                    gpu,
+                    &renderer,
+                    swap.surface.format,
+                    swap.surface.extent,
+                    prefabs.as_deref(),
+                    Some(&live),
+                    actors,
+                )
+            })();
+            let layers = match layers {
+                Ok(layers) => layers,
+                Err(error) => {
+                    renderer.destroy(gpu);
+                    return Err(error);
+                }
+            };
+            // None of the following publication steps may fail.
+            layers.install(swap, gpu);
+            let retired = self.renderer.replace(renderer).unwrap();
+            retired.destroy(gpu);
+            for f in &mut self.frames {
+                f.timings = None;
             }
-        };
-        // None of the following publication steps may fail.
-        layers.install(swap, gpu);
-        let retired = self.renderer.replace(renderer).unwrap();
-        retired.destroy(gpu);
+        }
+        let made = phase.elapsed();
         std::mem::swap(self.world.as_mut().unwrap(), world);
         self.rebuild.take().unwrap().destroy(gpu);
-        for f in &mut self.frames {
-            f.timings = None;
-        }
         self.unapplied.clear();
         self.deferred_input.clear();
         self.before_vista = None;
@@ -354,14 +409,18 @@ impl App {
         self.effects_version = scene.effects_version();
         self.marker_sounds = voxel_scene::audio::MarkerSounds::new(4096);
         self.cam = preview_cam;
-        self.last_frame = Instant::now();
+        if self.cfg.client.is_none() {
+            self.last_frame = Instant::now();
+        }
         self.speed = 40.;
-        editor.status(Some(match locate {
-            Some(id) => format!("Opened {} / {id}", scene.name()),
-            None => format!("Opened {}", scene.name()),
-        }));
-        self.formation_preview.cancel();
-        self.editor.adopt_document(gpu, editor);
+        if let Some(mut editor) = edit {
+            editor.status(Some(match locate {
+                Some(id) => format!("Opened {} / {id}", scene.name()),
+                None => format!("Opened {}", scene.name()),
+            }));
+            self.formation_preview.cancel();
+            self.editor.adopt_document(gpu, editor);
+        }
         scene.drain();
         let previous = std::mem::replace(&mut self.scene, scene);
         let old = self.live.replace(live);
@@ -369,7 +428,18 @@ impl App {
         let _ = std::thread::Builder::new()
             .name("document-retire".into())
             .spawn(move || drop((old, previous, audio)));
-        log::info!("editor opened {}", self.scene.root_file().display());
+        log::info!(
+            "world publication shared {reuse}, drain {:?}, bind {:?}, retire {:?}",
+            waited,
+            made - waited,
+            phase.elapsed() - made
+        );
+        let label = if self.cfg.client.is_some() {
+            "installed scene"
+        } else {
+            "editor opened"
+        };
+        log::info!("{label} {}", self.scene.root_file().display());
         Ok(())
     }
 }

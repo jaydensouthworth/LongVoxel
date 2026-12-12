@@ -933,6 +933,8 @@ impl App {
             if let Some(result) = self.editor.poll_sources(&mut self.scene, self.live.as_ref()) { self.finish_editor_change(result); }
             if let Some(result) = self.editor.poll_import(&mut self.scene, self.live.as_ref()) { self.finish_editor_change(result); }
             self.poll_rebuild();
+        } else if self.cfg.client.is_some() {
+            self.poll_transition();
         }
         let timed = self.cfg.bench_secs > 0.0 || self.cfg.exit_after_s > 0.0;
         if self.needs_recreate {
