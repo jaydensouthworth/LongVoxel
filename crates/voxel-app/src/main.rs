@@ -204,6 +204,8 @@ struct Args {
     /// Keep the benchmark camera at the exact start, with the usual looking motion.
     bench_tripod: bool,
     bench_orders: bool,
+    /// Install the formation example's input and in-game HUD.
+    formation_demo: bool,
     /// Height the benchmark flight holds over the ground ahead, metres.
     bench_agl: Option<f32>,
     /// Start from the long view: high over the spawn point, looking out.
@@ -330,6 +332,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         bench_lamp: false,
         bench_tripod: false,
         bench_orders: false,
+        formation_demo: false,
         bench_agl: None,
         vista: false,
         stream_test: None,
@@ -466,6 +469,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--bench-lamp" => a.bench_lamp = true,
             "--bench-tripod" => a.bench_tripod = true,
             "--bench-orders" => a.bench_orders = true,
+            "--formation-demo" => a.formation_demo = true,
             "--bench-agl" => a.bench_agl = Some(val().parse().unwrap()),
             "--vista" => {
                 // (a --yaw, --pitch or --bench-agl after it still applies)
@@ -3783,6 +3787,7 @@ fn main() -> Result<()> {
                 bench_lamp,
                 bench_tripod: args.bench_tripod,
                 bench_orders: args.bench_orders,
+                formation_demo: args.formation_demo || args.bench_orders,
                 after_settle,
                 exit_after_s: args.exit_after_s,
                 world: world_info,

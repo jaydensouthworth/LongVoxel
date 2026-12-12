@@ -26,7 +26,6 @@ mod place;
 mod prefab;
 mod references;
 mod region;
-mod roster;
 mod source;
 mod thumbnail;
 mod timeline;
@@ -137,8 +136,6 @@ enum Action {
     Solo,
     Play,
     Pause,
-    Orders(crate::viewer::orders::Tool),
-    RosterPage(usize),
     Step,
     Frame,
     Duplicate,
@@ -207,7 +204,6 @@ struct State {
     // None in Edit, Some(paused) during an in-window playtest.
     playing: Option<bool>,
     play_captured: bool,
-    roster: roster::Roster,
     mesh: PreviewStatus,
     formation: PreviewStatus,
     resize: Option<Split>,
@@ -756,8 +752,6 @@ impl Editor {
                         files.draw(ui, scene, self.notice.as_deref());
                     } else if state.playing.is_some() && state.monitor().is_some() {
                         state.monitor().unwrap().draw(ui, state);
-                    } else if state.roster.active && state.playing.is_some() {
-                        state.roster.draw(ui, state, scene);
                     } else if let Some(import) = importing {
                         gallery::import(ui, import, rebuilding);
                     } else if state.editing(Prompt::Command) {

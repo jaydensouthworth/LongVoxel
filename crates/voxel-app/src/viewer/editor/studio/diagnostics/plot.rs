@@ -347,7 +347,7 @@ impl Capture {
             );
             if r.culled + r.distant + r.detailed > 0 {
                 let units = format!(
-                    "tick {}   {} near  {} far  {} culled   lag {}   {} orders",
+                    "tick {}   {} near  {} far  {} culled   lag {}   {} paths",
                     r.tick, r.detailed, r.distant, r.culled, r.lag, r.paths
                 );
                 info = if w > 1240. {

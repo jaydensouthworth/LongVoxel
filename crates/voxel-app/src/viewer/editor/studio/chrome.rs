@@ -261,7 +261,6 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
             if paused { "Paused" } else { "Playing" },
             if paused { GOLD } else { ACCENT },
         );
-        state.roster.toggle(ui, paused);
         ui.box_at(0., ui.h - 2., w, 2., if paused { GOLD } else { ACCENT });
         return;
     }
@@ -448,8 +447,6 @@ pub(super) fn status(
         }
         ui.label(99.,y,w-112.,Mono,14.,notice.unwrap_or(if paused {
             "F7  Step    F6  Resume    F5  Stop and restore scene"
-        } else if state.roster.active{
-            "Drag  Select    Shift  Add   Ctrl+click  Company   Right click  Rally    H  Hold    P  Patrol    F4  Exit orders"
         } else if state.play_captured {
             "Game input captured    Esc  Release    F6  Pause    F5  Stop and restore scene"
         } else {

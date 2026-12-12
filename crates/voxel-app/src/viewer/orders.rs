@@ -1,4 +1,5 @@
-//! Optional real-time group controls for the viewer and in-window Play.
+//! The opt-in formation example owns its controls and draws into the game
+//! surface. A project using the same simulation can supply its own UI.
 //! A click captures the poses actually on screen. Terrain traversal and
 //! marquee queries run off the rendering thread and complete in input order.
 use super::{App, Camera, Control, DVec3, KeyCode, Live, Result};
@@ -24,15 +25,7 @@ use winit::event::MouseButton;
 const REACH: f64 = 4096.;
 type Voxels = Arc<dyn VoxelSource + Send + Sync>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Tool {
-    Toggle,
-    All,
-    Company(Id),
-    Clear,
-    Hold,
-    Patrol,
-}
+mod bar;
 
 enum Input {
     Point {
@@ -126,6 +119,7 @@ pub(super) struct Orders {
     target: Option<DVec3>,
     restore: bool,
     message: Option<String>,
+    page: usize,
 }
 impl Orders {
     fn new(restore: bool) -> Result<Self> {
@@ -149,6 +143,7 @@ impl Orders {
             target: None,
             restore,
             message: None,
+            page: 0,
         })
     }
 
@@ -204,6 +199,8 @@ impl Orders {
         scale: f32,
         cursor: Option<[f64; 2]>,
         status: &MarchStatus,
+        scene: &voxel_scene::Scene,
+        paused: bool,
     ) {
         let size = [area.extent.width, area.extent.height];
         let mint = [112, 236, 190, 255];
@@ -215,6 +212,15 @@ impl Orders {
         let width = (size[0] as f32 / scale - 24.).min(540.);
         if width < 100. {
             return;
+        }
+        if let Some(bar) = bar::Bar::new(size, scale, self.page, status) {
+            bar.draw(
+                list,
+                font,
+                scene,
+                cursor.and_then(|p| local(p, area, false)),
+                paused,
+            );
         }
         let pos = |x: f32, y: f32| Vec2::new(x + 12., y + 12.) * scale;
         let count = status.selected;
@@ -322,30 +328,6 @@ fn local(cursor: [f64; 2], area: vk::Rect2D, clip: bool) -> Option<DVec2> {
 }
 
 impl App {
-    pub(super) fn order_tool(&mut self, op: Tool) -> Result<()> {
-        if op == Tool::Toggle {
-            if self.orders.is_none() {
-                self.begin_orders()?;
-            } else {
-                self.end_orders(true);
-            }
-        } else if let Some(orders) = self.orders.as_mut() {
-            if self.playtest.as_ref().is_some_and(|p| p.paused()) {
-                return Ok(());
-            }
-            let command = match op {
-                Tool::All => Command::Company(None, false),
-                Tool::Company(id) => Command::Company(Some(id), self.modifiers.shift_key()),
-                Tool::Clear => Command::Units(Vec::new(), false),
-                Tool::Hold => Command::Halt,
-                Tool::Patrol => Command::Move(Destination::Rejoin),
-                Tool::Toggle => unreachable!(),
-            };
-            orders.send(Input::Key(command));
-        }
-        Ok(())
-    }
-
     fn begin_orders(&mut self) -> Result<bool> {
         if self.editor.active
             || self.playtest.as_ref().is_some_and(|p| p.paused())
@@ -381,7 +363,11 @@ impl App {
     }
 
     pub(super) fn orders_key(&mut self, key: KeyCode, repeat: bool) -> Result<bool> {
-        if self.editor.active || self.modifiers.alt_key() || self.modifiers.super_key() {
+        if !self.cfg.formation_demo
+            || self.editor.active
+            || self.modifiers.alt_key()
+            || self.modifiers.super_key()
+        {
             return Ok(false);
         }
         if key == KeyCode::F4 {
@@ -458,6 +444,27 @@ impl App {
         let Some(live) = &self.live else {
             return Ok(true);
         };
+        // UI consumes the entire press, including empty space and disabled
+        // controls. Releasing over the bar may still finish a marquee.
+        if pressed {
+            let scale = self.window.as_ref().map_or(1., |w| w.scale_factor()) as f32;
+            if let Some(tool) =
+                bar::Bar::new(size, scale, orders.page, &live.animation.formations.status)
+                    .and_then(|b| b.hit(p))
+            {
+                if button == MouseButton::Left {
+                    match tool {
+                        bar::Action::Page(n) => orders.page = n,
+                        action => {
+                            if let Some(cmd) = action.command(self.modifiers.shift_key()) {
+                                orders.send(Input::Key(cmd));
+                            }
+                        }
+                    }
+                }
+                return Ok(true);
+            }
+        }
         if pressed && button == MouseButton::Left {
             orders.drag = Some(p);
             return Ok(true);

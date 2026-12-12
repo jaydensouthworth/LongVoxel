@@ -84,18 +84,23 @@ current routes succeed. An invalid route can be corrected or undone.
 
 ## Ordering units during play
 
-Run `voxel --view --scene ridgeline64` or open the scene in the editor
-and press **F5**. Use **F4** for pointer orders, or click **orders** in
-the Game toolbar. The keyboard shortcut yields to an existing game binding.
-The editor replaces the Assets dock with live company counts. The selection
-lives only in the current game.
+Run `voxel --view --scene ridgeline64 --formation-demo`. To test the same
+example in the editor, start with `--edit` in place of `--view` and
+press **F5**. In the running game, **F4** shows the formation controls
+and a strip of companies along the bottom of the game viewport.
+The strip follows the game window size and pages through larger rosters.
+Selection lasts for this run.
+
+The example is opt-in. A scene can use formations without installing
+an input handler or HUD. **F4** yields to a game binding even with the
+example enabled. `--bench-orders` includes the example automatically.
 
 | Control | Effect |
 | --- | --- |
 | Click a walker | Select its animated envelope up to the first terrain, actor or body hit |
 | Ctrl-click | Select the walker's company |
 | Drag across Game | Select intersecting envelopes including those behind cover |
-| Shift with either gesture or a company in the dock | Add walkers |
+| Shift with either gesture or a company on the strip | Add walkers |
 | Ctrl+A or **all** | Select every walker |
 | Right click | Rally on the voxel surface under the pointer |
 | **H** or **hold** | Stop the selection where it stands |

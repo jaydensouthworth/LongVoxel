@@ -17,7 +17,6 @@ pub(in crate::viewer) enum Request {
     Settings,
     Play,
     Pause,
-    Orders(crate::viewer::orders::Tool),
     Step,
 }
 
@@ -494,8 +493,6 @@ impl Editor {
             Action::Play => return Ok(Request::Play),
             Action::Pause => return Ok(Request::Pause),
             Action::Step => return Ok(Request::Step),
-            Action::Orders(op) => return Ok(Request::Orders(op)),
-            Action::RosterPage(p) => self.studio.state.roster.page(p),
             Action::Frame => return Ok(Request::Frame),
             Action::Settings => return Ok(Request::Settings),
             Action::Focus(f) => {
@@ -1687,13 +1684,6 @@ impl Editor {
                 Some(Action::Play) => Some(Request::Play),
                 Some(Action::Pause) => Some(Request::Pause),
                 Some(Action::Step) => Some(Request::Step),
-                Some(Action::Orders(op)) => Some(Request::Orders(*op)),
-                Some(Action::RosterPage(p)) => {
-                    let p = *p;
-                    self.studio.state.roster.page(p);
-                    self.studio.state.repaint |= 1 << 4;
-                    Some(Request::Handled)
-                }
                 _ if self.pointer_over_viewport() => None,
                 _ => Some(Request::Handled),
             });

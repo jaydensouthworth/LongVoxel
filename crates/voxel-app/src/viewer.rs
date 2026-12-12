@@ -68,6 +68,7 @@ pub struct ViewerConfig {
     pub bench_lamp: Option<voxel_scene::Id>,
     pub bench_tripod: bool,
     pub bench_orders: bool,
+    pub formation_demo: bool,
     /// See [`AfterSettle`].
     pub after_settle: Option<AfterSettle>,
     /// > 0: the viewer closes after this many seconds.
@@ -1161,10 +1162,6 @@ impl App {
             if self.editor.active { self.editor.refresh(&self.scene, self.live.as_ref())?; }
             self.editor.update_scale(scale);
             let format = self.swap.as_ref().unwrap().surface.format;
-            if self.editor.playing(){
-                let f=self.live.as_ref().filter(|l|l.animation.time_override.is_none()).map(|l|&l.animation.formations).filter(|f|f.any());
-                self.editor.set_roster(f.map(|f|(&f.status,self.orders.is_some())));
-            }
             self.editor.prepare_docks(self.gpu.as_mut().unwrap(), slot, format, &self.scene, &setup.camera)?;
         }
         if overlay {
@@ -1189,7 +1186,8 @@ impl App {
                 self.editor.draw_guides(&self.scene, &setup.camera, area, list, font);
             }
             if let (Some(orders),Some(live))=(&self.orders,&self.live) {
-                orders.draw(list,font,&setup.camera,area,scale,self.editor.cursor,&live.animation.formations.status);
+                orders.draw(list,font,&setup.camera,area,scale,self.editor.cursor,&live.animation.formations.status,
+                    &self.scene, self.playtest.as_ref().is_some_and(|p|p.paused()));
             }
             draw.prepare(gpu, slot, list)?;
         }
@@ -2056,7 +2054,6 @@ impl App {
             Ok(Some(Request::Play)) => self.toggle_playtest(),
             Ok(Some(Request::Pause)) => self.pause_playtest(false),
             Ok(Some(Request::Step)) => self.pause_playtest(true),
-            Ok(Some(Request::Orders(op)))=>self.order_tool(op),
         };
         if let Err(err) = action {
             self.editor.status(Some(err.to_string()));
@@ -2148,7 +2145,7 @@ impl App {
             }
         }
         self.locked = lock;
-        self.editor.set_play_capture(lock);
+        self.editor.set_play_capture(lock || self.orders.is_some());
     }
 
     fn cleanup(&mut self) {

@@ -26,7 +26,6 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 | Place and edit | Select an asset and click a surface. **I** imports a file and **R** reimports the selected asset. In the scene **W E R** select move, rotate or uniform scale. **Ctrl** snaps a drag. **Esc** cancels. In the viewport arrow keys and **Page Up/Down** move by one voxel, **Shift** by one metre. |
 | Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. **Shift+A** switches between the active entity and the fields shared by a selection. |
 | Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture mouse and keyboard input, **Esc** to release. The status line shows who has control. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
-| [Live unit orders](formations.md#ordering-units-during-play) | During Play, click **orders** or use **F4**. Drag to select, Shift to add, right-click to rally, **H** to hold and **P** to return to patrol. The dock shows companies and selected counts. **Esc** leaves the pointer free. |
 | [Console and profiler](#console-and-profiler) | **Ctrl+5** console, **Ctrl+6** profiler. Use **Space** to hold or resume and **Esc** to close. In Play release the pointer first. |
 | History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
 
@@ -35,8 +34,9 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 Both panels live in the lower dock. Use the View menu or the title
 buttons when there is room. During Play press **Esc** to release captured
 game input before using editor shortcuts. Click the viewport to resume
-playing. With the group controls active, closing the diagnostics dock
-reveals the company roster again.
+playing. Game-specific controls stay inside the game viewport.
+The [formation example](formations.md#ordering-units-during-play)
+includes an optional HUD for controlling large groups.
 
 ### Console
 
