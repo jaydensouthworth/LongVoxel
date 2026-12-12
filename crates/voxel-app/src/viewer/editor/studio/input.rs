@@ -356,7 +356,7 @@ impl Editor {
         Ok(())
     }
 
-    fn perform(
+    pub(super) fn perform(
         &mut self,
         scene: &mut Scene,
         live: Option<&Live>,
@@ -389,6 +389,10 @@ impl Editor {
             return Ok(changed.into());
         }
         match action {
+            Action::Menu(t) => self.show_menu(t, None),
+            Action::MenuRow(i) => return self.choose_menu(scene, live, i),
+            Action::MenuDismiss => self.dismiss_menu(),
+            Action::MenuInside => {}
             Action::Material(op) => return self.material_control(scene, op),
             Action::Property(op) => return self.control(scene, op),
             Action::Grid => self.set_grid("")?,
@@ -534,12 +538,18 @@ impl Editor {
 }
 
 impl Editor {
-    fn ex(&mut self, scene: &mut Scene, live: Option<&Live>, cmd: &str) -> Result<Request> {
+    pub(super) fn ex(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&Live>,
+        cmd: &str,
+    ) -> Result<Request> {
         let (head, arg) = cmd
             .trim()
             .split_once(char::is_whitespace)
             .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
         let action = match head {
+            "menu" => Action::Menu(menu::Tab::File),
             "open" | "e" | "edit" if arg.is_empty() => Action::Files(files::Control::Open),
             "open" | "e" | "edit" | "e!" if !arg.is_empty() => {
                 return Ok(self.request_document(scene, Document::Open(arg.into()), head == "e!"))
@@ -834,6 +844,9 @@ impl Editor {
                 _ => None,
             });
         }
+        if self.studio.state.menu.is_some() {
+            return self.menu_key(scene, live, key, mods, repeat).map(Some);
+        }
         if self.studio.state.files.is_some() {
             return self.files_key(scene, key, text, mods, repeat).map(Some);
         }
@@ -864,6 +877,18 @@ impl Editor {
         let shift = mods.shift_key();
         let plain = mods.is_empty();
         let handle = Some(Request::Handled);
+        if let Some(tab) = menu::Tab::shortcut(key, mods) {
+            if !repeat {
+                self.show_menu(tab, None);
+            }
+            return Ok(handle);
+        }
+        if key == ContextMenu || (key == F10 && shift) {
+            if !repeat {
+                self.menu_at_focus();
+            }
+            return Ok(handle);
+        }
         if let Some(brush) = self
             .brush
             .as_ref()
@@ -1193,6 +1218,13 @@ impl Editor {
                 _ => Some(Request::Handled),
             });
         }
+        if self.studio.state.menu.is_some() {
+            let action = match self.studio.action(p) {
+                Some(a @ (Action::MenuRow(_) | Action::Menu(_) | Action::MenuInside)) => a.clone(),
+                _ => Action::MenuDismiss,
+            };
+            return self.perform(scene, live, action).map(Some);
+        }
         if self.importing() {
             if let Some(action @ Action::ImportKey(_)) = self.studio.action(p).cloned() {
                 return Ok(Some(self.perform(scene, live, action)?));
@@ -1314,6 +1346,10 @@ impl Editor {
         }
         let (region, action) = self.studio.hit(p);
         let action = action.cloned();
+        if self.studio.state.menu.is_some() {
+            self.menu_motion(region, action.as_ref());
+            return;
+        }
         let state = &mut self.studio.state;
         if let Some(scrub) = state.scrub.as_mut() {
             scrub.motion(p[0], state.layout.scale, &state.inspector);
@@ -1362,6 +1398,13 @@ impl Editor {
     }
 
     pub fn scroll_docks(&mut self, lines: isize) -> bool {
+        if let Some(menu) = self.studio.state.menu.as_mut() {
+            if lines != 0 {
+                menu.step(lines.signum(), self.studio.state.layout);
+            }
+            self.studio.state.repaint |= POPUP;
+            return true;
+        }
         if self.studio.state.scrub.is_some() {
             return true;
         }

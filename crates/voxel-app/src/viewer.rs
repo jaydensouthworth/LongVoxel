@@ -2437,6 +2437,7 @@ impl App {
                 self.end_navigation(None);
                 self.gamepads.invalidate();
                 self.editor.cancel_field();
+                self.editor.dismiss_menu();
                 self.restored_keys.clear();
                 self.jump_pressed = false;
                 self.editor.cancel_drag();
@@ -2479,6 +2480,10 @@ impl App {
                         }
                     }
                 } else if self.editor.active {
+                    if button == winit::event::MouseButton::Right {
+                        let result = self.editor.dock_context(&self.scene, self.live.as_ref());
+                        if self.dock_request(result) { return; }
+                    }
                     if self.start_navigation(button) { return; }
                     if button == winit::event::MouseButton::Left {
                         let result = self.editor.dock_pointer(&mut self.scene, self.live.as_ref(), self.modifiers);

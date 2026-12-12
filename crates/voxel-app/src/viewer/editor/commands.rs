@@ -155,6 +155,10 @@ pub(super) struct History {
 }
 
 impl Editor {
+    pub(super) fn history_depth(&self) -> (usize, usize) {
+        (self.history.undo.len(), self.history.redo.len())
+    }
+
     pub(super) fn rebuild_world(&mut self, plan: voxel_scene::RebuildPlan) -> Result<()> {
         self.rebuild(Operation::Edit, plan)
     }

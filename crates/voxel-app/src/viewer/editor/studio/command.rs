@@ -36,6 +36,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("disable", "Disable the selected branch", ""),
     ("grid", "Toggle work plane or :grid y 0 in metres", "\\"),
     ("frame", "Frame the selection", "f"),
+    ("menu", "Open the application menus", "F10"),
     ("place ", "Place a model or linked prefab", ""),
     ("prefab ", "Place a linked prefab", ""),
     ("export ", "Save this branch as a new prefab", ""),

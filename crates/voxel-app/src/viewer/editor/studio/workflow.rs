@@ -1036,3 +1036,82 @@ fn profile_inspector_during_a_color_drag() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn menus_share_commands_hit_before_docks_and_leave_outside_clicks_unused() -> Result<()> {
+    let (dir, mut scene, mut editor, _, cam) = starter("core:flat")?;
+    let e = &mut editor;
+    let s = &mut scene;
+    e.paint_docks(s, &cam);
+    let count = s.stage().entities().len();
+    keys(e, s, &[F10, KeyL, KeyL, KeyJ, KeyJ])?;
+    e.paint_docks(s, &cam);
+    assert_eq!(e.studio.state.menu.as_ref().unwrap().tab, menu::Tab::Create);
+    // This item overlaps the scene. It must not move the camera.
+    let rect = e
+        .studio
+        .state
+        .menu
+        .as_ref()
+        .unwrap()
+        .area(e.studio.state.layout);
+    e.cursor = Some([rect.x as f64 + 57., rect.y as f64 + 107.]);
+    assert!(matches!(
+        e.studio.action(e.cursor.unwrap()),
+        Some(Action::MenuRow(2))
+    ));
+    assert_eq!(
+        e.dock_pointer(s, None, Mods::empty())?,
+        Some(Request::Changed)
+    );
+    let lamp = e.selected_id().context("no light")?;
+    assert!(s.typed::<voxel_scene::effects::Light>(lamp).is_some());
+    assert_eq!(s.stage().entities().len(), count + 1);
+    e.paint_docks(s, &cam);
+    for y in 110..620 {
+        let p = [80., y as f64];
+        if matches!(e.studio.action(p),Some(Action::Entity(id)) if *id==lamp) {
+            e.cursor = Some(p);
+            break;
+        }
+    }
+    assert_eq!(e.dock_context(s, None)?, Some(Request::Handled));
+    assert_eq!(
+        e.studio.state.menu.as_ref().unwrap().tab,
+        menu::Tab::Selection
+    );
+    keys(e, s, &[End, Enter])?;
+    assert_eq!(s.stage().entities().len(), count);
+    send(e, s, KeyE, None, Mods::ALT)?;
+    keys(e, s, &[Enter])?;
+    assert_eq!(s.stage().entities().len(), count + 1);
+    keys(e, s, &[F10])?;
+    e.paint_docks(s, &cam);
+    e.cursor = Some([700., 322.]);
+    assert_eq!(
+        e.dock_pointer(s, None, Mods::empty())?,
+        Some(Request::Handled)
+    );
+    assert!(!e.dock_text_input());
+    assert_eq!(e.dock_pointer(s, None, Mods::empty())?, None);
+    send(e, s, F10, None, Mods::SHIFT)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 700,
+            height: 300,
+        },
+        1.,
+    );
+    e.paint_docks(s, &cam);
+    let rect = e
+        .studio
+        .state
+        .menu
+        .as_ref()
+        .unwrap()
+        .area(e.studio.state.layout);
+    assert!(rect.x + rect.w as i32 <= 700 && rect.y + rect.h as i32 <= 300);
+    keys(e, s, &[Escape])?;
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

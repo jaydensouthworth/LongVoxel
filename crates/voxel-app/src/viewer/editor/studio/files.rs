@@ -188,6 +188,7 @@ impl Editor {
         action: Document,
         force: bool,
     ) -> Request {
+        self.dismiss_menu();
         if !force {
             if let Err(err) = self.guard_material() {
                 self.status(Some(err.to_string()));

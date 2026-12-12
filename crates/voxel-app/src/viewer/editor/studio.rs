@@ -14,6 +14,7 @@ mod input;
 mod inspector;
 mod layout;
 mod material;
+mod menu;
 mod thumbnail;
 mod tree;
 #[cfg(test)]
@@ -56,6 +57,10 @@ enum Prompt {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
+    Menu(menu::Tab),
+    MenuRow(usize),
+    MenuInside,
+    MenuDismiss,
     Files(files::Control),
     Grid,
     World,
@@ -110,6 +115,7 @@ struct Input {
     cursor: usize,
 }
 
+const POPUP: u8 = 1 << 6;
 const INSPECTOR: u8 = 1 << 3;
 
 #[derive(Default)]
@@ -131,6 +137,7 @@ struct State {
     material: Option<material::Draft>,
     gallery: gallery::Gallery,
     files: Option<files::Picker>,
+    menu: Option<menu::Menu>,
     grid: bool,
     plane: voxel_engine::grid::Plane,
     input: Option<Input>,
@@ -174,6 +181,9 @@ impl State {
                 panel.layout(&self.inspector, l.inspector.h as f32 / s);
             }
         }
+        if let Some(menu) = &mut self.menu {
+            menu.reveal(l);
+        }
         self.modified = scene.has_unsaved_changes();
     }
 }
@@ -183,6 +193,7 @@ pub(super) struct Studio {
     pub mounted: bool,
     state: State,
     docks: [Dock; 6],
+    popup: Dock,
     stamp: Option<(u64, u64, Option<Id>)>,
     fonts: Option<Fonts>,
 }
@@ -193,6 +204,11 @@ impl Studio {
     }
 
     fn hit(&self, p: [f64; 2]) -> (u8, Option<&Action>) {
+        if self.state.menu.is_some() {
+            if let Some(action) = self.popup.action(p) {
+                return (POPUP, Some(action));
+            }
+        }
         self.docks
             .iter()
             .enumerate()
@@ -201,6 +217,7 @@ impl Studio {
     }
 
     pub fn destroy(&mut self, gpu: &mut Gpu) {
+        self.popup.destroy(gpu);
         for dock in &mut self.docks {
             dock.destroy(gpu);
         }
@@ -286,6 +303,7 @@ impl Editor {
     pub fn set_playing(&mut self, playing: Option<bool>) {
         self.active = playing.is_none();
         self.studio.state.playing = playing;
+        self.studio.state.menu = None;
         self.studio.state.dirty = true;
         self.studio.state.hover = None;
         self.studio.state.resize = None;
@@ -297,6 +315,7 @@ impl Editor {
     pub(super) fn dock_text_input(&self) -> bool {
         self.studio.state.input.is_some()
             || self.studio.state.files.is_some()
+            || self.studio.state.menu.is_some()
             || self.studio.state.control.is_some()
             || self.studio.state.scrub.is_some()
     }
@@ -390,6 +409,9 @@ impl Editor {
         for dock in &mut self.studio.docks {
             dock.upload(gpu, slot, format)?;
         }
+        if self.studio.state.menu.is_some() {
+            self.studio.popup.upload(gpu, slot, format)?;
+        }
         Ok(())
     }
 
@@ -463,6 +485,13 @@ impl Editor {
                     chrome::status(ui, state, scene, self.notice.as_deref(), &self.group)
                 });
             }
+            if regions & POPUP != 0 {
+                if let Some(menu) = state.menu.as_ref() {
+                    self.studio
+                        .popup
+                        .paint(menu.area(layout), s, fonts, hover, |ui| menu.draw(ui));
+                }
+            }
             self.studio.stamp = Some(stamp);
             state.dirty = false;
         }
@@ -478,6 +507,25 @@ impl Editor {
         if self.docked() {
             for dock in &self.studio.docks {
                 dock.record(d, cb, img, slot);
+            }
+            if self.studio.state.menu.is_some() {
+                // Unlike the six non-overlapping docks a popup may overwrite
+                // any of them, and the already composited scene.
+                let write = vk::AccessFlags::TRANSFER_WRITE;
+                unsafe {
+                    d.cmd_pipeline_barrier(
+                        cb,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::PipelineStageFlags::TRANSFER,
+                        vk::DependencyFlags::empty(),
+                        &[vk::MemoryBarrier::default()
+                            .src_access_mask(write)
+                            .dst_access_mask(write)],
+                        &[],
+                        &[],
+                    );
+                }
+                self.studio.popup.record(d, cb, img, slot);
             }
         }
     }

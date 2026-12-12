@@ -108,56 +108,24 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
         && ui.target(
             4.,
             4.,
-            (mid - 94.).max(32.),
+            151.,
             ui.h - 8.,
-            Action::Files(super::files::Control::Open),
+            Action::Menu(super::menu::Tab::File),
         );
     ui.label(
-        52.,
+        49.,
         y,
-        102.,
+        96.,
         Bold,
         19.,
         "LongVoxel",
         if hot { ACCENT } else { WHITE },
     );
     if state.playing.is_none() && w > 494. {
-        ui.icon(Icon::Chevron, 148., y, 12., if hot { ACCENT } else { DIM });
+        ui.icon(Icon::Down, 148., y, 12., if hot { ACCENT } else { DIM });
+        super::menu::title(ui, state);
     }
-    if w > 740. {
-        let available = mid - if state.playing.is_some() { 320. } else { 250. };
-        if available > 32. {
-            let file = scene
-                .root_file()
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| format!("{}.scene.ron", scene.name()));
-            let folder = scene
-                .root_file()
-                .parent()
-                .and_then(|p| p.file_name())
-                .map(|p| format!(".../{}/", p.to_string_lossy()));
-            let prefix = folder
-                .as_deref()
-                .filter(|s| ui.width(Mono, 15., s) + ui.width(Mono, 15., &file) + 38. < available)
-                .unwrap_or(".../");
-            let used = ui.width(Mono, 15., prefix);
-            ui.label(166., y, used + 1., Mono, 15., prefix, DIM);
-            ui.label(
-                166. + used,
-                y,
-                available - used - 29.,
-                Mono,
-                15.,
-                &file,
-                BLUE,
-            );
-            if state.modified {
-                let x = 166. + used + ui.width(Mono, 15., &file).min(available - used - 29.) + 6.;
-                ui.label(x, y, 28., Bold, 14., "[+]", GOLD);
-            }
-        }
-    }
+    super::menu::path(ui, state, scene);
     if let Some(paused) = state.playing {
         let start = (mid - 143.).max(if w > 515. { 162. } else { 12. });
         for (i, (action, icon, label, hint)) in [
@@ -426,7 +394,9 @@ pub(super) fn status(
         ui.editor_text(26., y, w - 44., state, 16.);
         return;
     }
-    let (mode, c) = if let Some(files) = &state.files {
+    let (mode, c) = if state.menu.is_some() {
+        ("MENU", ACCENT)
+    } else if let Some(files) = &state.files {
         if files.confirming() {
             ("CONFIRM", GOLD)
         } else {
@@ -480,7 +450,9 @@ pub(super) fn status(
         None
     };
     let count = group.len();
-    let content = if state.chord == Some(KeyCode::KeyW) {
+    let content = if state.menu.is_some() {
+        "h l  Menu    j k  Move    Enter  Run    Esc  Close"
+    } else if state.chord == Some(KeyCode::KeyW) {
         "^W  h j k l  Choose panel"
     } else if state.chord == Some(KeyCode::KeyG) {
         "g  Top"
