@@ -146,7 +146,7 @@ struct Entry {
 }
 
 #[derive(Clone, Copy)]
-enum Operation { Import, Undo, Redo }
+enum Operation { Edit, Undo, Redo }
 
 #[derive(Default)]
 pub(super) struct History {
@@ -157,7 +157,7 @@ pub(super) struct History {
 
 impl Editor {
     pub(super) fn rebuild_import(&mut self, plan: voxel_scene::RebuildPlan) -> Result<()> {
-        self.rebuild(Operation::Import, plan)
+        self.rebuild(Operation::Edit, plan)
     }
 
     fn rebuild(&mut self, op: Operation, plan: voxel_scene::RebuildPlan) -> Result<()> {
@@ -167,13 +167,19 @@ impl Editor {
         Ok(())
     }
 
-    pub fn rebuilding(&self) -> bool { self.history.pending.is_some() }
+    pub fn mark_opening(&mut self) {
+        self.opening = true;
+        self.status(Some("Opening scene    Esc  Cancel".into()));
+    }
+
+    pub fn rebuilding(&self) -> bool { self.opening || self.history.pending.is_some() }
 
     pub fn take_rebuild(&mut self) -> Option<voxel_scene::RebuildPlan> {
         self.history.pending.as_mut()?.1.take()
     }
 
     pub fn cancel_rebuild(&mut self, message: String) {
+        self.opening = false;
         self.history.pending = None;
         self.status(Some(message));
     }
@@ -184,7 +190,7 @@ impl Editor {
         let (op, _) = self.history.pending.take().expect("active world request");
         let entry = Entry { change, selection: None, pose: None, rebuild: true };
         match op {
-            Operation::Import => self.remember_inverse(entry),
+            Operation::Edit => self.remember_inverse(entry),
             Operation::Undo => {
                 self.history.undo.pop();
                 self.history.redo.push(entry);

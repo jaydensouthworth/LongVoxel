@@ -58,6 +58,10 @@ impl Ui<'_> {
         let Some(i) = state.input.as_ref() else {
             return;
         };
+        self.input_text(x, cy, width, i, px);
+    }
+
+    pub(super) fn input_text(&mut self, x: f32, cy: f32, width: f32, i: &super::Input, px: f32) {
         let mut first = 0;
         let mut cursor = self.width(Mono, px, &i.text[..i.cursor]);
         if cursor > width - 10. {
@@ -99,12 +103,35 @@ pub(super) fn title(ui: &mut Ui, state: &State, scene: &Scene) {
     ] {
         ui.box_at(16. + dx, y - 11.5 + dy, 7., 7., c);
     }
-    ui.label(52., y, 110., Bold, 19., "LongVoxel", WHITE);
     let mid = w * 0.5;
+    let hot = state.playing.is_none()
+        && ui.target(
+            4.,
+            4.,
+            (mid - 94.).max(32.),
+            ui.h - 8.,
+            Action::Files(super::files::Control::Open),
+        );
+    ui.label(
+        52.,
+        y,
+        102.,
+        Bold,
+        19.,
+        "LongVoxel",
+        if hot { ACCENT } else { WHITE },
+    );
+    if state.playing.is_none() && w > 494. {
+        ui.icon(Icon::Chevron, 148., y, 12., if hot { ACCENT } else { DIM });
+    }
     if w > 740. {
         let available = mid - if state.playing.is_some() { 320. } else { 250. };
         if available > 32. {
-            let file = format!("{}.scene.ron", scene.name());
+            let file = scene
+                .root_file()
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("{}.scene.ron", scene.name()));
             let prefix = if available > 270. { "~/scenes/" } else { "~/" };
             let used = ui.width(Mono, 15., prefix);
             ui.label(166., y, used + 1., Mono, 15., prefix, DIM);
@@ -354,7 +381,13 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
         ui.editor_text(26., y, w - 44., state, 16.);
         return;
     }
-    let (mode, c) = if state.input.is_some() {
+    let (mode, c) = if let Some(files) = &state.files {
+        if files.confirming() {
+            ("CONFIRM", GOLD)
+        } else {
+            ("FILES", ACCENT)
+        }
+    } else if state.input.is_some() {
         ("INSERT", GOLD)
     } else {
         ("NORMAL", ACCENT)
@@ -368,6 +401,7 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
     ui.center(0., y, 84., Bold, 15., mode, BASE);
     let name = match state.focus {
         Focus::Tree => "hierarchy",
+        Focus::Assets if state.files.is_some() => "project",
         Focus::Assets => "assets",
         Focus::Inspector => "inspector",
         Focus::Viewport => "viewport",
@@ -394,6 +428,8 @@ pub(super) fn status(ui: &mut Ui, state: &State, scene: &Scene, notice: Option<&
         "g  Top"
     } else if let Some(n) = notice {
         n
+    } else if let Some(files) = &state.files {
+        files.hints()
     } else if let Some(p) = &precision {
         p.as_str()
     } else if state.input.is_some() {

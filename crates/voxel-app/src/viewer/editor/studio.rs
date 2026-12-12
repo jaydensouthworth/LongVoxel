@@ -4,6 +4,7 @@ mod brush;
 mod chrome;
 mod command;
 mod draw;
+mod files;
 mod gallery;
 mod icons;
 mod input;
@@ -48,6 +49,7 @@ enum Prompt {
 
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
+    Files(files::Control),
     Focus(Focus),
     Prompt(Prompt),
     Clear(Prompt),
@@ -102,6 +104,7 @@ struct State {
     tree: tree::Tree,
     inspector: inspector::Inspector,
     gallery: gallery::Gallery,
+    files: Option<files::Picker>,
     input: Option<Input>,
     line: command::Line,
     chord: Option<KeyCode>,
@@ -162,6 +165,27 @@ impl Studio {
 }
 
 impl Editor {
+    pub fn for_document(&self, scene: &Scene, live: &Live) -> Result<Self> {
+        let mut next = Self::default();
+        next.toggle(true);
+        next.was_locked = self.was_locked;
+        next.cursor = self.cursor;
+        next.studio.state.sizes = self.studio.state.sizes;
+        next.studio.state.quality = self.studio.state.quality;
+        next.mount(scene, Some(live))?;
+        Ok(next)
+    }
+
+    pub fn adopt_document(&mut self, gpu: &mut Gpu, mut next: Self) {
+        next.slots = std::mem::take(&mut self.slots);
+        for (_, version) in &mut next.slots {
+            *version = None;
+        }
+        next.studio.fonts = self.studio.fonts.take();
+        self.destroy(gpu);
+        *self = next;
+    }
+
     pub fn mount(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
         let state = &mut self.studio.state;
         state.dirty = true;
@@ -217,6 +241,10 @@ impl Editor {
         self.status(None);
     }
 
+    pub(super) fn dock_text_input(&self) -> bool {
+        self.studio.state.input.is_some() || self.studio.state.files.is_some()
+    }
+
     pub fn can_start_play(&self) -> Result<()> {
         anyhow::ensure!(
             self.active
@@ -224,7 +252,7 @@ impl Editor {
                 && !self.rebuilding()
                 && !self.graphics_open()
                 && !self.importing()
-                && self.studio.state.input.is_none()
+                && !self.dock_text_input()
                 && self.drag.is_none()
                 && !self.drawing_slab()
                 && !self.releasing_drag,
@@ -237,7 +265,7 @@ impl Editor {
         self.active
             && self.docked()
             && !self.graphics_open()
-            && self.studio.state.input.is_none()
+            && !self.dock_text_input()
             && self.drag.is_none()
             && !self.releasing_drag
             && !self.rebuilding()
@@ -331,7 +359,9 @@ impl Editor {
                 }
             });
             docks[4].paint(layout.assets, s, fonts, hover, |ui| {
-                if let Some(import) = importing {
+                if let Some(files) = &state.files {
+                    files.draw(ui, scene, self.notice.as_deref());
+                } else if let Some(import) = importing {
                     gallery::import(ui, import, rebuilding);
                 } else if state.editing(Prompt::Command) {
                     state.line.draw(ui, self.notice.as_deref())

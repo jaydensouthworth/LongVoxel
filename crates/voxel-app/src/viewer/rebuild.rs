@@ -17,9 +17,25 @@ use voxel_engine::{
     stream::{StreamInit, Streamer, TreeDesc},
     world::{PrefabTable, World},
 };
-use voxel_scene::{RebuildPlan, StagedScene};
+use voxel_scene::{RebuildPlan, Scene, StagedScene};
 
 const UPLOAD_BYTES: u64 = 1 << 20;
+
+enum Candidate {
+    Edit(Box<StagedScene>),
+    Open(Box<Scene>),
+}
+impl Candidate {
+    fn scene(&self) -> &Scene {
+        match self {
+            Self::Edit(s) => s.scene(),
+            Self::Open(s) => s,
+        }
+    }
+    fn opening(&self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+}
 
 struct Settings {
     at: [f64; 3],
@@ -28,6 +44,7 @@ struct Settings {
     exact: bool,
     options: Options,
     preview: Option<Preview>,
+    simulate: bool,
     sun: Vec3,
     wind: Vec3,
 }
@@ -39,14 +56,14 @@ pub(super) struct Generated {
 }
 
 pub(super) struct Launch {
-    staged: StagedScene,
+    staged: Candidate,
     trees: Vec<TreeDesc>,
     info: WorldInfo,
     settings: Settings,
 }
 
 pub(super) struct Ready {
-    staged: StagedScene,
+    staged: Candidate,
     info: WorldInfo,
     prefabs: Option<Arc<PrefabTable>>,
     live: Live,
@@ -54,10 +71,32 @@ pub(super) struct Ready {
 
 impl Settings {
     fn generate(self, plan: RebuildPlan) -> Result<Generated> {
-        let staged = plan.run()?;
-        let scene = staged.scene();
-        let built = scene.build_voxels_at(self.at, self.angle)?;
-        Ok(Generated {
+        let staged = Candidate::Edit(Box::new(plan.run()?));
+        let built = staged.scene().build_voxels_at(self.at, self.angle)?;
+        Ok(self.generated(staged, built))
+    }
+
+    fn open(mut self, load: documents::Load, effects: bool) -> Result<Generated> {
+        let (scene, cache_dir) = load.open()?;
+        self.at = scene.anchor();
+        self.sun = scene.env().sun_dir;
+        self.wind = Vec3::from(voxel_scene::sim::gas_wind(if effects {
+            scene.effects().wind.as_ref()
+        } else {
+            None
+        }));
+        self.follow &= scene.follows();
+        self.simulate &= scene.simulates();
+        let built = scene.build_voxels(&voxel_scene::OpenOptions {
+            cache_dir,
+            gen_angle: self.angle,
+            quick: None,
+        })?;
+        Ok(self.generated(Candidate::Open(Box::new(scene)), built))
+    }
+
+    fn generated(self, staged: Candidate, built: voxel_scene::Built) -> Generated {
+        Generated {
             world: built.world,
             room: built.room,
             launch: Launch {
@@ -66,7 +105,7 @@ impl Settings {
                 info: built.info,
                 settings: self,
             },
-        })
+        }
     }
 }
 
@@ -79,6 +118,8 @@ impl Launch {
             let mut replacement = scene_sim::simulation(scene)?;
             preview.restore(&mut replacement.sim.world)?;
             Some(replacement)
+        } else if s.simulate {
+            Some(scene_sim::simulation(scene)?)
         } else {
             None
         };
@@ -102,6 +143,9 @@ impl Launch {
         }
         let mut live = Live::new(streamer, s.options);
         live.animation.actors = actors;
+        if self.staged.opening() {
+            live.animation.meshes = scene.meshes()?;
+        }
         live.animation.formations = crate::animation::Formations::new(scene.crowd()?);
         live.edit_mode(true);
         if let Some(sim) = simulation {
@@ -156,8 +200,13 @@ impl Pending {
         cb: vk::CommandBuffer,
         slot: usize,
     ) -> Result<()> {
-        if let Self::Uploading { transfer, .. } = self {
-            transfer.record(d, cb, slot, UPLOAD_BYTES)?;
+        if let Self::Uploading { transfer, launch } = self {
+            let bytes = if launch.staged.opening() {
+                4 * UPLOAD_BYTES
+            } else {
+                UPLOAD_BYTES
+            };
+            transfer.record(d, cb, slot, bytes)?;
         }
         Ok(())
     }
@@ -173,6 +222,26 @@ impl Pending {
 }
 
 impl App {
+    pub(super) fn begin_open(&mut self, load: documents::Load) -> Result<()> {
+        let settings = Settings {
+            at: self.cam.pos.to_array(),
+            angle: self.cfg.generation_angle,
+            follow: self.cfg.allow_follow,
+            exact: self.cfg.exact_stream,
+            options: self.live.as_ref().context("No active world")?.options(),
+            preview: None,
+            simulate: self.cfg.allow_sim,
+            sun: self.cfg.env.sun_dir,
+            wind: Vec3::ZERO,
+        };
+        let effects = self.cfg.effects_enabled;
+        self.rebuild = Some(Box::new(Pending::Generating(worker(move || {
+            settings.open(load, effects)
+        })?)));
+        self.editor.mark_opening();
+        Ok(())
+    }
+
     pub(super) fn poll_rebuild(&mut self) {
         if !self.editor.rebuilding() {
             return;
@@ -203,6 +272,7 @@ impl App {
                 exact: self.cfg.exact_stream,
                 options: live.options(),
                 preview: live.paused_preview()?,
+                simulate: false,
                 sun: self.cfg.env.sun_dir,
                 wind: Vec3::from(voxel_scene::sim::gas_wind(self.cfg.effects.wind.as_ref())),
             };
@@ -217,11 +287,19 @@ impl App {
                 let Some(result) = poll(rx)? else {
                     return Ok(());
                 };
-                result.launch.staged.check(&self.scene)?;
+                let budget = match &result.launch.staged {
+                    Candidate::Edit(staged) => {
+                        staged.check(&self.scene)?;
+                        gpu.memory_available().map(Budget::replacement)
+                    }
+                    Candidate::Open(_) => gpu
+                        .memory_available()
+                        .map(|free| Budget::new(free, self.cfg.width, self.cfg.height)),
+                };
                 let [nodes, mats] = world_budget::capacities(
                     &result.world,
                     result.room,
-                    gpu.memory_available().map(Budget::replacement),
+                    budget,
                     true,
                     gpu.props.limits.max_storage_buffer_range,
                 )?;
@@ -277,6 +355,13 @@ impl App {
         Ok(())
     }
     fn install_rebuild(&mut self, mut ready: Ready) -> Result<()> {
+        let staged = match ready.staged {
+            Candidate::Open(scene) => {
+                return self.publish_document(*scene, ready.live, ready.info, ready.prefabs)
+            }
+            Candidate::Edit(staged) => staged,
+        };
+        let ground = staged.scene().terrain()?;
         let gpu = self.gpu.as_mut().context("no GPU")?;
         let swap = self.swap.as_mut().context("no preview window")?;
         let current = self.world.as_mut().context("no current world")?;
@@ -289,10 +374,14 @@ impl App {
             current.material_pairs == world.material_pairs,
             "material format changed during the rebuild"
         );
-        let (inverse, model, retired) = ready.staged.install_with(&mut self.scene, || {
+        let (inverse, model, retired) = staged.install_with(&mut self.scene, || {
             let units = &ready.live.animation.formations.units;
             swap.bodies.set_world_with_crowd(
-                gpu, ready.prefabs.as_deref(), &ready.live.render_models(), units.models(), units.len(),
+                gpu,
+                ready.prefabs.as_deref(),
+                &ready.live.render_models(),
+                units.models(),
+                units.len(),
             )
         })?;
         // Model revisions can affect voxel rigs. The posed mesh geometry,
@@ -300,9 +389,15 @@ impl App {
         let actors = std::mem::take(&mut ready.live.animation.actors);
         std::mem::swap(&mut live.animation, &mut ready.live.animation);
         ready.live.animation.replace_actors(actors);
-        std::mem::swap(&mut live.animation.formations, &mut ready.live.animation.formations);
+        std::mem::swap(
+            &mut live.animation.formations,
+            &mut ready.live.animation.formations,
+        );
         std::mem::swap(live, &mut ready.live);
         std::mem::swap(current, world);
+        self.unapplied.clear();
+        self.cfg.ground =
+            Arc::new(move |x, z| ground.as_ref().map_or(0., |g| g.height_m(x, z, 1.)));
         self.cfg.prefabs = ready.prefabs;
         self.cfg.world = ready.info;
         renderer.bind_world(

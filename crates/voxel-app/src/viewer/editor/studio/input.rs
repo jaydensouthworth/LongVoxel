@@ -6,8 +6,11 @@ use anyhow::{bail, ensure, Context};
 use voxel_scene::{Change, Fields, Target};
 use winit::keyboard::ModifiersState as Mods;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+use crate::viewer::documents::Action as Document;
+
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::viewer) enum Request {
+    Document(Document),
     Handled,
     Changed,
     Frame,
@@ -28,7 +31,7 @@ impl From<bool> for Request {
 }
 
 impl Input {
-    fn new(prompt: Prompt, text: String, replace: bool) -> Self {
+    pub(super) fn new(prompt: Prompt, text: String, replace: bool) -> Self {
         let cursor = text.len();
         Self {
             prompt,
@@ -39,7 +42,7 @@ impl Input {
             cursor,
         }
     }
-    fn edit(&mut self, key: KeyCode, text: Option<&str>, mods: Mods) {
+    pub(super) fn edit(&mut self, key: KeyCode, text: Option<&str>, mods: Mods) {
         use KeyCode::*;
         let previous = self.text[..self.cursor]
             .char_indices()
@@ -110,7 +113,7 @@ impl Editor {
         }
     }
 
-    fn focus_dock(&mut self, focus: Focus) {
+    pub(super) fn focus_dock(&mut self, focus: Focus) {
         let state = &mut self.studio.state;
         if focus != Focus::Viewport {
             state.sizes.solo = false;
@@ -334,6 +337,7 @@ impl Editor {
             return Ok(changed.into());
         }
         match action {
+            Action::Files(op) => return self.file_control(scene, op),
             Action::Play => return Ok(Request::Play),
             Action::Pause => return Ok(Request::Pause),
             Action::Step => return Ok(Request::Step),
@@ -466,6 +470,38 @@ impl Editor {
             .split_once(char::is_whitespace)
             .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
         let action = match head {
+            "open" | "e" | "edit" if arg.is_empty() => Action::Files(files::Control::Open),
+            "open" | "e" | "edit" | "e!" if !arg.is_empty() => {
+                return Ok(self.request_document(scene, Document::Open(arg.into()), head == "e!"))
+            }
+            "reload" | "e!" => {
+                return Ok(self.request_document(scene, Document::Reload, head == "e!"))
+            }
+            "q" | "quit" | "q!" => {
+                return Ok(self.request_document(scene, Document::Quit, head == "q!"))
+            }
+            "wq" | "x" => {
+                scene.save()?;
+                return Ok(Request::Document(Document::Quit));
+            }
+            "saveas" | "sav" | "w" | "write" if !arg.is_empty() => {
+                return Ok(self.request_document(scene, Document::SaveAs(arg.into()), false))
+            }
+            "saveas" | "sav" => Action::Files(files::Control::SaveAs),
+            "newscene" if arg.is_empty() => Action::Files(files::Control::New),
+            "newscene" => {
+                let (recipe, name) = arg
+                    .split_once(char::is_whitespace)
+                    .context("newscene <template> <name>")?;
+                return Ok(self.request_document(
+                    scene,
+                    Document::Create {
+                        recipe: recipe.into(),
+                        name: name.trim().into(),
+                    },
+                    false,
+                ));
+            }
             "w" | "write" | "save" => Action::Save,
             "u" | "undo" => Action::Undo,
             "redo" => Action::Redo,
@@ -654,6 +690,9 @@ impl Editor {
                 _ => None,
             });
         }
+        if self.studio.state.files.is_some() {
+            return self.files_key(scene, key, text, mods, repeat).map(Some);
+        }
         if self.studio.state.input.is_some() {
             return Ok(Some(self.edit_input(scene, live, key, text, mods)?));
         }
@@ -708,6 +747,9 @@ impl Editor {
             Digit2 if mods.control_key() => Action::Focus(Focus::Viewport),
             Digit3 if mods.control_key() => Action::Focus(Focus::Inspector),
             Digit4 if mods.control_key() => Action::Focus(Focus::Assets),
+            KeyO if mods.control_key() => Action::Files(files::Control::Open),
+            KeyN if mods.control_key() => Action::Files(files::Control::New),
+            KeyS if mods.control_key() && mods.shift_key() => Action::Files(files::Control::SaveAs),
             KeyP if mods.control_key() => Action::Prompt(Prompt::Command),
             KeyN if plain => Action::Create,
             KeyN if shift => Action::Child,
@@ -923,6 +965,15 @@ impl Editor {
             }
             return Ok(Some(Request::Handled));
         }
+        if let Some(files) = &self.studio.state.files {
+            if let Some(Action::Files(op)) = self.studio.action(p) {
+                return self.file_control(scene, *op).map(Some);
+            }
+            if files.confirming() || self.studio.state.layout.assets.holds(p) {
+                return Ok(Some(Request::Handled));
+            }
+            self.close_files();
+        }
         let state = &mut self.studio.state;
         if let Some(split) = state.layout.divider(p) {
             state.resize = Some(split);
@@ -976,6 +1027,11 @@ impl Editor {
     }
 
     pub fn scroll_docks(&mut self, lines: isize) -> bool {
+        if let Some(files) = &mut self.studio.state.files {
+            files.step(lines);
+            self.studio.state.dirty = true;
+            return true;
+        }
         if !self.docked() {
             return false;
         }

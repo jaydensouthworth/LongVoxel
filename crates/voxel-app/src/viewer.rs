@@ -3,6 +3,7 @@
 
 mod camera;
 mod editor;
+mod documents;
 mod gamepad;
 mod graphics;
 use voxel_scene::graphics::TraceRate;
@@ -43,6 +44,9 @@ pub struct ViewerConfig {
     pub walk_step_m: f64,
     pub hud: bool,
     pub edit: bool,
+    pub allow_follow: bool,
+    pub allow_sim: bool,
+    pub no_far: bool,
     /// The near world's prefabs: a body can be one of them (a tree
     /// come down).
     pub prefabs: Option<std::sync::Arc<voxel_engine::world::PrefabTable>>,
@@ -673,34 +677,10 @@ impl App {
                 return Ok(true);
             }
             let renderer = self.renderer.as_ref().context("renderer before swapchain")?;
-            let mut bodies = voxel_engine::bodies::BodyRenderer::new(gpu, renderer.set_layout(), format.format, extent)?;
-            let gas = (|| {
-                if let Some(table) = &self.cfg.prefabs { bodies.set_prefabs(gpu, table)?; }
-                if let Some(live) = &self.live {
-                    bodies.set_models(&live.render_models())?;
-                    let meshes = &live.animation.meshes;
-                    bodies.set_meshes(gpu, &meshes.assets().map(|a| a.geometry()).collect::<Vec<_>>(), meshes.joint_count())?;
-                    let units = &live.animation.formations.units;
-                    bodies.set_crowd(gpu, units.models(), units.len())?;
-                    for (slot, shape) in live.broken_off() { bodies.set_dynamic(slot, shape.dims, &shape.mats)?; }
-                }
-                voxel_engine::gas::GasRenderer::new(gpu, renderer.gas_image(), renderer.set_layout(),
-                    (renderer.width, renderer.height), format.format, bodies.depth_view())
-            })();
-            let gas = match gas {
-                Ok(gas) => gas,
-                Err(error) => { bodies.destroy(gpu); return Err(error); }
-            };
-            let particles = match voxel_engine::particles::ParticleRenderer::new(gpu, renderer.set_layout(), gas.set_layout(), format.format) {
-                Ok(particles) => particles,
-                Err(error) => { gas.destroy(gpu); bodies.destroy(gpu); return Err(error); }
-            };
-            let (top, map) = renderer.sheet_images();
-            let sheet = match voxel_engine::sheet::SheetRenderer::new(gpu, top, map) {
-                Ok(sheet) => sheet,
-                Err(error) => { particles.destroy(gpu); gas.destroy(gpu); bodies.destroy(gpu); return Err(error); }
-            };
-            self.swap = Some(SwapCtx { surface, particles, bodies, gas, sheet });
+            let layers = documents::Layers::new(
+                gpu, renderer, format.format, extent, self.cfg.prefabs.as_deref(), self.live.as_ref(),
+            )?;
+            self.swap = Some(layers.attach(surface));
         }
         Ok(true)
     }
@@ -1942,6 +1922,7 @@ impl App {
                 self.finish_editor_change(Ok(true));
                 return true;
             }
+            Ok(Some(Request::Document(doc))) => self.document_action(doc),
             Ok(Some(Request::Frame)) => self.frame_editor_selection(),
             Ok(Some(Request::Settings)) => self.open_graphics(),
             Ok(Some(Request::Play)) => self.toggle_playtest(),
@@ -2184,6 +2165,12 @@ impl App {
         match event {
             WindowEvent::DroppedFile(path) if self.editor.active => {
                 if let Err(e) = self.editor.import_dropped(&self.scene, &path) { self.editor.status(Some(e.to_string())); }
+            }
+            WindowEvent::CloseRequested if self.editor.docked() => {
+                if let Err(error) = self.close_document() {
+                    self.editor.status(Some(error.to_string()));
+                }
+                if self.exit_requested { el.exit(); }
             }
             WindowEvent::CloseRequested => el.exit(),
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {

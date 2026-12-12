@@ -362,3 +362,102 @@ fn sculpt_generated_ground_uses_one_undo_per_drag_and_persists_voxel_only_writes
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn switching_documents_protects_edits_and_restores_focus() -> Result<()> {
+    use crate::viewer::documents::Action as Document;
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = std::env::temp_dir().join(format!("lv-files-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    p.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["waystation".into(), "yard".into()].into(),
+            ..Default::default()
+        },
+    )?;
+    let file = Project::find(&dir)?.scene("waystation");
+    let open = || Scene::read(&file, &reg, &Overrides::default());
+    let mut s = open()?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    e.studio.state.sizes.solo = true;
+    e.focus_dock(Focus::Viewport);
+    let ctrl = |e: &mut Editor, s: &mut Scene, k| send(e, s, k, None, Mods::CONTROL);
+    let take = |e: &mut Editor, s: &mut Scene, k, mods| -> Result<Option<Document>> {
+        match e.dock_key(s, None, k, None, mods, false)? {
+            Some(Request::Document(doc)) => Ok(Some(doc)),
+            Some(Request::Handled) => Ok(None),
+            _ => anyhow::bail!("unexpected key routing for {k:?}"),
+        }
+    };
+    ctrl(&mut e, &mut s, KeyO)?;
+    assert!(!e.studio.state.sizes.solo);
+    assert!(e.can_start_play().is_err());
+    assert!(!e.import_dropped(&s, Path::new("ghost.vox"))?);
+    keys(&mut e, &mut s, &[Tab, Tab, Escape])?;
+    assert!(e.studio.state.sizes.solo);
+    assert_eq!(e.studio.state.focus, Focus::Viewport);
+    ctrl(&mut e, &mut s, KeyN)?;
+    ctrl(&mut e, &mut s, KeyJ)?;
+    send(&mut e, &mut s, KeyX, Some("Gallery"), Mods::empty())?;
+    assert_eq!(
+        take(&mut e, &mut s, Enter, Mods::empty())?,
+        Some(Document::Create {
+            recipe: "core:empty".into(),
+            name: "Gallery".into()
+        })
+    );
+    let original = std::fs::read(&file)?;
+    ex(&mut e, &mut s, "find second")?;
+    ex(&mut e, &mut s, "disable")?;
+    assert!(s.has_unsaved_changes());
+    ctrl(&mut e, &mut s, KeyO)?;
+    enter(&mut e, &mut s, "yard")?;
+    assert!(e.studio.state.files.as_ref().unwrap().confirming());
+    assert_eq!(take(&mut e, &mut s, KeyD, Mods::CONTROL)?, None);
+    assert_eq!(take(&mut e, &mut s, Escape, Mods::empty())?, None);
+    assert!(e.studio.state.files.is_none());
+    assert!(s.has_unsaved_changes());
+    ex(&mut e, &mut s, "reload")?;
+    assert_eq!(
+        take(&mut e, &mut s, KeyD, Mods::empty())?,
+        Some(Document::Reload)
+    );
+    // A discard authorizes the switch. A failed replacement must leave
+    // the in-memory scene dirty and the original bytes untouched.
+    assert!(s.has_unsaved_changes());
+    assert_eq!(std::fs::read(&file)?, original);
+    send(&mut e, &mut s, KeyS, None, Mods::CONTROL | Mods::SHIFT)?;
+    send(&mut e, &mut s, KeyQ, Some("Branch"), Mods::empty())?;
+    assert_eq!(
+        take(&mut e, &mut s, Enter, Mods::empty())?,
+        Some(Document::SaveAs("Branch".into()))
+    );
+    assert!(s.has_unsaved_changes());
+    ex(&mut e, &mut s, "e yard")?;
+    assert_eq!(
+        take(&mut e, &mut s, KeyS, Mods::empty())?,
+        Some(Document::Open("yard".into()))
+    );
+    assert!(!s.has_unsaved_changes());
+    let reopened = open()?;
+    assert!(!reopened
+        .stage()
+        .in_use(reopened.stage().row("second").unwrap()));
+    assert!(matches!(
+        e.request_document(&s, Document::Quit, false),
+        Request::Document(Document::Quit)
+    ));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

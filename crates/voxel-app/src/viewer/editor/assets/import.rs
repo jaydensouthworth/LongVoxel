@@ -192,6 +192,8 @@ impl Import {
 impl Editor {
     pub fn import_dropped(&mut self, scene: &Scene, path: &Path) -> Result<bool> {
         if !self.active
+            || self.dock_text_input()
+            || self.drawing_slab()
             || self.graphics.is_some()
             || self.drag.is_some()
             || self

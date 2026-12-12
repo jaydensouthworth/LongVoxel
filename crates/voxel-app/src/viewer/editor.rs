@@ -81,6 +81,7 @@ pub(super) struct Editor {
     drag_serial: u64,
     pub(super) releasing_drag: bool,
     history: commands::History,
+    opening: bool,
     graphics: Option<graphics::GraphicsMenu>,
     palette: Option<assets::Palette>,
     brush: Option<brush::Brush>,
