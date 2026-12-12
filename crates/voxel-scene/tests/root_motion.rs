@@ -9,7 +9,8 @@ use voxel_scene::{
     Layer, Overrides, Registry, Scene, Stack, WorldTransform,
 };
 
-const WALKER: &str = include_str!("../../../assets/scenes/walker/walker.scene.ron");
+#[path = "common/walker.rs"]
+mod walker;
 const COURIER: &str = include_str!("../../../assets/scenes/courier/courier.scene.ron");
 
 fn scene(name: &str, text: &str) -> Result<Scene> {
@@ -26,7 +27,7 @@ fn scene(name: &str, text: &str) -> Result<Scene> {
 }
 
 fn route() -> String {
-    WALKER
+    walker::with_rig()
         .replace(
             r#"clips: {"march":"#,
             r#"clips: {

@@ -3,7 +3,9 @@ use glam::DVec3;
 use std::path::Path;
 use voxel_scene::{animation::Animations, Layer, Overrides, Registry, Scene, Stack};
 
-const FILE: &str = include_str!("../../../assets/scenes/walker/walker.scene.ron");
+#[path = "common/walker.rs"]
+mod walker;
+static FILE: std::sync::LazyLock<String> = std::sync::LazyLock::new(walker::with_rig);
 fn load(text: &str) -> Result<Animations> {
     let reg = Registry::core();
     let over = Overrides::default();
@@ -21,7 +23,7 @@ fn load(text: &str) -> Result<Animations> {
 fn duplicate_delete_and_undo_update_actors_with_the_same_compiled_models() -> Result<()> {
     let reg = Registry::core();
     let over = Overrides::default();
-    let layer = Layer::parse(Path::new("walker.scene.ron"), FILE)?;
+    let layer = Layer::parse(Path::new("walker.scene.ron"), &FILE)?;
     let mut scene = Scene::of(Stack::open_layer(layer, &reg, &over)?, &reg, &over)?;
     let mut a = scene.animations()?;
     let original = scene.id("worker").unwrap();
@@ -43,7 +45,7 @@ fn duplicate_delete_and_undo_update_actors_with_the_same_compiled_models() -> Re
 
 #[test]
 fn hierarchy_rotates_about_joint_interpolates_and_wraps_in_either_direction() -> Result<()> {
-    let a = load(FILE)?;
+    let a = load(&FILE)?;
     assert_eq!(a.actors.len(), 1);
     assert_eq!(a.models().count(), 11);
     let (mut zero, mut mid, mut opposite) = (Vec::new(), Vec::new(), Vec::new());
@@ -86,7 +88,7 @@ fn hierarchy_rotates_about_joint_interpolates_and_wraps_in_either_direction() ->
 
 #[test]
 fn posed_voxel_picking_and_ground_plane_remain_exact_at_signed_204_km() -> Result<()> {
-    let mut a = load(FILE)?;
+    let mut a = load(&FILE)?;
     let mut local = Vec::new();
     a.pose(0.25, &mut local)?;
     let view = local[5].joint + local[5].rotation * (DVec3::new(0.03125, 0.03125, 0.));
@@ -163,6 +165,7 @@ fn sparse_rotated_parts_ground_on_an_occupied_cell_and_keep_empty_corners_pickab
 
 #[test]
 fn rejects_missing_assets_bad_hierarchies_and_ambiguous_times() {
+    load(&FILE).expect("unmodified rig must load before testing malformed versions");
     for (from, to) in [
         ("parent: Some(\"torso\")", "parent: Some(\"missing\")"),
         ("clip: \"march\"", "clip: \"missing\""),
@@ -177,7 +180,7 @@ fn rejects_missing_assets_bad_hierarchies_and_ambiguous_times() {
 #[test]
 #[ignore = "release CPU pose costs"]
 fn measure_rigid_pose() -> Result<()> {
-    let a = load(FILE)?;
+    let a = load(&FILE)?;
     let mut p = Vec::new();
     let mut t = Vec::new();
     for i in 0..15000 {

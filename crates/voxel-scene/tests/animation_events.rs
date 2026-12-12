@@ -7,6 +7,8 @@ use voxel_scene::{
     Layer, Overrides, Registry, Scene, Stack,
 };
 
+#[path = "common/walker.rs"]
+mod walker;
 const WALKER: &str = include_str!("../../../assets/scenes/walker/walker.scene.ron");
 const COURIER: &str = include_str!("../../../assets/scenes/courier/courier.scene.ron");
 
@@ -24,7 +26,8 @@ fn scene(name: &str, text: &str) -> Result<Scene> {
 }
 
 fn with_markers(markers: &str) -> Result<Animations> {
-    let (prefix, tail) = WALKER.split_once("markers: [").unwrap();
+    let source = walker::with_rig();
+    let (prefix, tail) = source.split_once("markers: [").unwrap();
     let (_, rest) = tail.split_once("], tracks:").unwrap();
     let text = format!("{prefix}markers: [{markers}], tracks:{rest}");
     scene("walker", &text)?.animations()
