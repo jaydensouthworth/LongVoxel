@@ -425,6 +425,27 @@ impl Live {
         Some((hit, bounds, transform))
     }
 
+    /// Read just the selected body for a Play inspector sample. Do not hold
+    /// another snapshot between frames or copy the simulation world.
+    pub(crate) fn runtime_body_center(&self, id: voxel_scene::Id) -> Option<[f64; 3]> {
+        let center = |s: &voxel_sim::runner::Snapshot, alpha: f32| {
+            s.bodies
+                .iter()
+                .find(|b| b.scene == id.0)
+                .map(|b| b.at(alpha).pos.to_array())
+        };
+        if let Some((frame, alpha)) = self.editor_body_frame() {
+            return center(frame, alpha);
+        }
+        match &self.sim.as_ref()?.run {
+            Stepped::Here(sim) => center(&sim.world.resource::<SnapshotOut>().0, 1.),
+            Stepped::Apart(handle) => {
+                let frame = handle.snapshot();
+                center(&frame, frame.alpha(std::time::Instant::now()))
+            }
+        }
+    }
+
     /// Resolve an authored body selected by scene ID against the frozen edit snapshot.
     pub fn editor_authored_body(&self, id: voxel_scene::Id) -> Option<(u32, voxel_scene::Bounds, voxel_scene::WorldTransform)> {
         let (frame, _) = self.editor_frame.as_ref()?;

@@ -261,6 +261,10 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
             if paused { "Paused" } else { "Playing" },
             if paused { GOLD } else { ACCENT },
         );
+        if w > 514. {
+            let hint=if paused {"click entity to inspect"} else if state.play_captured {"Esc  release game"} else {"click to capture game"};
+            ui.label(w-238.,20.,228.,Mono,14.,hint,MUTED);
+        }
         ui.box_at(0., ui.h - 2., w, 2., if paused { GOLD } else { ACCENT });
         return;
     }
@@ -433,7 +437,7 @@ pub(super) fn status(
             if paused { "PAUSED" } else { "PLAY" },
             BASE,
         );
-        if let Some(panel) = state.monitor().filter(|_| !state.play_captured) {
+        if let Some(panel) = state.monitor().filter(|_| !state.play_captured && state.focus==Focus::Assets) {
             ui.label(
                 99.,
                 y,
@@ -445,13 +449,18 @@ pub(super) fn status(
             );
             return;
         }
-        ui.label(99.,y,w-112.,Mono,14.,notice.unwrap_or(if paused {
-            "F7  Step    F6  Resume    F5  Stop and restore scene"
-        } else if state.play_captured {
+        let hint=if state.play_captured {
             "Game input captured    Esc  Release    F6  Pause    F5  Stop and restore scene"
+        } else if state.focus==Focus::Tree {
+            "/  Find entity    j k  Browse    h l  Fold    Enter  Inspect    F6  Pause / resume    F5  Stop"
+        } else if state.focus==Focus::Inspector {
+            "/  Filter    j k  Field    y  Copy    ^1  Hierarchy    F6  Pause / resume    F5  Stop"
+        } else if paused {
+            "Click to inspect    ^1  Hierarchy    ^3  Inspector    F7  Step    F6  Resume    F5  Stop"
         } else {
-            "Click game to capture mouse    Esc  Release    F6  Pause    F5  Stop and restore scene"
-        }), TEXT);
+            "Click game to capture    ^1  Hierarchy    ^3  Inspector    F6  Pause    F5  Stop and restore scene"
+        };
+        ui.label(99.,y,w-112.,Mono,14.,notice.unwrap_or(hint), TEXT);
         return;
     }
     if state.editing(Prompt::Command) {

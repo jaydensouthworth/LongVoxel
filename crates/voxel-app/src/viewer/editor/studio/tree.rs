@@ -216,7 +216,11 @@ pub(super) fn draw(
     ui.bar(focus);
     ui.target(0., 0., w, 39., Action::Focus(Focus::Tree));
     ui.pane(focus, "^1", Icon::Tree, "hierarchy", w - 44.);
-    ui.small_button(w - 21., 20., Icon::Add, Action::Create);
+    if state.playing.is_none() {
+        ui.small_button(w - 21., 20., Icon::Add, Action::Create);
+    } else {
+        ui.label(w - 45., 20., 43., Mono, 13., "live", ACCENT);
+    }
     ui.search(
         10.,
         48.,
@@ -283,7 +287,12 @@ pub(super) fn draw(
             0.
         };
         let x = gutter + 12. + indent;
-        if state.world.is_none() && group.contains(id) && !current && !hot {
+        if state.playing.is_none()
+            && state.world.is_none()
+            && group.contains(id)
+            && !current
+            && !hot
+        {
             ui.box_at(0., y, w - 1., STEP, HOVER);
             ui.box_at(0., y, 2., STEP, ACCENT);
         }

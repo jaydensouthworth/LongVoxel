@@ -246,7 +246,7 @@ impl Editor {
             self.focus_dock(Focus::Assets);
             let state = &mut self.studio.state;
             if state.monitor().is_none() {
-                state.detail = Some(Detail::Diagnostic(Box::default()));
+                state.detail = Some(Detail::Diagnostic(state.post_game.take().unwrap_or_default()));
             }
             if let Some(Detail::Diagnostic(p)) = &mut state.detail {
                 p.mode = mode;

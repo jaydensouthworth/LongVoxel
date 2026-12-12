@@ -1173,6 +1173,9 @@ impl App {
         let overlay = self.hud_enabled || guides || self.orders.is_some();
         if self.editor.docked() {
             if self.editor.active { self.editor.refresh(&self.scene, self.live.as_ref())?; }
+            if let Some(play) = &self.playtest {
+                self.editor.sample_runtime(&self.scene, self.live.as_ref(), &setup.camera, play.seconds());
+            }
             self.editor.update_scale(scale);
             let format = self.swap.as_ref().unwrap().surface.format;
             self.editor.prepare_docks(self.gpu.as_mut().unwrap(), slot, format, &self.scene, &setup.camera)?;
@@ -2682,12 +2685,22 @@ impl App {
                 self.input.state.release(Control::Mouse(button));
                 if self.end_navigation(Some(button)) { return; }
                 if !self.editor.graphics_open() && self.orders_mouse(button,false).unwrap_or_else(|e|{log::warn!("orders: {e:#}");true}) {return;}
+                if self.editor.playing() && button == winit::event::MouseButton::Left {
+                    self.editor.dock_release();
+                }
                 if self.editor.active && !self.editor.graphics_open() && button == winit::event::MouseButton::Left {
                     let result = self.editor.pointer_up(&mut self.scene, self.live.as_ref());
                     self.finish_editor_change(result);
                 }
             }
             WindowEvent::MouseWheel { .. } if self.editor.graphics_open() => {}
+            WindowEvent::MouseWheel { delta, .. } if self.editor.playing() && !self.locked => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y as f64,
+                    MouseScrollDelta::PixelDelta(p) => p.y,
+                };
+                if y != 0. { self.editor.scroll_docks(if y > 0. { -1 } else { 1 }); }
+            }
             WindowEvent::MouseWheel { delta, .. } if self.editor.active => {
                 let y = match delta {
                     MouseScrollDelta::LineDelta(_, y) => f64::from(y),

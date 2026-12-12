@@ -1217,3 +1217,234 @@ fn key_label(ui: &mut Ui, y: f32, side: f32, key: &str) {
         MUTED,
     );
 }
+
+/// Runtime reads share the component schema and filters with Edit. No
+/// targets are emitted for mutation, placement, add, delete or override.
+pub(super) fn draw_runtime(
+    ui: &mut Ui,
+    state: &State,
+    scene: &Scene,
+    runtime: &super::runtime::Session,
+) {
+    use super::scroll::Pane;
+    let w = ui.w;
+    let focus = state.focus == Focus::Inspector;
+    let panel = &state.inspector;
+    ui.target(0., 0., w, ui.h, Action::Focus(Focus::Inspector));
+    ui.bar(focus);
+    ui.box_at(0., 0., 1., ui.h, EDGE);
+    if !panel.query.is_empty() || state.editing(Prompt::Fields) {
+        ui.search(
+            10.,
+            6.,
+            w - 20.,
+            "filter properties",
+            &panel.query,
+            Prompt::Fields,
+            state,
+        );
+    } else {
+        ui.pane(focus, "^3", Icon::Layers, "inspect", 143.);
+        ui.search(
+            144.,
+            6.,
+            w - 154.,
+            "fields",
+            &panel.query,
+            Prompt::Fields,
+            state,
+        );
+    }
+    let Some(row) = runtime.selected.and_then(|id| scene.row_of(id)) else {
+        ui.label(16., 73., w - 34., Mono, 16., "No entity selected", TEXT);
+        ui.label(
+            16.,
+            108.,
+            w - 34.,
+            Mono,
+            14.,
+            "^1   Browse the hierarchy",
+            MUTED,
+        );
+        ui.label(
+            16.,
+            134.,
+            w - 34.,
+            Mono,
+            14.,
+            "F6   Pause and pick in Game",
+            MUTED,
+        );
+        return;
+    };
+    let stage = scene.stage();
+    let rec = &stage.entities()[row];
+    ui.icon(icons::entity(rec), 23., 67., 18., ACCENT);
+    let name = if rec.name.is_empty() {
+        &rec.id.0
+    } else {
+        &rec.name
+    };
+    ui.label(43., 66., w - 154., Bold, 17., name, WHITE);
+    ui.label(w - 98., 66., 91., Mono, 14., "read-only", GOLD);
+    if let Some((source, at)) = runtime.position {
+        let width = (w - 20.) / 3.;
+        ui.label(
+            14.,
+            89.,
+            w - 24.,
+            Mono,
+            13.,
+            &format!("{source} / m"),
+            MUTED,
+        );
+        for (i, x) in at.iter().enumerate() {
+            let value = compact_number(*x, ((width - 21.) / 8.) as usize);
+            ui.label(
+                14. + width * i as f32,
+                109.,
+                width,
+                Mono,
+                14.,
+                &format!("{} {value}", ["x", "y", "z"][i]),
+                [GOLD, ACCENT, BLUE][i],
+            );
+        }
+    } else {
+        let tag = if stage.in_use(row) {
+            "active"
+        } else {
+            "inactive"
+        };
+        ui.label(
+            14.,
+            98.,
+            w - 28.,
+            Mono,
+            14.,
+            &format!("{tag} / {}", rec.id.0),
+            MUTED,
+        );
+    }
+    ui.box_at(10., TOP - 3., w - 20., 1., EDGE);
+    let label = (w * 0.36).min(159.).floor();
+    for (i, entry) in panel
+        .rows
+        .iter()
+        .enumerate()
+        .skip(panel.offset)
+        .take(panel.page)
+    {
+        let y = TOP + (i - panel.offset) as f32 * ROW;
+        let cy = y + ROW * 0.5;
+        match entry {
+            Row::Section(kind) => {
+                let hot = ui.target(5., y, w - 11., ROW, Action::Toggle(i));
+                ui.box_at(5., y, w - 11., ROW - 2., if hot { HOVER } else { BAR });
+                let closed = if panel.query.is_empty() {
+                    &panel.collapsed
+                } else {
+                    &panel.search_folds
+                }
+                .contains(kind);
+                ui.icon(
+                    if closed { Icon::Chevron } else { Icon::Down },
+                    21.,
+                    cy,
+                    13.,
+                    MUTED,
+                );
+                ui.label(36., cy, w - 116., Bold, 15., kind, BLUE);
+                if kind == "Transform" {
+                    ui.label(w - 71., cy, 60., Mono, 13., "local", MUTED);
+                }
+            }
+            Row::Single(idx) => {
+                let Some(value) = panel.get(*idx) else {
+                    continue;
+                };
+                let hot = ui.target(7., y, w - 20., ROW, Action::Read(*idx));
+                let on = panel.cursor == *idx && focus;
+                if hot || on {
+                    ui.box_at(7., y, w - 20., ROW - 2., if on { ACTIVE } else { HOVER });
+                }
+                ui.label(15., cy, label - 18., Mono, 15., &value.label, MUTED);
+                let text = if value.text.is_empty() {
+                    "--"
+                } else {
+                    &value.text
+                };
+                ui.label(label, cy, w - label - 19., Mono, 15., text, TEXT);
+            }
+            Row::Axes(start, name, axes) => {
+                ui.label(15., cy, label - 18., Mono, 15., name, MUTED);
+                let step = (w - label - 15.) / axes.len().max(1) as f32;
+                for (j, axis) in axes.iter().enumerate() {
+                    let idx = *start + j;
+                    let x = label + j as f32 * step;
+                    let Some(v) = panel.get(idx) else {
+                        continue;
+                    };
+                    let hot = ui.target(x, y, step, ROW, Action::Read(idx));
+                    let on = focus && panel.cursor == idx;
+                    if hot || on {
+                        ui.box_at(x, y, step - 1., ROW - 2., if on { ACTIVE } else { HOVER });
+                    }
+                    let text = v
+                        .text
+                        .parse::<f64>()
+                        .map(|n| compact_number(n, ((step - 17.) / 8.) as usize))
+                        .unwrap_or_else(|_| v.text.clone());
+                    ui.label(
+                        x + 2.,
+                        cy,
+                        step - 3.,
+                        Mono,
+                        14.,
+                        &format!("{axis} {text}"),
+                        [GOLD, ACCENT, BLUE, PURPLE][j % 4],
+                    );
+                }
+            }
+            Row::Camera(on) => {
+                ui.label(
+                    14.,
+                    cy,
+                    w - 30.,
+                    Mono,
+                    14.,
+                    if *on { "Start camera" } else { "Camera" },
+                    ACCENT,
+                );
+            }
+        }
+    }
+    ui.rail_at(
+        Pane::Inspector,
+        w,
+        TOP,
+        panel.page as f32 * ROW,
+        panel.offset,
+        panel.rows.len(),
+        panel.page,
+    );
+    let y = ui.h - 32.;
+    ui.box_at(13., y - 18., w - 26., 1., EDGE);
+    let text = if focus {
+        panel.get(panel.cursor).map_or_else(
+            || "No matching fields".to_owned(),
+            |v| format!("y  copy   {}  {}", v.label, v.text),
+        )
+    } else {
+        "j k  Browse    /  Filter    y  Copy".to_owned()
+    };
+    ui.label(
+        15.,
+        y,
+        w - 30.,
+        Mono,
+        14.,
+        &text,
+        if focus { ACCENT } else { MUTED },
+    );
+}

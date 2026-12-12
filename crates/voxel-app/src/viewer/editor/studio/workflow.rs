@@ -2662,3 +2662,74 @@ fn search_assets_directly_click_a_filtered_row_and_switch_views() -> Result<()> 
     assert_eq!(e.studio.state.gallery.get().unwrap().1, "beam");
     Ok(())
 }
+
+#[test]
+fn play_selection_is_transient_and_paused_pick_uses_the_game_viewport() -> Result<()> {
+    let (dir, mut scene, mut editor, view, cam) = starter("core:empty")?;
+    let (e, s) = (&mut editor, &mut scene);
+    e.paint_docks(s, &cam);
+    ex(e, s, "grid y 0")?;
+    ex(e, s, "place column")?;
+    e.update_scale(1.);
+    e.move_pointer([
+        view.offset.x as f64 + view.extent.width as f64 * 0.5,
+        view.offset.y as f64 + view.extent.height as f64 * 0.5,
+    ]);
+    e.update_asset_preview(s, None, &cam, view)?;
+    assert_eq!(e.asset_click(s, None, &cam, view)?, Some(true));
+    let column = e.selected_id().unwrap();
+    keys(e, s, &[Escape])?;
+    ex(e, s, "new empty Student")?;
+    let student = e.selected_id().unwrap();
+    assert_ne!(student, column);
+    ex(e, s, "project t:model")?;
+    e.paint_docks(s, &cam);
+    assert!(e.studio.state.library_open());
+    let rev = s.inspection_revision();
+    e.set_playing(Some(false));
+    e.sample_runtime(s, None, &cam, 2.);
+    e.paint_docks(s, &cam);
+    assert!(!e.studio.state.library_open());
+    assert_eq!(e.inspected_id(), Some(student));
+    send(e, s, Digit1, None, Mods::CONTROL)?;
+    keys(e, s, &[Slash])?;
+    enter(e, s, "column")?;
+    e.paint_docks(s, &cam);
+    assert_eq!(e.inspected_id(), Some(column));
+    assert_eq!(e.selected_id(), Some(student));
+    keys(e, s, &[Enter, Slash])?;
+    enter(e, s, "rotation")?;
+    assert_eq!(e.studio.state.inspector.query, "rotation");
+    e.set_play_capture(true);
+    assert!(e
+        .dock_key(s, None, Digit1, None, Mods::CONTROL, false)?
+        .is_none());
+    assert_eq!(e.studio.state.focus, Focus::Inspector);
+    e.set_playing(Some(true));
+    e.inspect_play_entity(None);
+    e.paint_docks(s, &cam);
+    assert_eq!(
+        e.dock_pointer(s, None, Mods::empty())?,
+        Some(Request::Handled)
+    );
+    assert_eq!(e.inspected_id(), Some(column));
+    e.sample_runtime(s, None, &cam, 3.);
+    e.paint_docks(s, &cam);
+    assert_eq!(
+        e.studio.state.runtime.as_ref().unwrap().position.unwrap().1,
+        s.stage().placed(s.row_of(column).unwrap()).at
+    );
+    assert_eq!(s.inspection_revision(), rev);
+    send(e, s, Digit6, None, Mods::CONTROL)?;
+    e.set_playing(None);
+    assert!(e.studio.state.post_game.is_some());
+    e.paint_docks(s, &cam);
+    assert_eq!(e.inspected_id(), Some(student));
+    assert!(e.studio.state.library_open());
+    assert_eq!(e.studio.state.library.query(), "t:model");
+    assert!(e.studio.state.inspector.query.is_empty());
+    assert!(e.studio.state.tree.query.is_empty());
+    assert_eq!(s.inspection_revision(), rev);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

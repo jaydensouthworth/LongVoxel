@@ -251,7 +251,7 @@ impl Editor {
         }
         if matches!(key, KeyCode::Enter | KeyCode::NumpadEnter) {
             let result = (|| -> Result<Request> {
-                let selected = self.selected_id();
+                let selected = self.inspected_id();
                 self.studio.state.update(scene, selected, self.group.ids());
                 match input.prompt {
                     Prompt::Tree => {
@@ -261,7 +261,11 @@ impl Editor {
                             .row(&tree.query)
                             .or_else(|| tree.edge(false))
                             .context("No matching entities")?;
-                        self.select_dock_row(scene, live, first)?;
+                        if self.playing() {
+                            self.inspect_play_entity(Some(scene.stage().id(first)));
+                        } else {
+                            self.select_dock_row(scene, live, first)?;
+                        }
                     }
                     Prompt::Log | Prompt::References | Prompt::Project | Prompt::Fields => {}
                     Prompt::Output => self
@@ -478,6 +482,11 @@ impl Editor {
             Action::MenuRow(i) => return self.choose_menu(scene, live, i),
             Action::MenuDismiss => self.dismiss_menu(),
             Action::Caret(_) | Action::Scroll(_) | Action::MenuInside => {}
+            Action::Read(index) => {
+                self.focus_dock(Focus::Inspector);
+                self.studio.state.inspector.cursor = index;
+                self.studio.state.inspector.step(0);
+            }
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Prefab(op) => return self.prefab_control(scene, live, op),
             Action::Package(op) => return self.package_control(scene, op),
@@ -1106,11 +1115,14 @@ impl Editor {
         }
         if self.playing() {
             if !self.studio.state.play_captured {
-                if self.studio.state.editing(Prompt::Log) && !matches!(key, F5 | F6 | F7) {
+                if self.studio.state.input.is_some() && !matches!(key, F5 | F6 | F7) {
                     return self.edit_input(scene, live, key, text, mods).map(Some);
                 }
                 if let Some(op) = self.diagnostic_key(key, mods, false, None, repeat) {
                     return self.diagnostic(op).map(Some);
+                }
+                if let Some(request) = self.play_nav(scene, key, mods, repeat)? {
+                    return Ok(Some(request));
                 }
             }
             return Ok(match key {
@@ -1740,7 +1752,7 @@ impl Editor {
             return Ok(Some(Request::Handled));
         }
         if self.playing() {
-            if self.studio.state.editing(Prompt::Log) {
+            if self.studio.state.input.is_some() {
                 if let Some(Action::Caret(pos)) = self.studio.action(p).cloned() {
                     self.point_text(pos, mods.shift_key());
                     return Ok(Some(Request::Handled));
@@ -1748,16 +1760,7 @@ impl Editor {
                 self.studio.state.input = None;
                 self.studio.state.repaint |= 1 << 4;
             }
-            if let Some(Action::Diagnostic(op)) = self.studio.action(p).cloned() {
-                return self.diagnostic(op).map(Some);
-            }
-            return Ok(match self.studio.action(p) {
-                Some(Action::Play) => Some(Request::Play),
-                Some(Action::Pause) => Some(Request::Pause),
-                Some(Action::Step) => Some(Request::Step),
-                _ if self.pointer_over_viewport() => None,
-                _ => Some(Request::Handled),
-            });
+            return self.play_pointer(scene, live, p);
         }
         if let Some(Action::Caret(pos)) = self.studio.action(p).cloned() {
             if self.point_text(pos, mods.shift_key()) {
@@ -2074,8 +2077,8 @@ impl Editor {
         };
         let state = &mut self.studio.state;
         let l = state.layout;
-        if state.playing.is_some() && !(l.assets.holds(p) && state.monitor().is_some()) {
-            return !l.viewport.holds(p);
+        if state.playing.is_some() && l.assets.holds(p) && state.monitor().is_none() {
+            return true;
         }
         if let Some(route) = &mut state.route {
             if l.viewport.holds(p) {

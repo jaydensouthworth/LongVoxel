@@ -29,6 +29,7 @@ mod prefab;
 mod project;
 mod references;
 mod region;
+mod runtime;
 mod scroll;
 mod source;
 mod thumbnail;
@@ -127,6 +128,7 @@ enum Action {
     Scroll(scroll::Track),
     InspectAsset(usize),
     Toggle(usize),
+    Read(usize),
     EditShared,
     Enabled,
     Camera(cameras::Command),
@@ -195,6 +197,7 @@ struct State {
     library: library::Library,
     watch: watch::Watch,
     history: diagnostics::History,
+    post_game: Option<Box<diagnostics::Panel>>,
     audition: voxel_audio::Audition,
     listening: Option<String>,
     timeline: Option<timeline::Panel>,
@@ -215,6 +218,7 @@ struct State {
     // None in Edit, Some(paused) during an in-window playtest.
     playing: Option<bool>,
     play_captured: bool,
+    runtime: Option<Box<runtime::Session>>,
     mesh: PreviewStatus,
     formation: PreviewStatus,
     resize: Option<Split>,
@@ -291,7 +295,11 @@ impl State {
         self.input.as_ref().is_some_and(|i| i.prompt == p)
     }
     fn update(&mut self, scene: &Scene, selected: Option<Id>, selection: &[Id]) {
-        self.inspector.check_scope(selection);
+        self.inspector.check_scope(if self.playing.is_some() {
+            &[]
+        } else {
+            selection
+        });
         if self.preview.is_some_and(|id| {
             Some(id) != selected
                 || !scene.row_of(id).is_some_and(|i| {
@@ -330,7 +338,7 @@ impl State {
                 .update(scene, selected, input, l.assets.h as f32 / s);
         } else if let Some(panel) = self.timeline.as_mut().filter(|_| self.playing.is_none()) {
             panel.layout(l.assets.h as f32 / s);
-        } else if self.detail.is_none() || self.playing.is_some() {
+        } else if self.detail.is_none() && self.playing.is_none() {
             self.gallery
                 .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
         }
@@ -477,7 +485,7 @@ impl Editor {
     pub fn set_play_capture(&mut self, captured: bool) {
         if self.playing() && self.studio.state.play_captured != captured {
             self.studio.state.play_captured = captured;
-            self.studio.state.repaint |= STATUS;
+            self.studio.state.repaint |= STATUS | (1 << 1) | (1 << 4);
         }
     }
 
@@ -492,10 +500,14 @@ impl Editor {
         self.studio.state.listening = None;
         if playing.is_none() && self.playing() {
             self.studio.state.snapshot_game();
+            self.studio.state.leave_runtime();
+        } else if !self.playing() && playing.is_some() {
+            self.studio.state.enter_runtime(self.selected_id());
         }
-        if self.studio.state.editing(Prompt::Log) {
-            self.studio.state.input = None;
+        if let Some(runtime) = &mut self.studio.state.runtime {
+            runtime.invalidated();
         }
+        self.studio.state.input = None;
         self.studio.state.playing = playing;
         self.studio.state.menu = None;
         self.studio.state.dirty = true;
@@ -678,7 +690,7 @@ impl Editor {
                 self.repaint_import();
             }
         }
-        let selected = self.selected_id();
+        let selected = self.inspected_id();
         if self.studio.state.package.as_mut().is_some_and(|p| p.poll()) {
             self.studio.state.repaint |= STATUS | (1 << 4);
         }
@@ -745,7 +757,9 @@ impl Editor {
             }
             if regions & INSPECTOR != 0 {
                 docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
-                    if let Some(route) = &state.route {
+                    if let Some(runtime) = &state.runtime {
+                        inspector::draw_runtime(ui, state, scene, runtime);
+                    } else if let Some(route) = &state.route {
                         route.draw(ui, state);
                     } else if let Some(draft) = &state.material {
                         material::draw(ui, state, draft);
@@ -778,6 +792,8 @@ impl Editor {
                         files.draw(ui, scene, self.notice.as_deref());
                     } else if state.playing.is_some() && state.monitor().is_some() {
                         state.monitor().unwrap().draw(ui, state);
+                    } else if let Some(runtime) = &state.runtime {
+                        runtime.draw(ui, state);
                     } else if let Some(import) = importing {
                         gallery::import(ui, import, rebuilding);
                     } else if state.editing(Prompt::Command) {

@@ -30,6 +30,25 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 | [Console and profiler](#console-and-profiler) | **Ctrl+5** console, **Ctrl+6** profiler. Use **Space** to hold or resume and **Esc** to close. In Play release the pointer first. |
 | History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
 
+## Inspecting a running game
+
+During Play the lower dock shows live scene, camera, physics and streaming
+data. On wide displays a crowd breakdown shows how many units made it to
+each rendering path. Values refresh five times a second and after each
+step. The hierarchy and component inspector are read-only.
+
+* Release game input with **Esc**. **Ctrl+1** focuses the hierarchy. Search
+  with **/**, move with **j/k**, and fold or descend with **h/l**.
+* **Enter** or **Ctrl+3** focuses the selected object's properties. Use
+  **/** to filter, **j/k** to move and **y** to copy a value. The position
+  above the component fields is in world metres. A simulated body shows its
+  centre of mass. Transform fields below it show the authored local pose.
+* **F6** pauses the game. Click visible geometry in Game to inspect the
+  corresponding scene entity. **F7** advances one fixed step.
+* **F5** stops Play and restores the edit selection, filters and previous
+  dock. If that dock was Project, **Ctrl+6** recalls the last open Play
+  profile. These inspection actions leave the undo history unchanged.
+
 ## Console and profiler
 
 Both panels live in the lower dock. Use the View menu or the title
