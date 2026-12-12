@@ -1,4 +1,4 @@
-//! Vulkan acceptance for authored point lights in the ordinary lit pass.
+//! Vulkan acceptance for authored point lights and cached sun visibility.
 mod common;
 use anyhow::Result;
 use glam::DVec3;
@@ -133,6 +133,28 @@ fn image(
     Ok(channels)
 }
 
+fn frame(x: i64, z: i64) -> FrameSetup {
+    FrameSetup {
+        camera: Camera {
+            pos: DVec3::new(x as f64, 4., z as f64),
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 60f32.to_radians(),
+        },
+        lod_bias: 1.,
+        beam: false,
+        debug: 0.,
+        checkerboard: false,
+        quarter: false,
+        eighth: false,
+        sixteenth: false,
+        temporal_start: true,
+        eye_submerged: false,
+        clearance_vox: 0.,
+        time_s: 0.,
+    }
+}
+
 fn check_site(gpu: &mut Gpu, x: i64, z: i64, site: &str, cache: &Path) -> Result<()> {
     let mut scene = room(x, z)?;
     let built = scene.build_voxels(&OpenOptions {
@@ -161,25 +183,7 @@ fn check_site(gpu: &mut Gpu, x: i64, z: i64, site: &str, cache: &Path) -> Result
     env.sun_intensity = 0.;
     env.haze = 0.;
     renderer.inner.set_environment(env);
-    let setup = FrameSetup {
-        camera: Camera {
-            pos: DVec3::new(x as f64, 4., z as f64),
-            yaw: 0.,
-            pitch: 0.,
-            fov_y: 60f32.to_radians(),
-        },
-        lod_bias: 1.,
-        beam: false,
-        debug: 0.,
-        checkerboard: false,
-        quarter: false,
-        eighth: false,
-        sixteenth: false,
-        temporal_start: true,
-        eye_submerged: false,
-        clearance_vox: 0.,
-        time_s: 0.,
-    };
+    let setup = frame(x, z);
     let rig = IdText("rig".into()).id()?;
     let switch = |off| Change::SetOff {
         target: Target::Entity(IdText("lamp".into())),
@@ -275,5 +279,79 @@ fn authored_warm_light_obeys_range_and_occlusion_from_a_stationary_camera() -> R
     check_site(&mut gpu, 32, 32, "origin", &cache)?;
     check_site(&mut gpu, -2_000_000, 3_000_000, "signed", &cache)?;
     std::fs::remove_dir_all(cache)?;
+    Ok(())
+}
+
+// The old table reduced (x, y, z, face, level, generation) to a single
+// 32-bit hash before computing both bucket and fingerprint. In generation
+// zero each upward-facing (x + 13, 192, -32) aliased (x, 192, -110).
+// Visit the shaded strip first. Even the converged value for that row
+// must not apply to the parallel sunlit one after a camera cut.
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn parallel_rows_keep_independent_sun_visibility() -> Result<()> {
+    let scene = room(0, 0)?;
+    scene.voxels()?.edit(|edits| {
+        // A one-voxel floor over the room and a screen to its east.
+        edits.fill(
+            Shape::Box {
+                lo: [32, 192, -134],
+                hi: [112, 192, -8],
+            },
+            1,
+        );
+        edits.fill(
+            Shape::Box {
+                lo: [96, 193, -55],
+                hi: [96, 230, -9],
+            },
+            1,
+        );
+    });
+    let cache = std::env::temp_dir().join(format!("longvoxel-light-keys-{}", std::process::id()));
+    std::fs::create_dir_all(&cache)?;
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: cache.clone(),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let mut gpu = Gpu::new(false)?;
+    let world = GpuWorld::new(&mut gpu, &built.world, 64, 256)?;
+    let mut renderer = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    renderer
+        .inner
+        .bind_world(&gpu, &world.nodes, &world.mats, &world.normals, built.info);
+    renderer.inner.set_materials(&mut gpu, scene.materials())?;
+    let mut env = scene.env();
+    env.sun_dir = glam::Vec3::new(1., 1., 0.).normalize();
+    renderer.inner.set_environment(env);
+    let mut measure = |x: f64, z: f64| -> Result<_> {
+        let mut setup = frame(0, 0);
+        setup.debug = 6.;
+        setup.camera.pitch = -std::f32::consts::FRAC_PI_2;
+        setup.camera.pos = DVec3::new(x + 0.5, 209., z + 0.5) / 16.;
+        renderer.inner.discard_camera_history();
+        for _ in 0..64 {
+            renderer.render(&mut gpu, &setup)?;
+        }
+        let rgba = renderer.read_pixels(&gpu)?;
+        if let Some(path) = std::env::var_os("LV_LOCAL_LIGHT_IMAGES") {
+            let path = Path::new(&path);
+            std::fs::create_dir_all(path)?;
+            save_png(&path.join(format!("row-{x}.png")), WIDTH, HEIGHT, &rgba)?;
+        }
+        // At 1 m a voxel spans 13 pixels. Sample inside this voxel and
+        // on either side, across rows, as controls.
+        Ok([-13, 0, 13]
+            .map(|offset| patch(&rgba, (WIDTH as i32 / 2 + offset) as u32, HEIGHT / 2)[0]))
+    };
+    let shadow = measure(77., -32.)?;
+    let sun = measure(64., -110.)?;
+    renderer.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    std::fs::remove_dir_all(cache)?;
+    eprintln!("sun visibility in shade {shadow:?}, outside {sun:?}");
+    assert!(shadow.iter().all(|&v| v < 8.), "shadow {shadow:?}");
+    assert!(sun.iter().all(|&v| v > 247.), "sun {sun:?}");
     Ok(())
 }

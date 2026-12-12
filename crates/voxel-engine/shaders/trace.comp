@@ -574,8 +574,7 @@ void main() {
     uint settled = 0u;
 
     if (slot != LC_NONE) {
-        lcTouch(slot);
-        uvec2 v = lcValue(slot);
+        uvec2 v = lcTouch(slot);
         uint cnt = v.y & 0xFFu;
         bool seeded = (v.y & LC_SEEDED) != 0u;
         if (claimed) {

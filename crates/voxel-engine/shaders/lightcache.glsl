@@ -7,35 +7,13 @@
 // newly comes into view, not the pixel count, and what the eye rests on is
 // converged and noise-free.
 //
-// Keys: 4-slot buckets of 32-bit fingerprints (0 = empty).
-// Values: x = sun visibility (lo 16) | sky visibility (hi 16), both UNORM16
-//         y = sample count (lo 8) | last-used stamp (next 16) | seeded (bit 24).
-//
-// A bucket is 64 bytes: its four keys, then its four values (and a
-// fourth word per slot for local irradiance). Looking a texel up reads its bucket's keys and then
-// its value - both in the one cache line. (As two tables, keys in one and
-// values in the other, every hit of every ray missed the cache twice:
-// a fifth of the trace pass at rest.)
-
-#ifdef LC_READONLY
-layout(std430, binding = 40) readonly buffer EmissionCache { uint lcEmission[]; };
-layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
-#else
+// Four fingerprints per bucket (0 = empty). Splitting the keys and
+// values into separate buffers took a fifth of the trace pass at rest.
+#include "lightbucket.glsl"
 layout(std430, binding = 40) buffer EmissionCache { uint lcEmission[]; };
-layout(std430, binding = 10) buffer LightCache { uint lc[]; };
-#endif
-// a slot's key, and the two words of its value
-#define LC_KEY(slot) lc[((slot) >> 2) * 16u + ((slot) & 3u)]
-#define LC_X(slot) lc[((slot) >> 2) * 16u + 4u + ((slot) & 3u) * 2u]
-#define LC_Y(slot) lc[((slot) >> 2) * 16u + 5u + ((slot) & 3u) * 2u]
-#define LC_LOCAL(slot) lc[((slot) >> 2) * 16u + 12u + ((slot) & 3u)]
-uvec2 lcValue(uint slot) {
-    return uvec2(LC_X(slot), LC_Y(slot));
-}
 
 const uint LC_SLOTS_LOG2 = 24u;
 const uint LC_BUCKET_MASK = (1u << (LC_SLOTS_LOG2 - 2u)) - 1u;
-const uint LC_NONE = 0xFFFFFFFFu;
 // value was copied from the coarser texel this surface used a moment ago
 const uint LC_SEEDED = 1u << 24;
 // stamps advance every 8 frames; entries unused this long may be evicted
@@ -63,19 +41,33 @@ vec3 lcFaceNormal(uint face) {
 }
 
 void lcHash(ivec3 q, uint tag, out uint bucket, out uint fp) {
-    uint h = pcgHash(uint(q.x) + pcgHash(uint(q.y) + pcgHash(uint(q.z) + pcgHash(tag ^ (pc.localLights.y * 0x9E3779B9u)))));
-    bucket = h & LC_BUCKET_MASK;
-    fp = max(pcgHash(h ^ 0x9E3779B9u), 1u);
+    // Keep the 22 bucket bits independent of the fingerprint. If both
+    // come from one 32-bit hash, equal row offsets make entire strips
+    // of a floor share lighting (see the parallel_rows Vulkan test).
+    uvec3 cell = uvec3(q);
+    uint generation = pc.localLights.y;
+    uint h = cell.x + pcgHash(cell.y + pcgHash(cell.z + pcgHash(tag ^ (generation * 0x9E3779B9u))));
+    uint k = (cell.x * 0x85EBCA77u ^ cell.z) + cell.y * 0x165667B1u
+           + tag * 0xD3A2646Du + generation * 0x9E3779B9u;
+    bucket = pcgHash(h) & LC_BUCKET_MASK;
+    fp = max(pcgHash(k), 1u);
 }
 
 uint lcAge(uint y, uint slot) {
     return (lcStamp(slot) - ((y >> 8) & 0xFFFFu)) & 0xFFFFu;
 }
 
-#ifndef LC_READONLY
 void lcSeedLocal(uint slot, uint parent) {
     if (usesLocalIrradiance()) LC_LOCAL(slot) = LC_LOCAL(parent);
     if (pc.localLights.z != 0u && pc.localLights.x != 0u) lcEmission[slot] = lcEmission[parent];
+}
+
+uint lcMatch(uint base, uvec4 keys, uint fp) {
+    if (keys.x == fp) return base;
+    if (keys.y == fp) return base + 1u;
+    if (keys.z == fp) return base + 2u;
+    if (keys.w == fp) return base + 3u;
+    return LC_NONE;
 }
 
 // Look a texel up without creating it.
@@ -83,10 +75,8 @@ uint lcFind(ivec3 q, uint tag) {
     uint bucket, fp;
     lcHash(q, tag, bucket, fp);
     uint base = bucket * 4u;
-    for (uint i = 0u; i < 4u; i++) {
-        if (LC_KEY(base + i) == fp) return base + i;
-    }
-    return LC_NONE;
+    uvec4 keys = lc[bucket].key;
+    return lcMatch(base, keys, fp);
 }
 
 // Find the texel's slot, claiming one if it has none (`claimed` reports
@@ -97,11 +87,13 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
     uint bucket, fp;
     lcHash(q, tag, bucket, fp);
     uint base = bucket * 4u;
+    uvec4 keys = lc[bucket].key;
+    uint found = lcMatch(base, keys, fp);
+    if (found != LC_NONE) return found;
+    // Claim against the same snapshot. A racing insertion of this
+    // fingerprint is handled by the compare-and-swap below.
     for (uint i = 0u; i < 4u; i++) {
-        if (LC_KEY(base + i) == fp) return base + i;
-    }
-    for (uint i = 0u; i < 4u; i++) {
-        uint k = LC_KEY(base + i);
+        uint k = keys[i];
         if (k != 0u && lcAge(LC_Y(base + i), base + i) < LC_STALE) continue;
         uint prev = atomicCompSwap(LC_KEY(base + i), k, fp);
         if (prev == k) {
@@ -117,14 +109,15 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
     return LC_NONE;
 }
 
-void lcTouch(uint slot) {
-    uint y = LC_Y(slot);
+uvec2 lcTouch(uint slot) {
+    uvec2 v = lcValue(slot);
     uint stamp = lcStamp(slot);
-    if (((y >> 8) & 0xFFFFu) != stamp) {
-        LC_Y(slot) = (y & 0xFF0000FFu) | (stamp << 8);
+    if (((v.y >> 8) & 0xFFFFu) != stamp) {
+        v.y = (v.y & 0xFF0000FFu) | (stamp << 8);
+        LC_Y(slot) = v.y;
     }
+    return v;
 }
-#endif
 
 // How many samples a coarse texel - a pixel-sized cell of what is far
 // off - is given before it is left alone (a near one, a voxel's face,

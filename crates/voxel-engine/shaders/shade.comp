@@ -44,7 +44,8 @@ layout(binding = 11, rgba16f) uniform writeonly image2D rayColor;
 layout(binding = 14, rgba16f) uniform writeonly image2D shaded;
 // ... and each pixel says when it was traced, and what it mirrors
 layout(binding = 24, r16f) uniform writeonly image2D stampImg;
-layout(std430, binding = 10) readonly buffer LightCache { uint lc[]; };
+#define LC_READONLY
+#include "lightbucket.glsl"
 #include "local_light.glsl"
 #ifndef BODY_REFLECTIONS
 struct MaterialDef {
@@ -180,10 +181,6 @@ struct RayEntry {
 };
 layout(std430, binding = 16) readonly buffer RayList { RayEntry rays[]; };
 
-
-const uint LC_NONE = 0xFFFFFFFFu;
-
-
 // (with its colour a pixel says whether what it shows stands among voxels
 // the wind moves - the G-buffer's GBUF_SWAYS, for the resolve: 1)
 // (2 was "seen through gas", while the gases were laid over the eye's own
@@ -294,9 +291,7 @@ void main() {
             sunVis = float(g.b & 0xFFFFu) * (1.0 / 65535.0);
             skyVis = float(g.b >> 16) * (1.0 / 65535.0);
         } else if (g.b != LC_NONE) {
-            // (a slot's value: see lightcache.glsl)
-            uvec2 v = uvec2(lc[(g.b >> 2) * 16u + 4u + (g.b & 3u) * 2u],
-                            lc[(g.b >> 2) * 16u + 5u + (g.b & 3u) * 2u]);
+            uvec2 v = lcValue(g.b);
             cnt = v.y & 0xFFu;
             if (cnt > 0u || (v.y & (1u << 24)) != 0u) {
                 sunVis = float(v.x & 0xFFFFu) * (1.0 / 65535.0);
@@ -363,7 +358,7 @@ void main() {
         vec3 light = pc.sunColor.rgb * (diff * sunVis)
             + skyAmbient(n) * skyVis + bounce;
         if (usesLocalIrradiance() && g.b != LC_NONE && (g.a & GBUF_LIGHT_INLINE) == 0u) {
-            vec3 incoming = localUnpack(lc[(g.b >> 2u) * 16u + 12u + (g.b & 3u)]);
+            vec3 incoming = localUnpack(LC_LOCAL(g.b));
 #ifdef BODY_REFLECTIONS
             if (bodyPointLights && pc.localLights.w != 0u && !clear && any(greaterThan(incoming, vec3(0.)))) {
                 bool foliage = kind == 2u || (kind == 3u && (materials[g.g >> 24].flags & 1u) != 0u);

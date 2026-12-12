@@ -130,7 +130,9 @@ void main() {
         } else {
             // near tree until the cone is half a far cell wide, then the
             // far tree carries it across the valley
-            float tNear = 0.5 * farScale / kSun;
+            // A single-tree scene has zero farScale. Keep walking to
+            // the near bounds if there is no second tree to take over.
+            float tNear = farOn ? 0.5 * farScale / kSun : 1e30;
             float capN = sd.y > 0.0 ? min(tNear, (topNear - org.y) / sd.y) : tNear;
             sunVis = traceOcc(0u, S, org, sd, kSun, 0.0, capN, fl, true);
             if (sunVis > 0.0 && farOn) {
