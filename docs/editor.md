@@ -349,6 +349,7 @@ first result.
 | `is:source -ext:wav size:>=50KB` | Non-WAV source files at least 50,000 bytes long |
 | `is:used t:model uses:>=2` | Model definitions referenced by at least two entities or definitions |
 | `is:unused t:sound` | Sound definitions with no direct references in the indexed scenes |
+| `is:duplicate` | Repeated names across folders and scenes. This compares names without case, regardless of file contents. |
 
 Sizes without a unit use bytes. Age uses seconds, **m**, **h**, **d** or
 **w** and applies to files. Use **Shift+R** to refresh. Usage counts
@@ -381,7 +382,9 @@ cancels a pending removal, clears the filter or returns to Project.
 
 ### Importing several files
 
-Press **i** or click **review** to inspect new sources. Linked files,
+Press **i** or click **review** to inspect new sources. The button counts
+eligible sources. When the marks contain none, click the marked count to
+clear the selection. Linked files,
 definitions and missing files are skipped. Move with **j/k**, change the
 voxel fallback material with **h/l**, and drop unwanted entries from the
 batch with **x**. **Enter** converts all inputs on a worker. Duplicate names

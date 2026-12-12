@@ -193,10 +193,18 @@ impl Library {
         }
         let mut end = w - 8.;
         if !self.marks.is_empty() {
-            let caption = format!("review {} i", self.marks.len());
+            let eligible = self.importable_marks();
+            let (caption, op) = if eligible == 0 {
+                (
+                    format!("{} marked x", self.marks.len()),
+                    Control::ClearMarks,
+                )
+            } else {
+                (format!("review {eligible} i"), Control::Review)
+            };
             let width = ui.width(Mono, 15., &caption) + 19.;
             end -= width;
-            button(ui, end, 20., width, &caption, Control::Review, ACCENT, true);
+            button(ui, end, 20., width, &caption, op, ACCENT, true);
             end -= 5.;
         }
         if end - x > 223. {
@@ -391,8 +399,16 @@ impl Library {
                 ui.icon(Icon::Folder, 19., cy, 14., BLUE);
             }
             let end = if let Some(n) = count.filter(|n| *n > 0) {
-                let value = n.to_string();
-                let left = w - 18. - ui.width(Mono, 13., &value);
+                let mut value = n.to_string();
+                let available = w - 61. - ui.width(Mono, 15., label);
+                if n >= 1000 && ui.width(Mono, 13., &value) > available {
+                    value = if n >= 1_000_000 {
+                        format!("{}M", n / 1_000_000)
+                    } else {
+                        format!("{}k", n / 1000)
+                    };
+                }
+                let left = w - 17. - ui.width(Mono, 13., &value);
                 ui.label(
                     left,
                     cy,
@@ -429,9 +445,20 @@ impl Library {
         let w = right - left;
         let h = self.row_height;
         let go = right - 86.;
-        let path_w = if w > 560. { (w * 0.31).floor() } else { 0. };
-        let path = go - path_w;
-        let class = if w > 385. { path - 92. } else { path };
+        let metric =
+            if w > 332. && matches!(self.view.order, Order::Size | Order::Latest | Order::Uses) {
+                go - 94.
+            } else {
+                go
+            };
+        let meta_space = metric - left;
+        let path_w = if meta_space > 360. {
+            (meta_space * 0.35).floor()
+        } else {
+            0.
+        };
+        let path = metric - path_w;
+        let class = if meta_space > 289. { path - 83. } else { path };
         let start = left + 31.;
         if self.result.is_empty() {
             let hint = if self.worker.is_some() {
@@ -511,7 +538,23 @@ impl Library {
                 ui.icon(icon, left + 15., cy, 14., tint);
             }
             let width = class - start - 10.;
-            let label = ui.compact(&entry.name, width, 15., false);
+            let owner = match &entry.item {
+                Item::Definition { owner, .. } => owner.as_str(),
+                _ => &self.index.folders[entry.folder].path,
+            };
+            let duplicate = self.index.duplicates.contains(index);
+            let qualified;
+            let name = if duplicate && path_w == 0. {
+                qualified = format!(
+                    "{} / {}",
+                    entry.name,
+                    owner.rsplit('/').next().unwrap_or(owner)
+                );
+                &qualified
+            } else {
+                &entry.name
+            };
+            let label = ui.compact(name, width, 15., false);
             ui.label(
                 start,
                 cy,
@@ -528,23 +571,33 @@ impl Library {
                 },
             );
             if class < path {
-                ui.label(class, cy, 88., Mono, 14., &entry.kind, tint);
+                ui.label(class, cy, 81., Mono, 14., &entry.kind, tint);
             }
             if path_w > 0. {
+                let parent = if duplicate || metric < go {
+                    owner
+                } else {
+                    &self.index.folders[entry.folder].path
+                };
+                let value = ui.compact(parent, path_w - 8., 14., true);
+                ui.label(
+                    path,
+                    cy,
+                    path_w - 8.,
+                    Mono,
+                    14.,
+                    &value,
+                    if duplicate { BLUE } else { MUTED },
+                );
+            }
+            if metric < go {
                 let value = match self.view.order {
                     Order::Size => entry.size.map_or_else(|| "-".into(), file_size),
                     Order::Latest => entry.modified.map_or_else(|| "-".into(), age),
-                    Order::Uses => format!("{} direct", entry.uses),
-                    _ => ui
-                        .compact(
-                            &self.index.folders[entry.folder].path,
-                            path_w - 8.,
-                            14.,
-                            true,
-                        )
-                        .into_owned(),
+                    Order::Uses => format!("{} refs", entry.uses),
+                    _ => unreachable!(),
                 };
-                ui.label(path, cy, path_w - 8., Mono, 14., &value, MUTED);
+                ui.label(metric, cy, go - metric, Mono, 14., &value, MUTED);
             }
             button(
                 ui,

@@ -30,7 +30,14 @@ impl Marks {
             self.insert(i);
         }
     }
-    fn insert(&mut self, i: usize) {
+    pub fn intersection_len(&self, other: &Self) -> usize {
+        self.words
+            .iter()
+            .zip(&other.words)
+            .map(|(a, b)| (a & b).count_ones() as usize)
+            .sum()
+    }
+    pub fn insert(&mut self, i: usize) {
         if i / 64 >= self.words.len() {
             self.words.resize(i / 64 + 1, 0);
         }

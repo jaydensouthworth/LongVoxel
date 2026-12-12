@@ -9,6 +9,10 @@ pub(super) struct Key {
 }
 
 impl Key {
+    pub fn same_name(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+
     pub fn new(name: &str, path: &str) -> Self {
         Self {
             name: name.to_lowercase(),

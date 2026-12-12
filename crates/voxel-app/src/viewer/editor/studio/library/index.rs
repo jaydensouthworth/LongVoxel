@@ -226,6 +226,8 @@ pub(super) struct Index {
     pub rows: Arc<Entries>,
     pub remap: Vec<usize>,
     pub sort: SortIndex,
+    pub importable: super::marks::Marks,
+    pub duplicates: super::marks::Marks,
     pub catalog: Catalog,
     pub folders: Vec<Folder>,
     pub preferences: Option<PathBuf>,
@@ -536,9 +538,24 @@ impl Index {
         // Use identity as the tie-breaker for equal folded names.
         rows.sort_unstable_by(|a, b| a.identity().cmp(&b.identity()));
         rows.sort_by_cached_key(|row| row.name.to_lowercase());
-        for row in &rows {
-            self.catalog
-                .push(Key::new(&row.name, &row.path), row.aliases(), row.states());
+        let mut items = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (i, r, Key::new(&r.name, &r.path)))
+            .peekable();
+        let mut same = false;
+        while let Some((i, row, key)) = items.next() {
+            let next = items.peek().is_some_and(|(_, _, next)| key.same_name(next));
+            let mut states = row.states();
+            if same || next {
+                self.duplicates.insert(i);
+                states.push_str(" duplicate");
+            }
+            if row.item == Item::Source && !row.linked && !row.missing {
+                self.importable.insert(i);
+            }
+            self.catalog.push(key, row.aliases(), states);
+            same = next;
         }
         self.sort = SortIndex::new(&rows);
         self.rows = Arc::new(Entries(rows));

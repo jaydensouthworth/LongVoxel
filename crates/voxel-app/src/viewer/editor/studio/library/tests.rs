@@ -211,6 +211,8 @@ fn large_project_search() -> Result<()> {
     let start = Instant::now();
     panel.mark_selection(Control::MarkAll);
     let mark = start.elapsed();
+    let eligible = panel.importable_marks();
+    assert!(eligible < count && eligible >= FOLDERS * 200);
     assert_eq!(panel.marks.len(), count);
     let start = Instant::now();
     panel.review_import(&scene)?;
@@ -287,6 +289,7 @@ fn batch_marks_survive_search_and_refresh_then_cancel_group_undo_and_save() -> R
     finish(e, s)?;
     let panel = &e.studio.state.library;
     assert_eq!(panel.marks.len(), 23);
+    assert_eq!(panel.importable_marks(), 23);
     assert!(panel
         .marks
         .iter()
@@ -425,7 +428,7 @@ fn new_marks_during_scan_follow_same_named_files_and_rapid_changes_reach_disk() 
         std::fs::create_dir_all(&path)?;
         std::fs::write(path.join("Ångström.vox"), [0; 8])?;
     }
-    ex(e, s, "project Ångström")?;
+    ex(e, s, "project Ångström is:duplicate")?;
     finish(e, s)?;
     let p = &mut e.studio.state.library;
     assert_eq!(p.result.len(), 3);

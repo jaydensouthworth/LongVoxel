@@ -167,7 +167,7 @@ impl Library {
         let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
         for i in self.marks.iter().chain(cursor.copied()) {
             let row = &self.index.rows[i];
-            if row.item == Item::Source && !row.linked && !row.missing {
+            if self.index.importable.contains(i) {
                 *kinds.entry(row.kind.as_str()).or_default() += 1;
                 inputs.push(i);
             } else {
@@ -260,6 +260,10 @@ impl Library {
 
     pub(in crate::viewer::editor::studio) fn reviewing(&self) -> bool {
         self.review.is_some()
+    }
+
+    pub(in crate::viewer::editor::studio) fn importable_marks(&self) -> usize {
+        self.marks.intersection_len(&self.index.importable)
     }
 
     pub(in crate::viewer::editor::studio) fn marked(&self) -> bool {

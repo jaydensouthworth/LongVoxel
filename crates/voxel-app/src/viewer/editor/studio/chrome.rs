@@ -664,6 +664,8 @@ pub(super) fn status(
             "j k  File   h l  Fallback   x  Exclude   Enter  Import   Esc  Back / cancel"
         } else if state.editing(Prompt::Project) {
             "Enter  Keep    Esc  Cancel    t:model   path:kits   ext:vox   is:source   -name:old"
+        } else if state.library.marked() && state.library.importable_marks() == 0 {
+            "v  Mark   V  Range   ^A  All results   b  Collections   Esc  Clear marks"
         } else if state.library.marked() {
             "v  Mark   V  Range   ^A  All results   b  Collections   i  Import new   Esc  Clear marks"
         } else if w > 1390. {
