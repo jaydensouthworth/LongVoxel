@@ -830,6 +830,17 @@ impl Scene {
         &self.stage
     }
 
+    /// Freeze the authored layers for a background dependency scan.
+    /// Current edits are included even when the scene has never been saved
+    /// since loading. The expensive composition, file reads and walking
+    /// of inactive places happen in [`crate::assets::AssetScan::run`].
+    pub fn plan_asset_index(&self) -> crate::assets::AssetScan {
+        crate::assets::AssetScan {
+            stack: self.stack.0.clone(),
+            registry: self.reg.clone(),
+        }
+    }
+
     /// Its layers.
     pub fn stack(&self) -> &Stack {
         &self.stack

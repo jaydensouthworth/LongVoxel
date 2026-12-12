@@ -720,3 +720,24 @@ fn bad_last_member_does_not_publish_any_of_the_branch() -> Result<()> {
     assert!(s.save()?.is_empty());
     compare_stage(&s)
 }
+
+#[test]
+fn worker_asset_index_captures_unsaved_rows_and_keeps_its_own_revision() -> Result<()> {
+    let dir = Scratch::new("scan-placements");
+    let path = fixture(&dir);
+    let mut scene = Scene::read(&path, &Registry::core(), &Overrides::default())?;
+    let undo = scene.apply(Change::Add(cube("local", "props", "mount")?))?;
+    let scan = scene.plan_asset_index();
+    let authored = scene.asset_index()?.affected_by("model", "cube");
+    scene.apply(undo)?;
+    let index = std::thread::spawn(move || scan.run()).join().unwrap()?;
+    assert_eq!(index.affected_by("model", "cube"), authored);
+    let local = IdText("local".into());
+    assert!(authored.entities.contains(&local));
+    assert!(!scene
+        .asset_index()?
+        .affected_by("model", "cube")
+        .entities
+        .contains(&local));
+    Ok(())
+}

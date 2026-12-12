@@ -193,6 +193,31 @@ impl AssetIndex {
     }
 }
 
+/// A point-in-time copy of the active layers. The renderer and the live
+/// ECS stay on their own thread. Unloaded place files and import metadata
+/// are read from disk when the scan runs.
+pub struct AssetScan {
+    pub(crate) stack: std::sync::Arc<Stack>,
+    pub(crate) registry: Registry,
+}
+
+impl AssetScan {
+    /// Build a complete dependency snapshot without loading places into
+    /// the live scene. Any loading error aborts the snapshot.
+    pub fn run(mut self) -> Result<AssetIndex> {
+        let deferred = self
+            .stack
+            .places()
+            .filter_map(|(i, place)| (!place.resident).then_some(i))
+            .collect::<Vec<_>>();
+        for i in deferred {
+            std::sync::Arc::make_mut(&mut self.stack).set_resident(i, true, &self.registry)?;
+        }
+        let stage = self.stack.compose(&self.registry)?;
+        AssetIndex::collect(&self.stack, &stage, &self.registry, Scan::Inspect)
+    }
+}
+
 impl Scene {
     /// Index the current scene, including unsaved changes and the resident
     /// places. Rebuild this snapshot after structural or asset edits.
