@@ -2230,7 +2230,7 @@ fn top_of(node: &BNode, size: i64) -> i64 {
 /// 29.7 km: the far tree takes over at 18.)
 pub const FOLLOW_PAST: f64 = 0.75;
 
-/// On y a window is not kept about the camera at all. It is as tall as
+/// On y a large window is kept close to its original corner. It is as tall as
 /// it is wide - 65 km of it for the detailed tree - and nothing is seen
 /// through kilometres of ground, or looked for kilometres overhead: it
 /// is moved only when the camera has come this near (metres) its top or
@@ -2263,6 +2263,14 @@ pub fn follow_by(at: [f64; 3], size: i64, units_per_m: f64) -> [i32; 3] {
         let off = (at[a] - root * 0.5) / cell;
         if off.abs() > FOLLOW_PAST { whole(off.round()) } else { 0 }
     };
+    // A compact scene can see both its floor and ceiling. The old
+    // quarter-cell Y margin could be as little as a metre. A flat floor
+    // at Y=0 then had its top voxel just outside the rendered tree, even
+    // though the picker saw it. For windows too small for both margins
+    // keep the same centred, hysteretic window as on the horizontal axes.
+    if root <= 2.0 * FOLLOW_NEAR_Y_M * units_per_m {
+        return [level(0), level(1), level(2)];
+    }
     let near = (FOLLOW_NEAR_Y_M * units_per_m).min(cell * 0.25);
     let up = if at[1] < near {
         -whole(((cell - at[1]) / cell).ceil())
@@ -5192,16 +5200,16 @@ mod shift_tests {
 
     #[test]
     fn a_window_follows_the_camera() {
-        let mut rig = Rig::new(Arc::new(Hills), start());
+        // A 256 m tree keeps the camera centred on all three axes.
+        let mut initial = start();
+        initial[1] = ROOT as f64 * 0.5 / UNITS;
+        let mut rig = Rig::new(Arc::new(Hills), initial);
         // Until it is told to, a window stays where it is.
         assert_eq!(rig.corner(), [0; 3]);
         rig.streamer.follow(0, true);
         rig.settle();
         // And when it is told to, with the camera where it stands well:
-        // within three quarters of a cell of the window's middle on x
-        // and z, and - 252 voxels above the middle, which is nearly a
-        // cell - nowhere near its top or its bottom. (Kept in the middle
-        // on y too, the window came up a cell here.)
+        // within three quarters of a cell of the middle on every axis.
         assert_eq!(rig.corner(), [0; 3]);
         assert_eq!(rig.streamer.stats().shifts.load(Ordering::Relaxed), 0);
         rig.check(true);
@@ -5225,32 +5233,33 @@ mod shift_tests {
         rig.settle();
         let corner = rig.corner();
         // the camera is within three quarters of a cell of the window's
-        // middle on x and z, and the window has not moved on y: two
-        // cells up is nowhere near its top
+        // middle, including the two-cell climb.
         let at = anchor(rig.cam, corner);
-        for a in [0, 2] {
+        for a in 0..3 {
             assert!((at[a] - ROOT as f64 / 2.0).abs() <= CELL as f64 * FOLLOW_PAST, "axis {a}: {at:?} in a window at {corner:?}");
         }
-        assert_eq!(corner, [31 * CELL, 0, -17 * CELL]);
+        assert_eq!(corner, [31 * CELL, 2 * CELL, -17 * CELL]);
         // (how many moves that was goes with how the threads fell: one
         // for each cell crossed, if the streamer saw the camera in each)
         assert!(rig.streamer.stats().shifts.load(Ordering::Relaxed) >= 2);
         rig.check(false);
-        // Up, to within a quarter of a cell of the window's top: the
-        // window comes up, far enough to leave a whole cell over the
-        // camera. And down again to as near its bottom: it comes down.
+        // Jump from the top of the original volume to near its bottom,
+        // crossing the signed origin in a single update.
         let near = CELL / 4;
         rig.cam[1] = (ROOT - near + 24) as f64 / UNITS;
         rig.settle();
-        assert_eq!(rig.corner(), [31 * CELL, CELL, -17 * CELL]);
-        assert!(anchor(rig.cam, rig.corner())[1] <= (ROOT - CELL) as f64);
+        assert_eq!(rig.corner(), [31 * CELL, 8 * CELL, -17 * CELL]);
+        assert!((anchor(rig.cam, rig.corner())[1] - ROOT as f64 * 0.5).abs() < CELL as f64 / 4.);
         rig.check(false);
         rig.cam[1] = (CELL + near - 24) as f64 / UNITS;
         rig.settle();
-        assert_eq!(rig.corner(), corner);
-        assert!(anchor(rig.cam, rig.corner())[1] >= CELL as f64);
+        assert_eq!(rig.corner(), [31 * CELL, -7 * CELL, -17 * CELL]);
+        assert!((anchor(rig.cam, rig.corner())[1] - ROOT as f64 * 0.5).abs() < CELL as f64 / 4.);
         rig.check(false);
         rig.cam[1] = from[1] + step[1] * 100.0;
+        rig.settle();
+        assert_eq!(rig.corner(), corner);
+        rig.check(false);
         // ... and held where it is when told to: the camera goes back,
         // and the window does not
         rig.streamer.follow(0, false);
