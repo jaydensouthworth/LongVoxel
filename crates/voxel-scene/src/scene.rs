@@ -1755,6 +1755,11 @@ impl Scene {
             world.nodes.len() as f64 * grown(near_quick),
             world.material_count as f64 * grown(near_quick),
         ];
+        if let Some(terrain) = &near.ground.terrain {
+            for (n, hint) in room.iter_mut().zip(terrain.streaming_estimate(gen_angle)) {
+                *n = n.max(f64::from(hint));
+            }
+        }
         let mut trees = vec![TreeDesc {
             root: 0,
             depth: world_def.depth,

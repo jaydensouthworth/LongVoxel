@@ -251,6 +251,12 @@ pub trait Terrain: Any + Send + Sync {
     /// is asked - part of the question, since ground looked at more
     /// coarsely is smoother ground.
     fn height_m(&self, x: f64, z: f64, step_m: f64) -> f64;
+
+    /// Optional estimate of [nodes, material bytes] resident at a typical
+    /// detailed camera position for the requested angular resolution. A
+    /// distant spawn can need far less. This sizes the streaming pool only,
+    /// subject to device limits. Zero leaves sizing to the measured build.
+    fn streaming_estimate(&self, _gen_angle: f64) -> [u32; 2] { [0; 2] }
 }
 
 /// A layer made by registered code, and with it whatever of the scene
