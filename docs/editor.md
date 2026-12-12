@@ -1,4 +1,93 @@
-# Inspecting a scene
+# LongVoxel editor
+
+Run `voxel --edit --scene waystation` from the project. The hierarchy,
+inspector and asset browser surround a live viewport. Select a gate, press
+**F** to frame it and **E** to show its rotation rings. Use **Ctrl+Shift+S**
+to make your own scene copy. The picker opens the copy after saving it.
+
+## Controls
+
+| Work | Keys and pointer |
+|---|---|
+| Switch panels | **Ctrl+1** hierarchy, **Ctrl+2** viewport, **Ctrl+3** inspector, **Ctrl+4** assets. **Ctrl+W** then **h k l j** goes left, up, right or down. **Shift+Space** maximizes the scene. Drag a divider to resize. `:layout` restores the default. |
+| Browse | **j k** move, **h l** fold or unfold, **gg** first, **G** last. **/** filters entities or assets. **Enter** opens the result. **Esc** leaves the field. |
+| Run commands | **:** or **Ctrl+P**, then type a few letters. Cycle with **Tab**, **Shift+Tab** or **Ctrl+N/P**. Up and Down recall commands. **Enter** runs one. **Ctrl+U** clears back to the start, **Ctrl+W** deletes the preceding word. |
+| Documents | **Ctrl+N** new, **Ctrl+O** open, **Ctrl+S** save, **Ctrl+Shift+S** copy. `:reload` reloads from disk. A prompt protects unsaved edits. `:wq` saves and quits. `:q!` discards changes. |
+| Viewport | Hold right mouse to fly with **WASD** and **E/Q**, **Shift** fast, **Ctrl** slow. Middle mouse pans, **Shift** + middle orbits, scroll zooms towards the pointer. **F** frames the selection. |
+| Place and edit | In Assets select a model or prefab, then click the surface. **I** imports a model and **R** reimports the asset. In the scene **W E R** select move, rotate or uniform scale. **Ctrl** snaps a drag. **Esc** cancels. In the viewport arrow keys and **Page Up/Down** move by one voxel, **Shift** by one metre. |
+| Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. The inspector edits the active row. |
+| Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture input, **Esc** to release. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
+| History | **u** or **Ctrl+Z** undoes, **Ctrl+R**, **Ctrl+Y** or **Ctrl+Shift+Z** redoes. |
+
+## Selecting branches
+
+In the hierarchy press **v** to start a range, move with **j k** and
+press **v** again to finish. **Shift** + click extends a range, **Ctrl** +
+click toggles membership, **Ctrl+A** selects every row in the current
+filtered, expanded list. `:select first, second` selects two gates by name
+or ID. **Esc** returns to the active row.
+
+A click in the scene picks the closest visible object. Drag left to right
+to enclose geometry or right to left to include crossings. Box selection
+uses geometry bounds out to 512 m and can reach behind other objects.
+For a linked prefab, a matching member selects the instance. A formation
+is one editable branch. Its moving units supply the bounds. Hold **Shift**
+to add, **Ctrl** to toggle. A large selection uses a combined outline.
+
+**W E R** transform a group around the center of its bounds. During the
+drag, outlines preview the result. On release each selected root moves
+once, including its descendants. For precise changes try `:move 0 0.125 -1`,
+`:rotate y 30` and `:scale 1.25`. **Ctrl+D** duplicates branches together,
+including references between them. **Delete** removes local branches or
+disables inherited branches.
+
+**Ctrl+G** or `:group Outpost` adds a parent. **Ctrl+Shift+G** dissolves a
+local transform-only group. Drag rows to a new parent or to the scene name
+to detach them. `:parent third` and `:parent /` do the same. These operations
+preserve world poses. To reuse a branch, select its root and run
+`:export archway`. Find the new prefab in Assets. `:reset` clears overrides
+and `:unpack` makes ordinary entities from a linked instance.
+
+## Worlds and brushes
+
+**Ctrl+N** presents the recipes in the game's registry. Workshop starts
+with a floor, Empty with a construction grid. Alpine range composes a
+project's Alpine layers with its own placements and voxel edits. Asteroid
+belt generates ore bodies in three dimensions with a star backdrop.
+The command line uses the same registry and project checks.
+
+```sh
+voxel --new-scene --list
+voxel --new-scene orbital:belt Nadir
+voxel --edit --scene Nadir
+```
+
+Press **o** or click the scene name to inspect the generator and its
+placement rules. Edit a parameter with **i**, or try `:generate tilt_deg -32`
+and `:generate seed 19`. The current view stays usable during generation.
+The editor installs a finished rebuild together with its new world data.
+Undo and redo also regenerate. Saved layers keep handwritten additions
+separate from generated terrain. Changing the terrain can expose or bury
+a prop. Its authored coordinates stay fixed.
+
+**Backslash** toggles a grid. `:grid y 3.75` sets a horizontal work plane
+at 3.75 m. X and Z give vertical planes. A nearer surface takes priority.
+The grid disappears in Play. Use `:place module` in the belt or choose
+a model in Assets. Select a material or press **B** to open the brush.
+**[ ]** change size, **x** switches add and carve, **s** samples, **v**
+cycles box, ball and slab. Drag a slab and release to make one undoable
+edit. **Esc** cancels. `:sculpt excavation` targets the belt's edits layer.
+
+Games register generator code, typed parameters and starter layers in
+one place. See [the application registry](../crates/voxel-app/src/content.rs)
+and [the orbital example](../crates/voxel-app/src/content/sector.rs).
+`Registry::scene_recipe` supplies the label and a function returning a
+`Layer`. `Registry::generator` binds a kind to its source builder.
+`Scene::generator_parameters` and `Scene::layer_parameters` feed the
+inspector. Use `generator_pack` only for generator libraries. Shared game
+components and logic need `pack` so save compatibility tracks them.
+
+## In-game inspection with --view
 
 Press **Tab** to pause the scene in the editor. Click a visible voxel limb to
 select its actor. The outline follows the current pose. A wall or body in

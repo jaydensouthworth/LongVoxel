@@ -78,3 +78,31 @@ require over 500 samples. All recorded intervals count, including stalls.
 | Ridge | 1/8 | 32,768 | 0 | 18,395 | 459.84 | 2.486 | 3.1803 | 314.44 | 3.2116 | 0.038% |
 | Ridge | 1/4 | 32,768 | 0 | 15,118 | 377.91 | 2.999 | 3.8942 | 256.79 | 3.9486 | 0.245% |
 | Ridge | Full | 32,768 | 0 | 4,220 | 210.95 | 5.583 | 6.3264 | 158.07 | 6.4655 | 99.976% |
+
+## Retest after the docked editor and backdrop changes
+
+The release built from the working tree for `dbb5793` matched 51 shader
+modules. This retests the game viewport in fullscreen with the same
+settings and machine as above. These are separate runs. Desktop load
+varies, so a higher number here does not isolate an optimization.
+
+| Path | Trace | Submitted | Peak detailed | Frames | Average FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Slowest 4 s p99 ms | Over 4 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Approach | Auto | 32,768 | 0 | 17,147 | 428.66 | 2.300 | 2.6971 | 370.77 | 2.7264 | 0.227% |
+| Approach | 1/8 | 32,768 | 0 | 19,644 | 491.09 | 1.921 | 2.1416 | 466.94 | 2.2350 | 0.025% |
+| Pass | Auto | 0–22,651 | 1,239 | 16,062 | 401.51 | 2.460 | 2.8749 | 347.84 | 2.9351 | 0.311% |
+| Pass | 1/8 | 0–22,652 | 1,239 | 16,303 | 407.57 | 2.360 | 2.7851 | 359.05 | 2.9186 | 0.258% |
+| Mid-slope | Auto | 22,639–27,547 | 1,186 | 15,263 | 381.55 | 2.358 | 2.7571 | 362.70 | 2.8608 | 0.321% |
+| Mid-slope | 1/8 | 22,640–27,547 | 1,185 | 15,102 | 377.53 | 2.369 | 2.7697 | 361.05 | 2.9822 | 0.331% |
+
+The adaptive approach spent 60% of frames at quarter and 40% at eighth.
+The adaptive pass spent 14% at quarter, 75% at eighth and 11% at sixteenth.
+Adaptive mid-slope stayed at eighth. Each run exchanged 2,582 or 2,583 ticks,
+with exactly two waits above 100 µs and zero seeks. Every viewer exited
+successfully. Gamescope exited 139 during teardown after each viewer closed.
+
+Alpine without the formations measured 309.38 FPS 1% low on adaptive
+(80% quarter), 404.83 at fixed eighth, 289.96 at fixed quarter, 147.51
+at full and 310.23 on adaptive with a moving sun (88% eighth). Runs
+lasted 40 s except quarter (12 s) and full (20 s). An interrupted eighth
+run lacked a result and was repeated from the start.
