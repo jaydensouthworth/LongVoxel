@@ -18,6 +18,7 @@ mod menu;
 mod motions;
 mod place;
 mod thumbnail;
+mod timeline;
 mod tree;
 #[cfg(test)]
 mod workflow;
@@ -57,6 +58,7 @@ enum Prompt {
     Parameter(usize),
     Material(material::Field),
     Placement(place::Field),
+    Timeline(timeline::Field),
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -78,6 +80,7 @@ enum Action {
     Brush(ToolAction),
     Material(material::Control),
     Placement(place::Control),
+    Timeline(timeline::Control),
     Property(controls::Control),
     SizePrompt,
     Complete(usize),
@@ -142,6 +145,7 @@ struct State {
     world: Option<world::World>,
     material: Option<material::Draft>,
     gallery: gallery::Gallery,
+    timeline: Option<timeline::Panel>,
     files: Option<files::Picker>,
     menu: Option<menu::Menu>,
     grid: bool,
@@ -177,6 +181,8 @@ impl State {
         if let Some(input) = self.input.as_ref().filter(|p| p.prompt == Prompt::Command) {
             self.line
                 .update(scene, selected, input, l.assets.h as f32 / s);
+        } else if let Some(panel) = self.timeline.as_mut().filter(|_| self.playing.is_none()) {
+            panel.layout(l.assets.h as f32 / s);
         } else {
             self.gallery
                 .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
@@ -297,6 +303,7 @@ impl Editor {
     pub(in crate::viewer::editor) fn reveal_dock_model(&mut self, name: &str) {
         let state = &mut self.studio.state;
         state.focus = Focus::Assets;
+        state.timeline = None;
         state.gallery.reveal(name);
         state.dirty = true;
     }
@@ -311,6 +318,10 @@ impl Editor {
 
     pub fn set_playing(&mut self, playing: Option<bool>) {
         self.active = playing.is_none();
+        if let Some(panel) = &mut self.studio.state.timeline {
+            panel.pause();
+            panel.cancel();
+        }
         self.studio.state.playing = playing;
         self.studio.state.menu = None;
         self.studio.state.dirty = true;
@@ -327,6 +338,12 @@ impl Editor {
             || self.studio.state.menu.is_some()
             || self.studio.state.control.is_some()
             || self.studio.state.scrub.is_some()
+            || self
+                .studio
+                .state
+                .timeline
+                .as_ref()
+                .is_some_and(timeline::Panel::dragging)
     }
 
     pub fn can_start_play(&self) -> Result<()> {
@@ -493,8 +510,12 @@ impl Editor {
                         gallery::import(ui, import, rebuilding);
                     } else if state.editing(Prompt::Command) {
                         state.line.draw(ui, self.notice.as_deref())
+                    } else if let Some(panel) =
+                        state.timeline.as_ref().filter(|_| state.playing.is_none())
+                    {
+                        panel.draw(ui, state);
                     } else {
-                        gallery::draw(ui, state, scene)
+                        gallery::draw(ui, state, scene, selected)
                     }
                 });
             }

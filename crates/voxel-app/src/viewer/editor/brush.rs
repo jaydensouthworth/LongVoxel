@@ -111,7 +111,7 @@ struct Query {
     view: Rect,
     panel: Rect,
     bodies: (usize, u32),
-    actors: Option<(u64, usize)>,
+    actors: Option<crate::animation::PoseStamp>,
     scene: u64,
     voxels: u64,
 }

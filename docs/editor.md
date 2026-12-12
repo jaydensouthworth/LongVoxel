@@ -49,6 +49,34 @@ for a named sound, `Choices` for RON literals, `Number` for a unit,
 step and drag limits, and `Color` or `OptionalColor` for linear RGB.
 The component reader still validates saved values.
 
+## Animation timeline
+
+Open `voxel --edit --scene walker`, type `:select worker`, then press **F8**
+or click **timeline** in Assets. The lower dock shows a time ruler, events
+and scrollable tracks. The viewport samples the selected actor, including
+its pickable geometry and shadows. The simulation stays paused. Previewing
+doesn't fire game events or audio. **F5** plays the authored scene and
+returns to the paused preview when you stop. **F8**, **Esc** in the
+timeline or `:assets` restores the regular edit pose and asset tiles.
+
+| Action | Keys or mouse |
+|---|---|
+| Play or pause the preview | **Space**. Click or drag the ruler to seek. **Home** and **End** reach the first and last instant. **t** or `:time 0.75` goes to a precise second. |
+| Travel | **h l** step at 60 frames per second. **12l** skips 12 frames. **H L** jump between points on this row. **j k**, wheel or **Page Up/Down** move between tracks. **gg** reaches events, **G** the last track and **3G** track 3. |
+| Choose a clip | **[ ]** preview the previous or next clip. **Enter** assigns a preview to this actor. `:timeline travel` auditions a named clip and `:clip travel` assigns it. If the entity has two actors, use `:timeline mesh travel` or `:timeline voxel march`. |
+| Edit a voxel clip | **Ctrl+D** or `:copyclip reach` copies it and assigns the copy in one undo step. **d** changes duration, stretching keys and events together. **o** toggles looping. |
+| Insert or edit a voxel key | Select a bone and press **i**. Enter three XYZ offsets in metres followed by three XYZ rotations in degrees. **Enter** without typing inserts the current interpolated pose. `:key 0 0.1 0 0 0 -27` raises and tilts the selected bone. |
+| Add an animation event | **m** or `:marker foot.left` inserts an event at the cursor. On the event row **i** renames the selected event. |
+| Move or remove a point | Drag a key diamond or event flag. Release to commit one edit or **Esc** to cancel. **Shift+T** sets the exact time. **Delete** removes the selected point. **u** undoes and **Ctrl+R** redoes. |
+
+Clips and events belong to the shared rig or mesh definition. Make a
+copy of a voxel clip before changing it for one actor. With the
+`courier` scene select `courier` and try the same transport on the
+skinned GLB. GLB keys and durations belong to the source file. The
+scene can still edit the event rows and choose the active clip.
+The [marker example](../assets/scenes/footsteps/) uses events to
+trigger sound during play.
+
 ## Placing assets
 
 Click a model or linked prefab to arm it, or drag a tile straight onto a

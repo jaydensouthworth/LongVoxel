@@ -1324,3 +1324,165 @@ fn dragging_from_assets_is_one_transaction_with_custom_orientation_and_repeat() 
     assert_eq!(e.history_depth(), (1, 0));
     Ok(())
 }
+
+fn actor_dock(name: &str, actor: &str) -> Result<(Editor, Scene, Camera)> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut scene = Scene::read(
+        &project.scene(name),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&scene, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    e.update_scale(1.);
+    let start = scene.start();
+    let cam = Camera {
+        pos: start.at.into(),
+        yaw: start.yaw_deg.to_radians(),
+        pitch: start.pitch_deg.to_radians(),
+        fov_y: start.fov_deg.to_radians(),
+    };
+    ex(&mut e, &mut scene, &format!("select {actor}"))?;
+    keys(&mut e, &mut scene, &[F8])?;
+    assert!(e.studio.state.timeline.is_some());
+    e.paint_docks(&scene, &cam);
+    Ok((e, scene, cam))
+}
+
+#[test]
+fn timeline_keyboard_scrub_duplicate_insert_edit_and_cancel_preserve_actor() -> Result<()> {
+    use voxel_scene::{animation::ActorKind, mesh::Meshes};
+    let (mut e, mut scene, _) = actor_dock("walker", "worker")?;
+    let meshes = Meshes::default();
+    let id = e.selected_id().unwrap();
+    let read = |s: &Scene| s.timeline(id, ActorKind::Voxel, None, &meshes);
+    keys(&mut e, &mut scene, &[Digit3, KeyL])?;
+    let t = e.tick_timeline(&scene, &meshes).unwrap().time_s;
+    assert!((t - 0.05).abs() < 1e-9);
+    assert!(!scene.has_unsaved_changes());
+    send(&mut e, &mut scene, KeyD, None, Mods::CONTROL)?;
+    enter(&mut e, &mut scene, "reach")?;
+    assert_eq!(read(&scene)?.assigned, "reach");
+    keys(&mut e, &mut scene, &[KeyJ, KeyT])?;
+    enter(&mut e, &mut scene, "0.45")?;
+    keys(&mut e, &mut scene, &[KeyI])?;
+    let input = e.studio.state.input.as_ref().unwrap();
+    assert_eq!(input.line.text, "-0.024 0 0.036  0 0 0");
+    assert!(enter(&mut e, &mut scene, "not a key").is_err());
+    assert!(e.studio.state.input.is_some());
+    keys(&mut e, &mut scene, &[Escape])?;
+    assert_eq!(e.history_depth(), (1, 0));
+    ex(&mut e, &mut scene, "key 0 0.1 0 0 0 -27")?;
+    let clip = read(&scene)?;
+    assert_eq!(clip.tracks[0].times, [0., 0.45, 0.5, 1., 1.5]);
+    assert_eq!(clip.key_at(0, 0.45)?.offset, [0., 0.1, 0.]);
+    keys(&mut e, &mut scene, &[KeyM])?;
+    enter(&mut e, &mut scene, "reached")?;
+    keys(&mut e, &mut scene, &[KeyI])?;
+    enter(&mut e, &mut scene, "reach.end")?;
+    ex(&mut e, &mut scene, "duration 4")?;
+    let clip = read(&scene)?;
+    assert_eq!(clip.markers[1].name, "reach.end");
+    assert_eq!(clip.markers[1].t, 0.9);
+    assert_eq!(clip.tracks[0].times[1], 0.9);
+    let p = e.tick_timeline(&scene, &meshes).unwrap();
+    assert_eq!(p.time_s, 0.9);
+    keys(&mut e, &mut scene, &[Delete])?;
+    assert_eq!(read(&scene)?.markers.len(), 4);
+    assert!(keys(&mut e, &mut scene, &[Delete]).is_err());
+    assert_eq!(e.selected_id(), Some(id));
+    assert!(scene.row_of(id).is_some());
+    keys(&mut e, &mut scene, &[KeyU; 6])?;
+    assert!(!scene.has_unsaved_changes());
+    assert_eq!(e.tick_timeline(&scene, &meshes).unwrap().clip, "march");
+    keys(&mut e, &mut scene, &[F8])?;
+    assert!(e.tick_timeline(&scene, &meshes).is_none());
+    Ok(())
+}
+
+#[test]
+fn timeline_point_drag_is_one_transaction_and_repaints_just_the_time_axis() -> Result<()> {
+    use voxel_scene::{animation::ActorKind, mesh::Meshes};
+    let (mut e, mut s, cam) = actor_dock("walker", "worker")?;
+    let meshes = Meshes::default();
+    let actor = e.selected_id().unwrap();
+    let read = |s: &Scene| s.timeline(actor, ActorKind::Voxel, None, &meshes);
+    let rect = e.studio.state.layout.assets;
+    let x = |t: f64| rect.x as f64 + 196. + t * (rect.w as f64 - 226.) * 0.5;
+    let y = rect.y as f64 + 101.;
+    for cancel in [true, false] {
+        let point = [x(0.5), y];
+        e.cursor = Some(point);
+        assert!(matches!(
+            e.studio.action(point),
+            Some(Action::Timeline(timeline::Control::Lane(1)))
+        ));
+        e.dock_pointer(&mut s, None, Mods::empty())?;
+        e.paint_docks(&s, &cam);
+        let versions = e.studio.docks.each_ref().map(|d| d.test_version());
+        for t in [0.55, 0.6, 0.75] {
+            e.dock_motion([x(t), y]);
+            e.cursor = Some([x(t), y]);
+            e.paint_docks(&s, &cam);
+        }
+        for (i, dock) in e.studio.docks.iter().enumerate() {
+            assert_eq!(
+                dock.test_version() - versions[i],
+                if i == 4 { 3 } else { 0 }
+            );
+        }
+        assert!(!s.has_unsaved_changes());
+        if cancel {
+            keys(&mut e, &mut s, &[Escape])?;
+            assert!(!e.pointer_up(&mut s, None)?);
+            assert_eq!(e.history_depth(), (0, 0));
+            assert_eq!(e.tick_timeline(&s, &meshes).unwrap().time_s, 0.5);
+        } else {
+            assert!(e.pointer_up(&mut s, None)?);
+            assert_eq!(e.history_depth(), (1, 0));
+            assert_eq!(read(&s)?.tracks[0].times[1], 0.75);
+            keys(&mut e, &mut s, &[KeyU])?;
+            assert_eq!(read(&s)?.tracks[0].times[1], 0.5);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn timeline_glb_preview_is_transient_and_event_undo_survives_play() -> Result<()> {
+    use voxel_scene::animation::ActorKind;
+    let (mut e, mut s, _) = actor_dock("courier", "courier")?;
+    let meshes = s.meshes()?;
+    let id = e.selected_id().unwrap();
+    let read = |s: &Scene| s.timeline(id, ActorKind::Mesh, None, &meshes);
+    keys(&mut e, &mut s, &[BracketRight, End])?;
+    let p = e.tick_timeline(&s, &meshes).unwrap();
+    assert_eq!(p.clip, "travel");
+    assert!((p.time_s - 1.2).abs() < 1e-5);
+    assert_eq!(read(&s)?.name, "stride");
+    assert!(!s.has_unsaved_changes());
+    keys(&mut e, &mut s, &[Enter, KeyJ])?;
+    assert_eq!(read(&s)?.name, "travel");
+    assert!(keys(&mut e, &mut s, &[Delete]).is_err());
+    ex(&mut e, &mut s, "marker arrived")?;
+    assert_eq!(read(&s)?.markers.last().unwrap().name, "arrived");
+    e.can_start_play()?;
+    e.set_playing(Some(false));
+    assert!(e.tick_timeline(&s, &meshes).is_none());
+    e.set_playing(None);
+    assert_eq!(e.tick_timeline(&s, &meshes).unwrap().clip, "travel");
+    keys(&mut e, &mut s, &[KeyU, KeyU])?;
+    assert_eq!(e.tick_timeline(&s, &meshes).unwrap().clip, "stride");
+    assert!(!s.has_unsaved_changes());
+    ex(&mut e, &mut s, "select sun")?;
+    assert!(e.tick_timeline(&s, &meshes).is_none());
+    Ok(())
+}

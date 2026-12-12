@@ -12,7 +12,7 @@ pub(super) struct Group {
     lookup: HashSet<Id>,
     pub anchor: Option<Id>,
     pub visual: bool,
-    stamp: Option<(u64, usize, (u64, usize))>,
+    stamp: Option<(u64, usize, crate::animation::PoseStamp)>,
     pub bounds: Option<Bounds>,
     pub outlines: Vec<(Id, Bounds)>,
 }

@@ -209,7 +209,7 @@ impl Gallery {
     }
 }
 
-pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
+pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<voxel_scene::Id>) {
     let gallery = &state.gallery;
     let w = ui.w;
     let focus = state.focus == Focus::Assets;
@@ -267,6 +267,34 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
             );
             x += width + 2.;
         }
+    }
+    if w - x > 238.
+        && selected
+            .and_then(|id| super::timeline::kind(scene, id))
+            .is_some()
+    {
+        let hot = ui.target(
+            x,
+            5.,
+            119.,
+            30.,
+            Action::Timeline(super::timeline::Control::Open),
+        );
+        if hot {
+            ui.box_at(x, 7., 119., 26., HOVER);
+        }
+        ui.icon(Icon::Walker, x + 13., 20., 15., PURPLE);
+        ui.label(
+            x + 26.,
+            20.,
+            70.,
+            Mono,
+            15.,
+            "timeline",
+            if hot { WHITE } else { PURPLE },
+        );
+        ui.label(x + 95., 20., 24., Mono, 13., "F8", MUTED);
+        x += 123.;
     }
     let reimport = w - x > 380.
         && focus

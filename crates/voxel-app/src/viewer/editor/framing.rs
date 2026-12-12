@@ -4,7 +4,7 @@ use super::*;
 /// once per changed pose, without scanning any unrelated siblings.
 #[derive(Default)]
 pub(super) struct Branch {
-    stamp: Option<(Id, u64, usize, (u64, usize))>,
+    stamp: Option<(Id, u64, usize, crate::animation::PoseStamp)>,
     bounds: Option<Bounds>,
 }
 

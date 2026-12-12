@@ -112,6 +112,15 @@ impl Editor {
         scene: &mut Scene,
         live: Option<&Live>,
     ) -> Result<bool> {
+        if self
+            .studio
+            .state
+            .timeline
+            .as_ref()
+            .is_some_and(|p| p.dragging())
+        {
+            return self.release_timeline(scene);
+        }
         if self.studio.state.scrub.is_some() {
             return self.release_scrub(scene);
         }

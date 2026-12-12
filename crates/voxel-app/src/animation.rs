@@ -4,9 +4,12 @@ pub use formations::Formations;
 use anyhow::Result;
 use glam::DVec3;
 use voxel_engine::bodies::{BodyInstance, MAX_BODIES, PREFAB_BASE};
-use voxel_scene::animation::{Animations, Piece};
+use voxel_scene::animation::{ActorKind, Animations, ClipPreview, Piece};
 use voxel_scene::mesh::{Meshes, Poses};
 use voxel_scene::{Bounds, Id, Scene};
+
+/// Clock, admitted part count and editor-only clip revision.
+pub(crate) type PoseStamp = (u64, usize, u64);
 
 #[derive(Default)]
 pub struct AnimatedDraw {
@@ -22,6 +25,8 @@ pub struct AnimatedDraw {
     last_seconds: f64,
     played_seconds: f64,
     combined: Vec<BodyInstance>,
+    preview: Option<(Id, ActorKind, String, f64)>,
+    preview_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,8 +63,28 @@ impl AnimatedDraw {
 
     /// The clock and admission count of the currently pickable pose. Camera,
     /// authored scene and physics frame changes are tracked by the viewport.
-    pub fn editor_pose(&self) -> (u64, usize) {
-        (self.time_override.unwrap_or(self.played_seconds).to_bits(), self.pieces.len() + self.poses.frame().joints.len())
+    pub fn editor_pose(&self) -> PoseStamp {
+        (
+            self.time_override.unwrap_or(self.played_seconds).to_bits(),
+            self.pieces.len() + self.poses.frame().joints.len(),
+            self.preview_revision,
+        )
+    }
+
+    fn track_preview(&mut self, preview: Option<ClipPreview<'_>>) {
+        match (&mut self.preview, preview) {
+            (Some((id, kind, name, t)), Some(p))
+                if (*id, *kind, name.as_str()) == (p.entity, p.kind, p.clip) =>
+            {
+                if *t == p.time_s {
+                    return;
+                }
+                *t = p.time_s;
+            }
+            (None, None) => return,
+            _ => self.preview = preview.map(|p| (p.entity, p.kind, p.clip.to_owned(), p.time_s)),
+        }
+        self.preview_revision = self.preview_revision.wrapping_add(1);
     }
 
     /// Walk the current pose once for a box selection, including actors
@@ -129,6 +154,18 @@ impl AnimatedDraw {
         camera: DVec3,
         seconds: f64,
     ) -> Result<&'a [BodyInstance]> {
+        self.bodies_with_preview(physics, static_models, camera, seconds, None)
+    }
+
+    pub fn bodies_with_preview<'a>(
+        &'a mut self,
+        physics: &'a [BodyInstance],
+        static_models: usize,
+        camera: DVec3,
+        seconds: f64,
+        preview: Option<ClipPreview<'_>>,
+    ) -> Result<&'a [BodyInstance]> {
+        self.track_preview(preview);
         let added = self.actors.models().count();
         if self.actors.actors.is_empty() && added == 0 && self.meshes.actors().is_empty() && !self.formations.any() {
             self.pieces.clear();
@@ -140,12 +177,12 @@ impl AnimatedDraw {
         }
         self.last_seconds = seconds;
         let time = self.time_override.unwrap_or(self.played_seconds);
-        self.meshes.pose(time, camera, &mut self.poses)?;
+        self.meshes.pose_with_preview(time, camera, &mut self.poses, preview)?;
         if self.actors.actors.is_empty() && added == 0 {
             self.pieces.clear();
             return Ok(physics);
         }
-        self.actors.pose(time, &mut self.pieces)?;
+        self.actors.pose_with_preview(time, &mut self.pieces, preview)?;
         self.combined.clear();
         // Dynamic physics models follow the complete static GPU model table.
         let mut occupied = [0u64; MAX_BODIES.div_ceil(64)];

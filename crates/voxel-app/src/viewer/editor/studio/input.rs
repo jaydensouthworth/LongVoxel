@@ -73,6 +73,15 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
             ),
+            Prompt::Timeline(field) => (
+                Focus::Assets,
+                self.studio
+                    .state
+                    .timeline
+                    .as_mut()
+                    .context("Open a clip first")?
+                    .prompt(field)?,
+            ),
             Prompt::Placement(f) => (
                 Focus::Inspector,
                 Input::new(p, self.placement_value(f)?, true),
@@ -106,7 +115,13 @@ impl Editor {
             }
         };
         self.focus_dock(focus);
+        if p == Prompt::Assets {
+            self.studio.state.timeline = None;
+        }
         if p == Prompt::Command {
+            if let Some(panel) = self.studio.state.timeline.as_mut() {
+                panel.pause();
+            }
             self.studio.state.line.begin();
         }
         self.studio.state.input = Some(input);
@@ -186,6 +201,7 @@ impl Editor {
                         self.studio.state.line.remember(&input.line.text);
                         return Ok(request);
                     }
+                    Prompt::Timeline(field) => return self.timeline_edit(scene, field, &input),
                     Prompt::Placement(f) => self.placement_set(f, &input.line.text)?,
                     Prompt::Material(f) => {
                         self.studio
@@ -319,6 +335,17 @@ impl Editor {
     ) -> Result<Request> {
         use KeyCode::*;
         self.studio.state.dirty = true;
+        if matches!(
+            action,
+            Action::Filter(_)
+                | Action::Asset(_)
+                | Action::Import
+                | Action::Reimport
+                | Action::Brush(_)
+                | Action::Material(_)
+        ) {
+            self.studio.state.timeline = None;
+        }
         let key = match action {
             Action::Key(c) => Some((c, Mods::empty())),
             Action::Undo => Some((KeyZ, Mods::CONTROL)),
@@ -348,6 +375,7 @@ impl Editor {
             Action::MenuRow(i) => return self.choose_menu(scene, live, i),
             Action::MenuDismiss => self.dismiss_menu(),
             Action::Caret(_) | Action::MenuInside => {}
+            Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
             Action::Material(op) => return self.material_control(scene, op),
             Action::Property(op) => return self.control(scene, op),
@@ -715,7 +743,20 @@ impl Editor {
             "generate" | "gen" => return self.generate(scene, arg),
             "sculpt" => Action::WriteLayer(arg.into()),
             "tree" => Action::Focus(Focus::Tree),
-            "assets" => Action::Focus(Focus::Assets),
+            "assets" => {
+                self.studio.state.timeline = None;
+                Action::Focus(Focus::Assets)
+            }
+            "timeline" => return self.open_timeline(scene, live, arg),
+            "clip" => {
+                if !arg.is_empty() {
+                    self.open_timeline(scene, live, arg)?;
+                }
+                Action::Timeline(timeline::Control::Assign)
+            }
+            "marker" | "duration" | "key" | "copyclip" | "time" => {
+                return self.timeline_command(scene, live, head, arg)
+            }
             "inspector" => Action::Focus(Focus::Inspector),
             "scene" => Action::Focus(Focus::Viewport),
             "grid" => {
@@ -816,6 +857,18 @@ impl Editor {
         if self.studio.state.control.is_some() || self.studio.state.scrub.is_some() {
             return self.control_key(scene, key, mods).map(Some);
         }
+        if self
+            .studio
+            .state
+            .timeline
+            .as_ref()
+            .is_some_and(timeline::Panel::dragging)
+        {
+            if key == Escape {
+                self.dock_release();
+            }
+            return Ok(Some(Request::Handled));
+        }
         if self.studio.state.material.is_some() {
             return self.material_key(scene, key, mods, repeat).map(Some);
         }
@@ -880,6 +933,11 @@ impl Editor {
                 return Ok(handle);
             }
             return self.perform(scene, live, action).map(Some);
+        }
+        if chord.is_none() {
+            if let Some(action) = self.timeline_key(key, mods, by, repeat) {
+                return self.perform(scene, live, action).map(Some);
+            }
         }
         if let Some(tab) = menu::Tab::shortcut(key, mods) {
             if !repeat {
@@ -1017,7 +1075,9 @@ impl Editor {
                 }
             }
             KeyA if plain => Action::Focus(Focus::Assets),
-            KeyR if plain && focus == Focus::Assets => Action::Reimport,
+            KeyR if plain && focus == Focus::Assets && self.studio.state.timeline.is_none() => {
+                Action::Reimport
+            }
             KeyC if plain => Action::Focus(Focus::Inspector),
             KeyI if (plain || shift) && focus != Focus::Inspector => Action::Import,
             KeyH if plain && focus == Focus::Viewport => Action::Focus(Focus::Tree),
@@ -1100,6 +1160,13 @@ impl Editor {
                             }
                         }
                         return Ok(handle);
+                    }
+                    Focus::Assets if state.timeline.is_some() => {
+                        if is_first || is_last {
+                            state.timeline.as_mut().unwrap().jump_track(is_last, count);
+                            return Ok(handle);
+                        }
+                        return Ok(None);
                     }
                     Focus::Assets => {
                         let g = &mut state.gallery;
@@ -1406,6 +1473,15 @@ impl Editor {
         }
         let (region, action) = self.studio.hit(p);
         let action = action.cloned();
+        let state = &mut self.studio.state;
+        if state
+            .timeline
+            .as_mut()
+            .is_some_and(|panel| panel.motion(state.layout, p[0]))
+        {
+            state.repaint |= 1 << 4;
+            return;
+        }
         if self.studio.state.selecting_text {
             if let Some(Action::Caret(pos)) = action {
                 self.point_text(pos, true);
@@ -1459,6 +1535,15 @@ impl Editor {
         }
     }
     pub fn dock_release(&mut self) {
+        if self
+            .studio
+            .state
+            .timeline
+            .as_mut()
+            .is_some_and(timeline::Panel::cancel)
+        {
+            self.studio.state.repaint |= 1 << 4;
+        }
         self.studio.state.selecting_text = false;
         if self.studio.state.scrub.take().is_some() {
             self.studio.state.dirty = true;
@@ -1514,6 +1599,10 @@ impl Editor {
         } else if l.assets.holds(p) {
             if state.editing(Prompt::Command) {
                 state.line.scroll(lines);
+            } else if let Some(panel) = &mut state.timeline {
+                if state.input.is_none() && !panel.dragging() {
+                    panel.scroll(lines);
+                }
             } else {
                 state.gallery.scroll(lines.signum());
             }

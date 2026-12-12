@@ -521,6 +521,13 @@ impl Live {
         self.animation.bodies(&self.bodies, count, camera, seconds)
     }
 
+    pub fn render_preview(
+        &mut self, camera: DVec3, seconds: f64, preview: voxel_scene::animation::ClipPreview<'_>,
+    ) -> anyhow::Result<&[voxel_engine::bodies::BodyInstance]> {
+        let count = self.library().map_or(0, |lib| lib.models.len());
+        self.animation.bodies_with_preview(&self.bodies, count, camera, seconds, Some(preview))
+    }
+
     /// The simulation, if it is stepped here: to be read.
     pub fn sim(&self) -> Option<&Sim> {
         match self.sim.as_ref().map(|held| &held.run) {

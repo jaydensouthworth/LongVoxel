@@ -1,8 +1,8 @@
 //! Application and context menus. Reuse the same actions and ex commands
 //! as the keyboard path, including the document guard and undo history.
 use super::{
-    draw::*, files, icons::Icon, material, Action, Editor, Filter, Focus, KeyCode, Layout, Live,
-    Prompt, Rect, Request, State,
+    draw::*, files, icons::Icon, material, timeline, Action, Editor, Filter, Focus, KeyCode,
+    Layout, Live, Prompt, Rect, Request, State,
 };
 use anyhow::Result;
 use voxel_scene::Scene;
@@ -393,6 +393,20 @@ impl Editor {
                 .split = true;
                 m.command("Reset layout", ":layout", "layout");
                 m.action("Frame selection", "f", A::Frame).enabled = selected;
+                m.action(
+                    if s.timeline.is_some() {
+                        "Close timeline"
+                    } else {
+                        "Animation timeline"
+                    },
+                    "F8",
+                    A::Timeline(if s.timeline.is_some() {
+                        timeline::Control::Close
+                    } else {
+                        timeline::Control::Open
+                    }),
+                )
+                .enabled = selected || s.timeline.is_some();
                 m.action(
                     if s.grid { "Hide grid" } else { "Show grid" },
                     "\\",

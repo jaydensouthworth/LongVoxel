@@ -169,6 +169,11 @@ impl Timeline {
         }
     }
 
+    /// Tag pending field edits with the scene version that supplied their values.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub fn current(&self, scene: &Scene) -> bool {
         self.revision == scene.inspection_revision() && scene.row_of(self.entity).is_some()
     }

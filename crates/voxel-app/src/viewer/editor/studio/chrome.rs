@@ -454,6 +454,7 @@ pub(super) fn status(
     let name = match state.focus {
         Focus::Tree => "hierarchy",
         Focus::Assets if state.files.is_some() => "project",
+        Focus::Assets if state.timeline.is_some() => "timeline",
         Focus::Assets => "assets",
         Focus::Inspector => "inspector",
         Focus::Viewport => "viewport",
@@ -512,6 +513,12 @@ pub(super) fn status(
         n
     } else if let Some(files) = &state.files {
         files.hints()
+    } else if state.timeline.is_some() && state.focus == Focus::Assets {
+        if state.input.is_some() {
+            "Enter  Apply    Esc  Cancel"
+        } else {
+            "Space  Play   h l  Step   H L  Key   j k  Track   m  Event   i  Edit   T  Move   F8  Close"
+        }
     } else if state.placing {
         "Click  Place    r  Turn   y  Yaw   s  Snap   t  Repeat    Esc  Finish"
     } else if group.visual {

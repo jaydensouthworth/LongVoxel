@@ -1261,9 +1261,11 @@ impl App {
         // frame's packets leave them)
         let eye = renderer.eye(&self.cam, &stream_writes).to_array();
         let sound_from = live.animation.sound_time();
-        let body_count = self.swap.as_mut().unwrap().bodies.upload_for_scene(
-            renderer, eye, live.render_bodies(self.cam.pos, setup.time_s)?,
-        );
+        let bodies = match self.editor.tick_timeline(&self.scene, &live.animation.meshes) {
+            Some(p) => live.render_preview(self.cam.pos, setup.time_s, p)?,
+            None => live.render_bodies(self.cam.pos, setup.time_s)?,
+        };
+        let body_count = self.swap.as_mut().unwrap().bodies.upload_for_scene(renderer, eye, bodies);
         if self.frame_idx > 0 && !self.marker_sounds.is_empty() {
             if let (Some(from), Some(to)) = (sound_from, live.animation.sound_time()) {
                 if to > from {
