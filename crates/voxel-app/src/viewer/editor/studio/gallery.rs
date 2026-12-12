@@ -37,12 +37,19 @@ pub(super) struct Gallery {
     pub columns: usize,
     rows: usize,
     height: f32,
+    reveal: Option<String>,
     revision: Option<u64>,
     material_version: u64,
     thumbs: HashMap<String, Option<Thumbnail>>,
 }
 
 impl Gallery {
+    pub fn reveal(&mut self, name: &str) {
+        self.query.clear();
+        self.filter(Filter::Models);
+        self.reveal = Some(name.into());
+        self.thumbs.remove(name);
+    }
     pub fn invalidate(&mut self) {
         self.revision = None;
         self.thumbs.clear();
@@ -88,6 +95,9 @@ impl Gallery {
         if cols != self.columns {
             self.columns = cols;
             self.ensure_visible();
+        }
+        if let Some(name) = self.reveal.take() {
+            self.find(&name);
         }
         self.scroll(0);
         if h <= 0. || w <= 0. {
@@ -190,10 +200,16 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
             x += width + 2.;
         }
     }
-    let search_w = (w - 120. - x).min(240.);
+    let reimport = w - x > 380.
+        && focus
+        && gallery.get().is_some_and(|(k, n)| {
+            *k == Filter::Models && scene.model_file(n).ok().flatten().is_some()
+        });
+    let right = if reimport { 216. } else { 110. };
+    let search_w = (w - right - 10. - x).min(240.);
     if search_w > 78. {
         ui.search(
-            w - 110. - search_w,
+            w - right - search_w,
             7.,
             search_w,
             "Search assets",
@@ -201,6 +217,12 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
             Prompt::Assets,
             state,
         );
+    }
+    if reimport {
+        let hot = ui.target(w - 206., 5., 101., 30., Action::Reimport);
+        ui.box_at(w - 206., 6., 101., 28., if hot { ACTIVE } else { HOVER });
+        ui.label(w - 196., 20., 72., Sans, 16., "Reimport", TEXT);
+        ui.label(w - 127., 20., 16., Mono, 14., "R", MUTED);
     }
     if w > 190. {
         let hot = ui.target(w - 100., 5., 92., 30., Action::Import);
@@ -314,4 +336,137 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene) {
         gallery.items.len().div_ceil(columns),
         gallery.rows,
     );
+}
+
+pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuilding: bool) {
+    use winit::keyboard::KeyCode;
+    let w = ui.w;
+    let busy = input.busy() || rebuilding;
+    ui.bar(true);
+    ui.icon(Icon::Import, 22., 20., 16., ACCENT);
+    let label = if rebuilding {
+        "Rebuilding world"
+    } else if input.busy() {
+        "Converting model"
+    } else if input.replacing().is_some() {
+        "Reimport model"
+    } else {
+        "Import model"
+    };
+    ui.label(39., 20., w - 99., Sans, 18., label, WHITE);
+    if let Some(name) = input.replacing() {
+        ui.label(184., 20., w - 298., Mono, 14., name, ACCENT);
+    }
+    ui.small_button(
+        w - 23.,
+        20.,
+        Icon::Close,
+        Action::ImportKey(KeyCode::Escape),
+    );
+
+    let y = if ui.h >= 145. { 61. } else { 52. };
+    let (path, select) = input.source();
+    let path_w = (w - 32.).max(1.);
+    let end = path
+        .chars()
+        .rev()
+        .take((path_w / 8.).max(1.) as usize)
+        .collect::<String>();
+    let shown = end.chars().rev().collect::<String>();
+    let content = ui.width(Mono, 15., &shown).min(w - 50.);
+    ui.box_at(14., y - 14., path_w, 29., BASE);
+    ui.border(14., y - 14., path_w, 29., if busy { EDGE } else { ACCENT });
+    if select {
+        ui.box_at(21., y - 10., content + 3., 20., ACTIVE);
+    }
+    if path.is_empty() {
+        ui.label(
+            25.,
+            y,
+            path_w - 17.,
+            Mono,
+            14.,
+            "Drop .vox, .obj or .import.ron here, or enter a path",
+            DIM,
+        );
+    } else {
+        ui.label(22., y, path_w - 12., Mono, 15., &shown, WHITE);
+    }
+    if !busy {
+        ui.box_at(22. + content, y - 9., 1.5, 19., ACCENT);
+    }
+    let line = y + if ui.h > 159. { 42. } else { 34. };
+    if !busy {
+        if w > 525. {
+            ui.label(15., line, 126., Sans, 16., "Fallback material", MUTED);
+        }
+        let x = if w > 525. { 148. } else { 14. };
+        let len = (w - x - 153.).clamp(62., 190.);
+        ui.box_at(x, line - 14., len, 28., BASE);
+        for (p, txt, key) in [
+            (x, "‹", KeyCode::ArrowLeft),
+            (x + len - 24., "›", KeyCode::ArrowRight),
+        ] {
+            let hot = ui.target(p, line - 14., 24., 28., Action::ImportKey(key));
+            ui.center(
+                p,
+                line,
+                24.,
+                Sans,
+                23.,
+                txt,
+                if hot { WHITE } else { ACCENT },
+            );
+        }
+        ui.center(x + 24., line, len - 48., Mono, 15., input.fallback(), WHITE);
+        let hot = ui.target(
+            w - 137.,
+            line - 14.,
+            119.,
+            28.,
+            Action::ImportKey(KeyCode::Enter),
+        );
+        ui.box_at(
+            w - 137.,
+            line - 14.,
+            119.,
+            28.,
+            if hot { [145, 242, 207] } else { ACCENT },
+        );
+        ui.label(
+            w - 125.,
+            line,
+            65.,
+            Sans,
+            16.,
+            if input.replacing().is_some() {
+                "Replace"
+            } else {
+                "Import"
+            },
+            BASE,
+        );
+        ui.label(w - 61., line, 42., Mono, 13., "Enter", BASE);
+    } else {
+        ui.label(
+            15.,
+            line,
+            w - 38.,
+            Mono,
+            15.,
+            "Working    Esc  Cancel",
+            ACCENT,
+        );
+    }
+    if ui.h > 155. {
+        ui.label(
+            15.,
+            line + 36.,
+            w - 35.,
+            Mono,
+            14.,
+            "Paths are relative to the active layer. Use project:// for project files.",
+            MUTED,
+        );
+    }
 }

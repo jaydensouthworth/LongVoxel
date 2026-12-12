@@ -331,6 +331,27 @@ impl Editor {
                     return r.map(Into::into);
                 }
             }
+            Action::ImportKey(key) => {
+                if let Some(changed) = self.import_key(scene, key, None, Mods::empty()) {
+                    return changed.map(Into::into);
+                }
+            }
+            Action::Reimport => {
+                let (kind, name) = self
+                    .studio
+                    .state
+                    .gallery
+                    .get()
+                    .cloned()
+                    .context("Select a file model")?;
+                ensure!(kind == Filter::Models, "Select a file model");
+                self.dock_asset(scene, &name)?;
+                if let Err(error) = self.asset_key(scene, KeyR, Mods::empty()) {
+                    self.cancel_assets();
+                    return Err(error);
+                }
+                self.focus_dock(Focus::Assets);
+            }
             Action::Import => {
                 self.cancel_assets();
                 self.toggle_assets(scene)?;
@@ -560,7 +581,8 @@ impl Editor {
                     Action::Focus(Focus::Viewport)
                 }
             }
-            KeyA if plain && focus != Focus::Assets => Action::Focus(Focus::Assets),
+            KeyA if plain => Action::Focus(Focus::Assets),
+            KeyR if plain && focus == Focus::Assets => Action::Reimport,
             KeyC if plain => Action::Focus(Focus::Inspector),
             KeyI if (plain || shift) && focus != Focus::Inspector => Action::Import,
             KeyH if plain && focus == Focus::Viewport => Action::Focus(Focus::Tree),
@@ -684,7 +706,10 @@ impl Editor {
         if repeat && !matches!(action, Action::Focus(_)) {
             return Ok(handle);
         }
-        if matches!(action, Action::Focus(_)) && focus == Focus::Viewport && self.palette.is_some()
+        if matches!(
+            action,
+            Action::Focus(_) | Action::Prompt(Prompt::Assets | Prompt::Tree)
+        ) && self.palette.is_some()
         {
             self.cancel_assets();
         }
@@ -712,6 +737,12 @@ impl Editor {
                 _ if self.pointer_over_viewport() => None,
                 _ => Some(Request::Handled),
             });
+        }
+        if self.importing() {
+            if let Some(action @ Action::ImportKey(_)) = self.studio.action(p).cloned() {
+                return Ok(Some(self.perform(scene, live, action)?));
+            }
+            return Ok(Some(Request::Handled));
         }
         let state = &mut self.studio.state;
         if let Some(split) = state.layout.divider(p) {

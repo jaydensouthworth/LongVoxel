@@ -9,6 +9,8 @@ mod inspector;
 mod layout;
 mod thumbnail;
 mod tree;
+#[cfg(test)]
+mod workflow;
 
 use super::{handles::Tool, Editor, Live, Rect};
 use anyhow::Result;
@@ -54,6 +56,8 @@ enum Action {
     AddPart,
     Create,
     Import,
+    Reimport,
+    ImportKey(KeyCode),
     Key(KeyCode),
     Save,
     Undo,
@@ -170,6 +174,13 @@ impl Editor {
         Ok(())
     }
 
+    pub(in crate::viewer::editor) fn reveal_dock_model(&mut self, name: &str) {
+        let state = &mut self.studio.state;
+        state.focus = Focus::Assets;
+        state.gallery.reveal(name);
+        state.dirty = true;
+    }
+
     pub fn docked(&self) -> bool {
         self.studio.mounted && (self.active || self.playing())
     }
@@ -271,6 +282,8 @@ impl Editor {
         let selected = self.selected_id();
         let tool = self.tool();
         let brush = self.brush.is_some();
+        let importing = self.palette.as_ref().and_then(|p| p.import.as_ref());
+        let rebuilding = self.rebuilding();
         let stamp = (self.revision, scene.inspection_revision(), selected);
         let state = &mut self.studio.state;
         let layout = state.layout;
@@ -295,7 +308,11 @@ impl Editor {
                 inspector::draw(ui, state, scene, selected)
             });
             docks[4].paint(layout.assets, s, fonts, hover, |ui| {
-                gallery::draw(ui, state, scene)
+                if let Some(import) = importing {
+                    gallery::import(ui, import, rebuilding);
+                } else {
+                    gallery::draw(ui, state, scene)
+                }
             });
             docks[5].paint(layout.status, s, fonts, hover, |ui| {
                 chrome::status(ui, state, scene, self.notice.as_deref())

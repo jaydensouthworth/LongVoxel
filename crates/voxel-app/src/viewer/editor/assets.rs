@@ -1,5 +1,6 @@
 //! Scene model palette and a true-voxel surface preview. A click authors one entity.
 mod import;
+pub(super) use import::Import;
 use super::{
     area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, Selected, ACCENT, WIDTH,
 };
@@ -38,7 +39,7 @@ struct Preview {
 
 pub(super) struct Palette {
     names: Vec<String>,
-    import: Option<import::Import>,
+    pub(super) import: Option<Import>,
     members: Vec<(String, PrefabGrid)>,
     chosen: Option<(String, PrefabGrid)>,
     revision: Option<std::path::PathBuf>,
@@ -308,8 +309,8 @@ impl Editor {
     }
 
     pub(super) fn dock_placing(&self) -> bool {
-        self.palette.as_ref().is_some_and(|p| p.chosen.is_some() && p.import.is_none()
-            && !p.layers.is_empty() && !self.rebuilding())
+        self.palette.as_ref().is_some_and(|p| p.import.is_some() || (p.chosen.is_some()
+            && !p.layers.is_empty() && !self.rebuilding()))
     }
 
     pub(super) fn toggle_assets(&mut self, scene: &Scene) -> Result<()> {
@@ -349,6 +350,7 @@ impl Editor {
             return Ok(None);
         }
         if code == KeyCode::KeyA && mods.is_empty() {
+            if self.docked() { return Ok(Some(false)); }
             self.toggle_assets(scene)?;
             return Ok(Some(false));
         }
@@ -546,7 +548,7 @@ impl Editor {
         if !view.holds(cursor) {
             return Ok(Some(false));
         }
-        if p.import.is_some() { return Ok(Some(false)); }
+        if p.import.is_some() || p.layers.is_empty() { return Ok(Some(false)); }
         let Some((model, _)) = &p.chosen else {
             return Ok(Some(false));
         };

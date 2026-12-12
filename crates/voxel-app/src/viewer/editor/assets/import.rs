@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use voxel_scene::{import::PreparedImport, Project};
 use winit::keyboard::{KeyCode, ModifiersState};
 
-pub(super) struct Import {
+pub(in crate::viewer::editor) struct Import {
     path: String,
     replace_path: bool,
     materials: Vec<String>,
@@ -16,6 +16,11 @@ pub(super) struct Import {
 }
 
 impl Import {
+    pub(in crate::viewer::editor) fn source(&self) -> (&str, bool) { (&self.path, self.replace_path) }
+    pub(in crate::viewer::editor) fn busy(&self) -> bool { self.worker.is_some() }
+    pub(in crate::viewer::editor) fn replacing(&self) -> Option<&str> { self.replace.as_deref() }
+    pub(in crate::viewer::editor) fn fallback(&self) -> &str { self.materials.get(self.material).map_or("None", String::as_str) }
+
     pub(super) fn new(scene: &Scene) -> Self {
         let materials: Vec<String> = (1..=u8::MAX)
             .map(|i| scene.materials().name(i))
@@ -76,7 +81,15 @@ impl Import {
                     .context("scene has no root layer")?;
                 Project::find(&root.path)?.root.join(local)
             }
-            None => layer.parent().context("layer has no directory")?.join(text),
+            None => {
+                let local = layer.parent().context("layer has no directory")?.join(text);
+                // Preserve layer-relative paths, including files below an
+                // assets/ directory local to the layer. A project-relative
+                // assets/... path is also convenient when typing in the UI.
+                if Path::new(text).starts_with("assets") && !local.exists() {
+                    Project::find(&layer)?.root.join(text)
+                } else { local }
+            }
         };
         let fallback = self
             .materials
@@ -211,9 +224,14 @@ impl Editor {
         text: Option<&str>,
         mods: ModifiersState,
     ) -> Option<Result<bool>> {
+        let docked = self.docked();
         let p = self.palette.as_mut()?;
         let ui = p.import.as_mut()?;
         match code {
+            KeyCode::Escape if docked => {
+                self.cancel_assets();
+                return Some(Ok(false));
+            }
             KeyCode::Escape => {
                 p.import = None;
             }
@@ -307,6 +325,11 @@ impl Editor {
         &mut self,
         asset: &voxel_scene::import::ImportedModel,
     ) {
+        if self.docked() {
+            self.palette = None;
+            self.reveal_dock_model(&asset.name);
+            return;
+        }
         let Some(palette) = self.palette.as_mut() else {
             return;
         };

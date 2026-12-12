@@ -1,0 +1,147 @@
+//! Replay the keyboard and surface path of a docked editing session. No
+//! desktop, dialog automation or driver required for the ordinary suite.
+use super::*;
+use anyhow::{ensure, Context};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+use voxel_engine::types::Camera;
+use voxel_scene::{
+    kinds::{Placed, Transform},
+    package::PackageOptions,
+    Overrides, Project, Registry,
+};
+use winit::keyboard::{KeyCode::*, ModifiersState as Mods};
+
+fn send(
+    e: &mut Editor,
+    s: &mut Scene,
+    code: KeyCode,
+    text: Option<&str>,
+    mods: Mods,
+) -> Result<()> {
+    if let Some(result) = e.import_key(s, code, text, mods) {
+        result?;
+        return Ok(());
+    }
+    if e.dock_key(s, None, code, text, mods, false)?.is_none() {
+        e.key(s, code, mods)?;
+    }
+    Ok(())
+}
+
+fn keys(e: &mut Editor, s: &mut Scene, codes: &[KeyCode]) -> Result<()> {
+    for &key in codes {
+        send(e, s, key, None, Mods::empty())?;
+    }
+    Ok(())
+}
+
+fn enter(e: &mut Editor, s: &mut Scene, text: &str) -> Result<()> {
+    send(e, s, KeyX, Some(text), Mods::empty())?;
+    keys(e, s, &[Enter])
+}
+
+fn ex(e: &mut Editor, s: &mut Scene, cmd: &str) -> Result<()> {
+    send(e, s, Semicolon, Some(":"), Mods::SHIFT)?;
+    enter(e, s, cmd)
+}
+
+#[test]
+fn import_filter_place_inspect_reparent_undo_save_reopen_and_play() -> Result<()> {
+    let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = std::env::temp_dir().join(format!("lv-dock-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    project.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["yard".into(), "yard-mesh".into()].into(),
+            sources: true,
+            ..Default::default()
+        },
+    )?;
+    let file = Project::find(&dir)?.scene("yard");
+    let open = || Scene::read(&file, &reg, &Overrides::default());
+    let mut s = open()?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    let extent = vk::Extent2D {
+        width: 1760,
+        height: 1050,
+    };
+    e.layout_docks(extent, 1.);
+    e.update_scale(1.);
+    let view = e.viewport(1760, 1050, extent);
+    let start = s.start();
+    let cam = Camera {
+        pos: start.at.into(),
+        yaw: start.yaw_deg.to_radians(),
+        pitch: start.pitch_deg.to_radians(),
+        fov_y: start.fov_deg.to_radians(),
+    };
+    keys(&mut e, &mut s, &[KeyI])?;
+    assert!(e.importing());
+    let source = project
+        .scene("yard-mesh")
+        .parent()
+        .unwrap()
+        .join("models/buttress.obj");
+    enter(&mut e, &mut s, source.to_str().unwrap())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(result) = e.poll_import(&mut s, None) {
+            assert!(result?);
+            break;
+        }
+        ensure!(Instant::now() < deadline, "model import timed out");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Assets is already focused after import. A second A must never open a
+    // hidden, unfiltered picker and place the first object from that list.
+    keys(&mut e, &mut s, &[Escape, KeyA, Slash])?;
+    enter(&mut e, &mut s, "butt")?;
+    assert_eq!(e.studio.state.gallery.get().unwrap().1, "buttress");
+    keys(&mut e, &mut s, &[Enter])?;
+    e.cursor = Some([795., 597.]);
+    e.update_scale(1.);
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    let id = e.selected_id().context("placement not selected")?;
+    assert_eq!(s.typed::<Placed>(id).unwrap().model, "buttress");
+    keys(&mut e, &mut s, &[KeyC, KeyI])?;
+    enter(&mut e, &mut s, "Lodge")?;
+    keys(&mut e, &mut s, &[KeyJ, KeyJ, KeyI])?;
+    enter(&mut e, &mut s, "510.125")?;
+    keys(&mut e, &mut s, &[KeyJ, KeyJ, KeyJ, KeyI])?;
+    enter(&mut e, &mut s, "23.5")?;
+    ex(&mut e, &mut s, "add Light")?;
+    let row = s.row_of(id).unwrap();
+    let world = s.stage().placed(row);
+    assert_eq!(world.at[0], 510.125);
+    assert_eq!(s.typed::<Transform>(id).unwrap().rot.yaw_pitch().0, 23.5);
+    ex(&mut e, &mut s, "parent post")?;
+    assert_eq!(s.stage().placed(s.row_of(id).unwrap()).at, world.at);
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    assert!(s.stage().entities()[s.row_of(id).unwrap()].parent.is_none());
+    send(&mut e, &mut s, KeyY, None, Mods::CONTROL)?;
+    send(&mut e, &mut s, KeyS, None, Mods::CONTROL)?;
+    let mut reopened = open()?;
+    let r = &reopened.stage().entities()[reopened.row_of(id).context("missing saved model")?];
+    assert_eq!(r.name, "Lodge");
+    assert_eq!(r.parent.as_ref().unwrap().0, "post");
+    assert!(r.parts.get("Light").is_some());
+    assert_eq!(reopened.typed::<Placed>(id).unwrap().model, "buttress");
+    assert_eq!(
+        reopened.stage().placed(reopened.row_of(id).unwrap()).at,
+        world.at
+    );
+    reopened.play_external(|_| Ok(()))?;
+    reopened.despawn(id)?;
+    assert!(!reopened.stage().in_use(reopened.row_of(id).unwrap()));
+    reopened.stop()?;
+    assert!(reopened.stage().in_use(reopened.row_of(id).unwrap()));
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
