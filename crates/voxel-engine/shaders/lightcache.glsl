@@ -149,7 +149,13 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree) {
                  all(lessThanEqual(at, pc.lampMotion[1].xyz + pad)))) y |= LC_LAMP;
         }
     }
-    if (y != v.y) LC_Y(slot) = y;
+    // A different invocation can publish a new fingerprint while this
+    // invocation is reading the retired occupant's count. Never put a
+    // stale count back over the initial zero of a freshly claimed slot.
+    if (y != v.y) {
+        if (lcAge(v.y, slot) >= LC_STALE) atomicCompSwap(LC_Y(slot), v.y, y);
+        else LC_Y(slot) = y;
+    }
     v.y = y;
     return v;
 }

@@ -549,3 +549,73 @@ fn carried_lamp_replaces_radiance_in_view_and_on_return() -> Result<()> {
     assert!((awake[0] - relit[0]).abs() < 20.);
     Ok(())
 }
+
+// A character or prop in range of a lamp can cause a whole generation
+// change. Adjacent invocations then all look up the same new key as
+// one of them evicts the previous generation's converged samples.
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn nearby_edits_leave_no_dark_texels_on_a_sunlit_floor() -> Result<()> {
+    const W: u32 = 1152;
+    const H: u32 = 720;
+    let mut scene = room(0, 0)?;
+    scene.apply(Change::SetOff {
+        target: Target::Entity(IdText("lamp".into())),
+        off: false,
+    })?;
+    scene.voxels()?.edit(|edits| {
+        edits.fill(
+            Shape::Box {
+                lo: [-448, 192, -448],
+                hi: [448, 192, 448],
+            },
+            1,
+        );
+    });
+    let cache = std::env::temp_dir().join(format!("longvoxel-light-evict-{}", std::process::id()));
+    std::fs::create_dir_all(&cache)?;
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: cache.clone(),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let mut gpu = Gpu::new(false)?;
+    let world = GpuWorld::new(&mut gpu, &built.world, 64, 256)?;
+    let mut view = HeadlessRenderer::new(&mut gpu, W, H)?;
+    view.inner
+        .bind_world(&gpu, &world.nodes, &world.mats, &world.normals, built.info);
+    view.inner.set_materials(&mut gpu, scene.materials())?;
+    view.inner
+        .set_local_lights(&mut gpu, scene.local_lights().1)?;
+    let mut env = scene.env();
+    env.sun_dir = glam::Vec3::new(0.45, 1., 0.45).normalize();
+    view.inner.set_environment(env);
+    let mut setup = frame(0, 0);
+    setup.debug = 6.;
+    setup.camera.pitch = -0.92;
+    setup.camera.pos = DVec3::new(-9., 17.5, 0.);
+    setup.checkerboard = true;
+    setup.quarter = true;
+    let mut dark = vec![];
+    for pass in 0..6 {
+        if pass > 0 {
+            view.note_changed_box([72, 60, 25], [84, 75, 37]);
+        }
+        for _ in 0..96 {
+            view.render(&mut gpu, &setup)?;
+        }
+        let rgba = view.read_pixels(&gpu)?;
+        dark.push(rgba.chunks_exact(4).filter(|p| p[0] < 100).count());
+        if let Some(path) = std::env::var_os("LV_LOCAL_LIGHT_IMAGES") {
+            let path = Path::new(&path);
+            std::fs::create_dir_all(path)?;
+            save_png(&path.join(format!("evict-{pass}.png")), W, H, &rgba)?;
+        }
+    }
+    view.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    std::fs::remove_dir_all(cache)?;
+    eprintln!("dark pixels on sunlit floor after each edit {dark:?}");
+    assert!(dark.iter().all(|&n| n == 0));
+    Ok(())
+}
