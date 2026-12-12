@@ -2475,3 +2475,49 @@ fn console_filter_profiler_and_play_shortcuts_share_the_dock_without_editing() -
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn inspector_search_looks_inside_folds_and_addresses_the_matching_axis() -> Result<()> {
+    use voxel_scene::crowd::Formation;
+    let (mut e, mut s, cam) = actor_dock("walker", "worker")?;
+    keys(&mut e, &mut s, &[F8])?;
+    ex(&mut e, &mut s, "new empty Caravan")?;
+    let id = e.selected_id().unwrap();
+    ex(&mut e, &mut s, "add Formation worker")?;
+    e.paint_docks(&s, &cam);
+    send(&mut e, &mut s, Digit3, None, Mods::CONTROL)?;
+    let ins = &mut e.studio.state.inspector;
+    ins.toggle(2); // Fold Transform.
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "rotation")?;
+    e.paint_docks(&s, &cam);
+    assert_eq!(e.studio.state.inspector.get(0).unwrap().label, "Yaw");
+    assert!(e.studio.state.inspector.get(3).is_none());
+    keys(&mut e, &mut s, &[Escape])?;
+    e.paint_docks(&s, &cam);
+    assert_eq!(e.studio.state.inspector.get(2).unwrap().label, "rig");
+    send(&mut e, &mut s, KeyF, None, Mods::CONTROL)?;
+    enter(&mut e, &mut s, "Form size")?;
+    e.paint_docks(&s, &cam);
+    let ins = &e.studio.state.inspector;
+    assert_eq!(ins.get(0).unwrap().label, "size.X");
+    assert_eq!(ins.get(1).unwrap().label, "size.Z");
+    assert!(ins.get(2).is_none());
+    keys(&mut e, &mut s, &[KeyJ, KeyI])?;
+    enter(&mut e, &mut s, "13")?;
+    assert_eq!(s.typed::<Formation>(id).unwrap().size, [4, 13]);
+    keys(&mut e, &mut s, &[Slash])?;
+    send(&mut e, &mut s, KeyX, Some("nothing matches"), Mods::empty())?;
+    e.paint_docks(&s, &cam);
+    assert!(e.studio.state.inspector.get(0).is_none());
+    keys(&mut e, &mut s, &[Escape])?;
+    e.paint_docks(&s, &cam);
+    assert_eq!(e.studio.state.inspector.get(1).unwrap().text, "13");
+    keys(&mut e, &mut s, &[KeyJ, Escape])?;
+    e.paint_docks(&s, &cam);
+    let ins = &e.studio.state.inspector;
+    assert_eq!(ins.get(ins.cursor).unwrap().label, "size.Z");
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    assert_eq!(s.typed::<Formation>(id).unwrap().size, [4, 4]);
+    Ok(())
+}

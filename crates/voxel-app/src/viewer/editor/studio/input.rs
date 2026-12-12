@@ -66,6 +66,10 @@ impl Editor {
                 self.studio.state.focus,
                 Input::new(p, prefill.to_owned(), false),
             ),
+            Prompt::Fields => (
+                Focus::Inspector,
+                Input::new(p, self.studio.state.inspector.query.clone(), true),
+            ),
             Prompt::Tree => (
                 Focus::Tree,
                 Input::new(p, self.studio.state.tree.query.clone(), true),
@@ -180,6 +184,7 @@ impl Editor {
                     panel.filter(value);
                 }
             }
+            Prompt::Fields => state.inspector.search(value),
             Prompt::Tree if state.tree.query != value => {
                 state.tree.query.clear();
                 state.tree.query.push_str(value);
@@ -241,7 +246,7 @@ impl Editor {
                             .context("No matching entities")?;
                         self.select_dock_row(scene, live, first)?;
                     }
-                    Prompt::Log | Prompt::References => {}
+                    Prompt::Log | Prompt::References | Prompt::Fields => {}
                     Prompt::Output => self
                         .studio
                         .state
@@ -1308,6 +1313,17 @@ impl Editor {
             KeyF if mods.control_key() && mods.shift_key() => {
                 Action::Camera(cameras::Command::Align)
             }
+            KeyF | Slash
+                if ((key == KeyF && mods.control_key()) || (key == Slash && plain))
+                    && focus == Focus::Inspector
+                    && self.studio.state.world.is_none()
+                    && self.studio.state.route.is_none()
+                    && self.studio.state.material.is_none()
+                    && self.brush.is_none()
+                    && !self.palette.as_ref().is_some_and(|p| p.placing()) =>
+            {
+                Action::Prompt(Prompt::Fields)
+            }
             KeyF if mods.control_key() => Action::Prompt(if focus == Focus::Assets {
                 Prompt::Assets
             } else {
@@ -1350,6 +1366,11 @@ impl Editor {
                     && self.studio.state.gallery.query.is_empty() =>
             {
                 Action::Filter(Filter::Models)
+            }
+            Escape
+                if focus == Focus::Inspector && !self.studio.state.inspector.query.is_empty() =>
+            {
+                Action::Clear(Prompt::Fields)
             }
             Escape if self.group.visual || self.group.multiple() => {
                 let ids = self.selected_id().into_iter().collect();
@@ -1572,7 +1593,10 @@ impl Editor {
         }
         if matches!(
             action,
-            Action::Focus(_) | Action::Prompt(Prompt::Assets | Prompt::Tree | Prompt::References)
+            Action::Focus(_)
+                | Action::Prompt(
+                    Prompt::Assets | Prompt::Tree | Prompt::References | Prompt::Fields
+                )
         ) && self.palette.is_some()
         {
             self.cancel_assets();
@@ -1757,7 +1781,11 @@ impl Editor {
         }
         let state = &mut self.studio.state;
         if let Some(input) = state.input.take() {
-            self.filter_dock(input.prompt, &input.original);
+            // A property hit is indexed in the currently filtered list.
+            // Commit that search on click. Esc still restores the old one.
+            if input.prompt != Prompt::Fields {
+                self.filter_dock(input.prompt, &input.original);
+            }
         }
         self.studio.state.dirty = true;
         if self.studio.state.layout.viewport.holds(p) {

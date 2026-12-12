@@ -64,6 +64,7 @@ enum Focus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Prompt {
     Tree,
+    Fields,
     Assets,
     References,
     Output,

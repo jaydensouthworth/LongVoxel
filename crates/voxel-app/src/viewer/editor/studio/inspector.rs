@@ -15,7 +15,7 @@ use voxel_scene::{
 const TOP: f32 = 128.;
 const ROW: f32 = 31.;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Property {
     Name,
     Parent,
@@ -81,6 +81,9 @@ pub(super) struct Inspector {
     revision: Option<u64>,
     layer: usize,
     collapsed: HashSet<String>,
+    pub(super) query: String,
+    search_folds: HashSet<String>,
+    restore: Option<Property>,
     rows: Vec<Row>,
     values: Vec<Value>,
     pub cursor: usize,
@@ -184,7 +187,7 @@ impl Inspector {
     }
     fn section(&mut self, name: &str) -> bool {
         self.rows.push(Row::Section(name.into()));
-        !self.collapsed.contains(name)
+        !self.query.trim().is_empty() || !self.collapsed.contains(name)
     }
     pub(super) fn has_camera(&self) -> bool {
         self.rows
@@ -201,6 +204,7 @@ impl Inspector {
             return;
         }
         if id != self.owner {
+            self.restore = None;
             self.cursor = 0;
             self.offset = 0;
         }
@@ -309,7 +313,16 @@ impl Inspector {
                 v.overridden = v.property.overridden(change);
             }
         }
+        if !self.query.trim().is_empty() {
+            self.filter_fields();
+        }
         self.cursor = self.cursor.min(self.values.len().saturating_sub(1));
+        if let Some(key) = self.restore.take() {
+            if let Some(index) = self.values.iter().position(|v| v.property == key) {
+                self.cursor = index;
+                self.step(0);
+            }
+        }
         self.scroll(0);
     }
 
@@ -364,8 +377,13 @@ impl Inspector {
     }
     pub fn toggle(&mut self, row: usize) {
         if let Some(Row::Section(k)) = self.rows.get(row) {
-            if !self.collapsed.remove(k) {
-                self.collapsed.insert(k.clone());
+            let folds = if self.query.trim().is_empty() {
+                &mut self.collapsed
+            } else {
+                &mut self.search_folds
+            };
+            if !folds.remove(k) {
+                folds.insert(k.clone());
             }
             self.revision = None;
         }
@@ -541,8 +559,21 @@ fn value(
         }
     }
     let pad = if let Some((c, name)) = prefix {
-        ui.label(x + 6., y + 12., 18., Mono, 13., name, c);
-        18.
+        let compact = w < 73.;
+        ui.label(
+            x + if compact { 4. } else { 6. },
+            y + 12.,
+            18.,
+            Mono,
+            13.,
+            name,
+            c,
+        );
+        if compact {
+            14.
+        } else {
+            18.
+        }
     } else {
         7.
     };
@@ -607,15 +638,25 @@ fn value(
         };
         let available = w - pad - right;
         let rounded;
-        if let Some(draft) = state.scrub.as_ref().and_then(|d| d.value(index)) {
-            let n = (available / ui.width(Mono, 15., "0")).floor() as usize;
+        let draft = state.scrub.as_ref().and_then(|d| d.value(index));
+        let px = if prefix.is_some() {
+            let len = draft.unwrap_or(&v.text).len().min(7) as f32;
+            [15., 14., 13.]
+                .into_iter()
+                .find(|&px| len * ui.width(Mono, px, "0") <= available)
+                .unwrap_or(13.)
+        } else {
+            15.
+        };
+        if let Some(draft) = draft {
+            let n = (available / ui.width(Mono, px, "0")).floor() as usize;
             let num = draft.parse::<f64>().unwrap_or_default();
             ui.label(
                 x + pad,
                 y + 12.,
                 available,
                 Mono,
-                15.,
+                px,
                 &compact_number(num, n),
                 ACCENT,
             );
@@ -623,7 +664,7 @@ fn value(
         }
         let shown = match &v.property {
             Property::Axis(_) | Property::Turn(_) | Property::Scale | Property::Element(..) => {
-                let cell = ui.width(Mono, 15., "0");
+                let cell = ui.width(Mono, px, "0");
                 let n = (available / cell).floor() as usize;
                 rounded = v.text.parse::<f64>().ok().map(|v| compact_number(v, n));
                 rounded.as_deref().unwrap_or(&v.text)
@@ -645,7 +686,7 @@ fn value(
             y + 12.,
             available,
             Mono,
-            15.,
+            px,
             shown,
             if v.text.is_empty() {
                 DIM
@@ -669,16 +710,54 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     ui.target(0., 0., w, ui.h, Action::Focus(Focus::Inspector));
     ui.bar(focus);
     ui.box_at(0., 0., 1., ui.h, EDGE);
-    if count > 1 {
-        ui.pane(
-            focus,
+    let frame = state.editing(Prompt::Fields) || !inspection.query.is_empty();
+    let caption = if count > 1 {
+        format!("active / {count}")
+    } else {
+        "inspector".to_owned()
+    };
+    if frame {
+        ui.label(
+            12.,
+            20.,
+            27.,
+            Mono,
+            14.,
             "^3",
-            Icon::Tune,
-            &format!("active / {count} selected"),
-            w - 10.,
+            if focus { ACCENT } else { DIM },
+        );
+        ui.search(
+            42.,
+            6.,
+            w - 52.,
+            "filter properties",
+            &inspection.query,
+            Prompt::Fields,
+            state,
         );
     } else {
-        ui.pane(focus, "^3", Icon::Tune, "inspector", w - 10.);
+        let start = if w >= 286. {
+            (w - 139.).max(159.)
+        } else {
+            w - 72.
+        };
+        ui.pane(focus, "^3", Icon::Tune, &caption, start - 4.);
+        if w >= 286. {
+            ui.search(
+                start,
+                6.,
+                w - start - 10.,
+                "fields",
+                "",
+                Prompt::Fields,
+                state,
+            );
+        } else {
+            let hot = ui.target(start, 4., 66., 30., Action::Prompt(Prompt::Fields));
+            let color = if hot { ACCENT } else { MUTED };
+            ui.icon(Icon::Search, w - 50., 20., 15., color);
+            ui.label(w - 28., 20., 18., Mono, 14., "/", color);
+        }
     }
     let Some(row) = selected.and_then(|id| scene.row_of(id)) else {
         ui.icon(Icon::Frame, w * 0.5, 154., 35., DIM);
@@ -764,7 +843,16 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             ":revert",
             if hot { WHITE } else { GOLD },
         );
-        ui.label(x, 87., w - 129. - x, Mono, 13., &source, color);
+        let room = w - 129. - x;
+        let short = if ui.width(Mono, 13., &source) > room {
+            source
+                .strip_suffix(".layer.ron")
+                .or_else(|| source.strip_suffix(".scene.ron"))
+                .unwrap_or(&source)
+        } else {
+            &source
+        };
+        ui.label(x, 87., room, Mono, 13., short, color);
     } else {
         ui.label(x, 87., w - 53. - x, Mono, 13., &source, color);
     }
@@ -786,7 +874,44 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         },
     );
     ui.box_at(15., 112., w - 30., 1., EDGE);
-    let side = (w * 0.30).min(124.);
+    if inspection.rows.is_empty() && !inspection.query.is_empty() {
+        ui.center(
+            8.,
+            TOP + 17.,
+            w - 16.,
+            Mono,
+            15.,
+            "No matching fields",
+            MUTED,
+        );
+        ui.center(
+            8.,
+            TOP + 43.,
+            w - 16.,
+            Mono,
+            14.,
+            "/  Search     Esc  Clear",
+            DIM,
+        );
+    }
+    // Keep transform triplets wide enough for world coordinates. Give
+    // component keys a common column sized to their actual labels.
+    let side = (w * 0.30).clamp(94., 124.).min(w * 0.41);
+    let column = inspection
+        .rows
+        .iter()
+        .filter_map(|row| match row {
+            Row::Single(index) if inspection.values[*index].is_component_field() => {
+                Some(inspection.values[*index].label.as_str())
+            }
+            Row::Axes(i, key, _) if inspection.values[*i].is_component_field() => {
+                Some(key.as_str())
+            }
+            _ => None,
+        })
+        .map(|s| ui.width(Mono, 15., s) + 24.)
+        .fold(side, f32::max)
+        .min(w * 0.475);
     for (i, line) in inspection
         .rows
         .iter()
@@ -800,7 +925,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             Row::Section(kind) => {
                 let hot = ui.target(6., y, w - 12., 28., Action::Toggle(i));
                 ui.box_at(1., y, w - 1., 27., if hot { HOVER } else { BAR });
-                let expanded = !inspection.collapsed.contains(kind);
+                let expanded = !inspection.folded(kind);
                 ui.icon(
                     if expanded { Icon::Down } else { Icon::Chevron },
                     21.,
@@ -847,7 +972,19 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
                 }
             }
             Row::Axes(first, title, axes) => {
-                ui.label(15., y + 12., side - 16., Mono, 15., title, MUTED);
+                let side = if inspection.values[*first].is_component_field() {
+                    column.min((w - 12. - axes.len() as f32 * 52.).max(side))
+                } else if w < 320. {
+                    48.
+                } else {
+                    side
+                };
+                let title = match title.as_str() {
+                    "Position" if side < 70. => "Pos",
+                    "Rotation" if side < 70. => "Rot",
+                    name => name,
+                };
+                key_label(ui, y, side, title);
                 let width = (w - side - 11.) / axes.len() as f32;
                 for (axis, name) in axes.iter().enumerate() {
                     let tint = match *name {
@@ -869,7 +1006,8 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             }
             Row::Single(index) => {
                 let v = &inspection.values[*index];
-                ui.label(15., y + 12., side - 19., Mono, 15., &v.label, MUTED);
+                let side = if v.is_component_field() { column } else { side };
+                key_label(ui, y, side, &v.label);
                 value(ui, state, *index, side, y, w - side - 15., None);
             }
         }
@@ -896,4 +1034,120 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     ui.label(47., y, w - 144., Mono, 16., "add component", TEXT);
     ui.small_button(w - 64., y, Icon::Duplicate, Action::Duplicate);
     ui.small_button(w - 27., y, Icon::Trash, Action::Delete);
+}
+
+impl Inspector {
+    fn folded(&self, kind: &str) -> bool {
+        if self.query.trim().is_empty() {
+            self.collapsed.contains(kind)
+        } else {
+            self.search_folds.contains(kind)
+        }
+    }
+
+    pub(super) fn search(&mut self, q: &str) {
+        if self.query == q {
+            return;
+        }
+        if q.trim().is_empty() {
+            self.restore = self.get(self.cursor).map(|v| v.property.clone());
+        } else {
+            self.restore = None;
+        }
+        self.query = q.to_owned();
+        self.search_folds.clear();
+        self.revision = None;
+        self.cursor = 0;
+        self.offset = 0;
+    }
+
+    // Filter only when rebuilding the cached inspector. Search across
+    // folded sections without changing their normal state. Keep all axes
+    // together, with their original component and field names for editing.
+    fn filter_fields(&mut self) {
+        let needle = self.query.to_lowercase();
+        let matches = |name: &str| {
+            let name = name.to_lowercase();
+            needle.split_whitespace().all(|term| name.contains(term))
+        };
+        let old = std::mem::take(&mut self.values);
+        let rows = std::mem::take(&mut self.rows);
+        let mut include = vec![false; rows.len()];
+        let mut section = None;
+        let mut kind = "";
+        for (n, row) in rows.iter().enumerate() {
+            let hit = match row {
+                Row::Section(k) => {
+                    kind = k;
+                    section = Some(n);
+                    include[n] = matches(kind);
+                    continue;
+                }
+                Row::Camera(_) => matches(&format!("{kind} camera start")),
+                Row::Single(i) => matches(&format!("{kind} {}", old[*i].label)),
+                Row::Axes(i, label, axes) => {
+                    let mut path = format!("{kind} {label}");
+                    for v in &old[*i..*i + axes.len()] {
+                        path.push(' ');
+                        path.push_str(&v.label);
+                    }
+                    matches(&path)
+                }
+            };
+            if hit {
+                if let Some(parent) = section {
+                    include[parent] = true;
+                }
+                include[n] = !self.folded(kind);
+            }
+        }
+        let mut values = old.into_iter();
+        for (mut row, show) in rows.into_iter().zip(include) {
+            let n = match &mut row {
+                Row::Single(i) => {
+                    *i = self.values.len();
+                    1
+                }
+                Row::Axes(i, _, axes) => {
+                    *i = self.values.len();
+                    axes.len()
+                }
+                _ => 0,
+            };
+            for mut v in values.by_ref().take(n) {
+                if show {
+                    v.row = self.rows.len();
+                    self.values.push(v);
+                }
+            }
+            if show {
+                self.rows.push(row);
+            }
+        }
+        debug_assert!(values.next().is_none());
+    }
+}
+
+fn key_label(ui: &mut Ui, y: f32, side: f32, key: &str) {
+    let room = side - 20.;
+    for px in [15., 14., 13.] {
+        if ui.width(Mono, px, key) <= room {
+            ui.label(15., y + 12., room, Mono, px, key, MUTED);
+            return;
+        }
+    }
+    let cols = (room / ui.width(Mono, 13., "M")).floor() as usize;
+    let n = key
+        .char_indices()
+        .nth(cols.saturating_sub(1))
+        .map_or(key.len(), |(i, _)| i);
+    ui.label(
+        15.,
+        y + 12.,
+        room,
+        Mono,
+        13.,
+        &format!("{}…", &key[..n]),
+        MUTED,
+    );
 }

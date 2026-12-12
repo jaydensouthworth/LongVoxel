@@ -537,10 +537,10 @@ pub(super) fn status(
         state
             .inspector
             .get(state.inspector.cursor)
-            .filter(|v| v.text.len() > 5)
+            .filter(|v| v.text.len() > 5 || v.label.len() > 9)
             .map(|v| {
                 format!(
-                    "{} = {}    i  Edit    j/k  Move    :  Command",
+                    "{} = {}    i  Edit    j/k  Move    /  Fields",
                     v.label, v.text
                 )
             })
@@ -601,6 +601,8 @@ pub(super) fn status(
         }
     } else if state.row_drag.as_ref().is_some_and(|d| d.moving) {
         "Drop onto a parent or the scene root    Esc  Cancel"
+    } else if state.editing(Prompt::Fields) {
+        "Filter by component or field    Enter  Keep results    Esc  Cancel"
     } else if let Some(n) = notice {
         n
     } else if let Some(files) = &state.files {
@@ -652,7 +654,7 @@ pub(super) fn status(
                 "j k  Move    h l  Fold    v  Range    o  World    /  Search    :  Command"
             }
             Focus::Inspector => {
-                "j k  Field   i  Type   Enter  Edit   < >  Adjust   Backspace  Reset"
+                "j k  Field   /  Find   i  Type   Enter  Edit   < >  Adjust   Backspace  Reset"
             }
             Focus::Assets => "h j k l  Browse    Enter  Place    /  Search    I  Import",
             Focus::Viewport if w > 1370. => {

@@ -90,6 +90,14 @@ for comparable game numbers.
 
 ## Inspector controls
 
+Press **Ctrl+3**, then **/** or **Ctrl+F** to filter properties by
+component and field. For a camera, type `flight ground` to find
+`over_ground_m`. For a company, `form size` keeps both size axes
+together. Matching fields inside folded components appear temporarily.
+**Enter** keeps the results. **j k** move between values, **i** types
+and **Esc** clears the filter. Clearing restores the original folds
+and keeps the focused field in view when it is still visible.
+
 **Add component** offers the assets available in the scene when a
 component needs one. **Tab** completes the name. For example, use
 `:new empty Survey` and `:add Formation worker` in `walker` to create
