@@ -147,3 +147,73 @@ fn with_red_ground(
     buffers.destroy(&mut gpu);
     result
 }
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn moving_viewport_matches_a_dedicated_target_including_the_last_row_and_column() -> Result<()> {
+    // The first resize preserves the aspect ratio. It still has to forget
+    // every old depth, colour, sparse tile and recovery ray. A bright sky
+    // outside the new rectangle exposes filter taps into unused space.
+    let (w, h) = (259, 147);
+    let render = |cap_w, cap_h| -> Result<Vec<(Vec<u8>, Vec<f32>)>> {
+        let mut results = Vec::new();
+        with_red_ground(cap_w, cap_h, |gpu, view, mut frame| {
+            frame.debug = 0.;
+            frame.temporal_start = true;
+            frame.camera.pitch = 1.2;
+            for _ in 0..4 {
+                view.render(gpu, &frame)?;
+            }
+            if (cap_w, cap_h) == (w, h) {
+                view.inner.discard_camera_history();
+            }
+            for i in 0..56 {
+                view.inner.fit_viewport(w, h);
+                assert_eq!((view.inner.width, view.inner.height), (w, h));
+                frame.checkerboard = true;
+                frame.quarter = i < 33;
+                frame.eighth = i < 26;
+                frame.sixteenth = i < 22;
+                frame.camera.pitch = -0.105 + (i as f32 * 0.31).sin() * 0.12;
+                frame.camera.yaw = 0.37 + i as f32 * 0.016;
+                view.render(gpu, &frame)?;
+                if [0, 1, 3, 16, 21, 25, 32, 39, 55].contains(&i) {
+                    let color = view.read_pixels(gpu)?;
+                    let depth = view.read_world_depth(gpu)?;
+                    assert_eq!(depth.len(), (w * h) as usize);
+                    assert_eq!(color.len(), 4 * depth.len());
+                    results.push((color, depth));
+                }
+            }
+            // Grow past the original limits. Projection uses the requested
+            // shape but all writes, dispatches and copies stay in bounds.
+            view.inner.fit_viewport(8192, 4096);
+            frame.camera.pitch = -1.45;
+            view.render(gpu, &frame)?;
+            assert_eq!((view.inner.width, view.inner.height), (cap_w, cap_h));
+            let depth = view.read_world_depth(gpu)?;
+            assert_eq!(depth.len(), (cap_w * cap_h) as usize);
+            anyhow::ensure!(
+                depth.iter().all(|d| (0.9..1.6).contains(d)),
+                "resize introduced stale or missing terrain"
+            );
+            Ok(())
+        })?;
+        Ok(results)
+    };
+    let dedicated = render(w, h)?;
+    let cropped = render(2 * w, 2 * h)?;
+    for (index, ((a, da), (b, db))) in dedicated.iter().zip(&cropped).enumerate() {
+        let changed = da.iter().zip(db).filter(|(a, b)| a != b).count();
+        anyhow::ensure!(
+            changed == 0,
+            "{changed} depth differences on sample {index}"
+        );
+        let error = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        anyhow::ensure!(
+            error <= 1,
+            "maximum channel error {error} on sample {index}"
+        );
+    }
+    Ok(())
+}

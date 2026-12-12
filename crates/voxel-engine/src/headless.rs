@@ -71,6 +71,7 @@ fn overlay(
     d: &ash::Device,
     cb: vk::CommandBuffer,
     frame: vk::Image,
+    extent: vk::Extent2D,
     present: &Image,
     over: &OverFrame,
     hud: Option<&OverlayRenderer>,
@@ -92,10 +93,6 @@ fn overlay(
         mip_level: 0,
         base_array_layer: 0,
         layer_count: 1,
-    };
-    let extent = vk::Extent2D {
-        width: present.width,
-        height: present.height,
     };
     layout_change(d, cb, present.raw, (L::UNDEFINED, S::NONE, A::NONE), (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE));
     unsafe {
@@ -342,7 +339,8 @@ impl HeadlessRenderer {
             });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, |mark| {
-                    overlay(d, cb, inner.output().raw, present, &over, hud, inner.frame_set(parity), parity, mark)
+                    let size = vk::Extent2D { width: inner.width, height: inner.height };
+                    overlay(d, cb, inner.output().raw, size, present, &over, hud, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;
@@ -406,7 +404,8 @@ impl HeadlessRenderer {
                 });
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, |mark| {
-                    overlay(d, cb, inner.output().raw, present, &over, hud, inner.frame_set(parity), parity, mark)
+                    let size = vk::Extent2D { width: inner.width, height: inner.height };
+                    overlay(d, cb, inner.output().raw, size, present, &over, hud, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;

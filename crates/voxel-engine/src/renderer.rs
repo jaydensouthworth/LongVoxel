@@ -270,6 +270,8 @@ impl PassTimes {
 }
 
 pub struct TraceRenderer {
+    /// Active top-left rectangle of the output. The backing images
+    /// keep their allocated size as a scene or game viewport changes.
     pub width: u32,
     pub height: u32,
     projection_aspect: f32,
@@ -1321,6 +1323,21 @@ impl TraceRenderer {
         self.world_dirty = true;
     }
 
+    /// Fit tracing and resolve to the visible pixels without replacing
+    /// allocations or pipelines. The construction size is an upper bound.
+    /// A cut seeds the whole new rectangle, even on equal-aspect resizes.
+    /// Calling every frame at a stable size retains temporal history.
+    pub fn fit_viewport(&mut self, width: u32, height: u32) {
+        let w = width.clamp(1, self.color[0].width);
+        let h = height.clamp(1, self.color[0].height);
+        if self.width != w || self.height != h {
+            self.width = w;
+            self.height = h;
+            self.discard_camera_history();
+        }
+        self.set_viewport_aspect(width, height);
+    }
+
     /// Draw into a viewport whose shape can change independently of the
     /// backing images. All screen-space passes use this projection. This
     /// keeps world picking and overlays aligned while a dock is resized.
@@ -1964,7 +1981,12 @@ impl TraceRenderer {
                     bytemuck::cast_slice(&[ray_base, list]),
                 );
             };
-            let hole_base = self.rays.tiles * 1024;
+            // frame.glsl packs the two queues immediately after the active
+            // tiles. Only metadata, scratch images and dispatch specialization
+            // retain their allocation sizes.
+            let tiles = self.width.div_ceil(32) * self.height.div_ceil(32);
+            debug_assert!(tiles <= self.rays.tiles);
+            let hole_base = tiles * 1024;
 
             if !self.initialized {
                 // everything lives in GENERAL from here on; history and the
@@ -2032,7 +2054,7 @@ impl TraceRenderer {
             // list is forgotten too: it is about to be filled in whole)
             d.cmd_fill_buffer(cb, self.tile_lists.raw, 0, if ts { 16 } else { vk::WHOLE_SIZE }, 0);
             // ... and nothing is held yet
-            let carry_hold = self.frame_index > 0 && fp.light2[1] < 0.5;
+            let carry_hold = fp.misc[0] > 0.0 && fp.light2[1] < 0.5;
             if carry_hold {
                 d.cmd_clear_color_image(
                     cb,

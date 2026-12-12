@@ -251,6 +251,11 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
     float mx = wx[1] + wx[2], my = wy[1] + wy[2]; // (each at least 1)
     vec2 mid = vec2(ip0) + 0.5 + vec2(wx[2] / mx, wy[2] / my);
     vec2 outer0 = vec2(ip0) - 0.5, outer3 = vec2(ip0) + 2.5;
+    // The active viewport may end inside the backing image. The sampler
+    // handles the lower edge. Bound upper taps to the last pixel centre
+    // so a growing or shrinking viewport never samples abandoned history.
+    mid = min(mid, res - 0.5);
+    outer3 = min(outer3, res - 0.5);
     sum += textureLod(colorPrevLin, vec2(mid.x, outer0.y), 0.0).rgb * (mx * wy[0])
         + textureLod(colorPrevLin, vec2(mid.x, outer3.y), 0.0).rgb * (mx * wy[3])
         + textureLod(colorPrevLin, vec2(outer0.x, mid.y), 0.0).rgb * (wx[0] * my)

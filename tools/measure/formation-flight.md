@@ -381,3 +381,30 @@ Lighting used 35% eighth and 65% sixteenth. Full tracing still misses
 the 4 ms goal. All viewers exited successfully. As in the earlier
 tests the private Gamescope process could crash during teardown after
 writing the result.
+
+## Docked editor viewport
+
+Use `--edit --fullscreen --width 2560 --height 1440 --scene ridgeline64
+--full-start --bench-speed 0.4 --bench 24`. These flights move the
+authoring camera with the 65,536-unit scene mounted. Play simulation
+is paused. Streaming remains active. Keep the default docks and fixed
+quarter-rate preview. The RTX 2080 SUPER ran a release build with
+validation off, native Wayland and mailbox presentation under the same
+private 500 Hz compositor. Each row uses all wall intervals after 3 s
+of warmup.
+
+| Trace area | Draws | Avg FPS | 1% low FPS | Wall p99 ms | Worst 4 s p99 ms | Over 4 ms | GPU p99 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Whole window before fit | 7,401 | 308 | 213.12 | 4.6923 | 5.4396 | 6.729% | 3.519 |
+| Visible viewport | 11,529 | 480 | 359.95 | 2.7782 | 3.8156 | 0.139% | 2.115 |
+| Whole window before fit | 7,638 | 318 | 229.56 | 4.3561 | 4.6180 | 2.815% | 3.384 |
+| Visible viewport | 11,377 | 474 | 334.52 | 2.9894 | 3.1806 | 0.044% | 2.134 |
+
+The window remains 1440p. The old renderer traced the whole allocation
+and reduced it into the center pane. The fitted renderer keeps those
+allocations but works at the visible pane size, up to the requested
+maximum. Fullscreen standalone games still trace the requested area.
+For a resize check with validation, run `cargo test -p voxel-engine
+--test wide_rays moving_viewport -- --ignored`. The test pans the lens
+through a sunlit horizon and checks depth and color against a dedicated
+259 by 147 target, including the edges after a same-aspect resize.

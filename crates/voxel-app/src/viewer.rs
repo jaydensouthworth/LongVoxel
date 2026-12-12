@@ -968,9 +968,9 @@ impl App {
             let shown = self.editor.viewport(renderer.width, renderer.height, extent);
             [shown.extent.width, shown.extent.height]
         } else {
-            [renderer.width, renderer.height]
+            [self.cfg.width, self.cfg.height]
         };
-        renderer.set_viewport_aspect(view_size[0], view_size[1]);
+        renderer.fit_viewport(view_size[0], view_size[1]);
         let view_aspect = view_size[0] as f32 / view_size[1] as f32;
         if self.scripted_acts() { self.exit_requested = true; }
         let now = Instant::now();
@@ -2741,14 +2741,18 @@ impl ApplicationHandler for App {
                 }
                 let span = &self.dts[skip..];
                 let (avg, p99, p999) = latency::report(span, &mut self.report_scratch);
+                let [width, height] = self.renderer.as_ref().map_or(
+                    [self.cfg.width, self.cfg.height], |r| [r.width, r.height],
+                );
                 log::info!(
                     "BENCH internal {}x{}: {} frames | avg {:.0} fps ({:.2} ms) | 1% low {:.0} fps ({:.2} ms) | 0.1% low {:.0} fps ({:.2} ms)",
-                    self.cfg.width, self.cfg.height, span.len(),
+                    width, height, span.len(),
                     1.0 / avg, avg * 1e3,
                     1.0 / p99, p99 * 1e3,
                     1.0 / p999, p999 * 1e3,
                 );
-                match self.governor.as_ref().map(|g| g.record()) {
+                let preview = self.editor.preview_rate();
+                match self.governor.as_ref().filter(|_| preview.is_none()).map(|g| g.record()) {
                     Some((share, switches)) => log::info!(
                         "BENCH rate: target {:.0} fps - full {:.1}%, half {:.1}%, quarter {:.1}%, eighth {:.1}%, sixteenth {:.1}%; changed {} time(s)",
                         self.cfg.display.settings.target_fps,
@@ -2761,7 +2765,7 @@ impl ApplicationHandler for App {
                     ),
                     None => log::info!(
                         "BENCH rate: {} of the image traced each frame",
-                        match self.cfg.display.settings.trace_rate {
+                        match preview.unwrap_or(self.cfg.display.settings.trace_rate) {
                             TraceRate::Full => "all",
                             TraceRate::Half => "half",
                             TraceRate::Quarter => "a quarter",
