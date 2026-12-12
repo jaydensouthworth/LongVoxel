@@ -197,3 +197,99 @@ impl Scene {
         }
     }
 }
+
+fn extend(edits: &mut Vec<Change>, edit: Change) {
+    match edit {
+        Change::Group(items) => edits.extend(items),
+        single => edits.push(single),
+    }
+}
+
+impl Scene {
+    /// Move independent branches to one parent. Roots that already belong
+    /// to the target are left untouched. A cycle rejects the whole edit.
+    pub fn reparent_selection(
+        &self,
+        ids: &[Id],
+        parent: Option<Id>,
+        mode: ReparentMode,
+    ) -> Result<Change> {
+        let target = parent
+            .map(|id| self.row_of(id).context("parent no longer exists"))
+            .transpose()?;
+        let mut edits = vec![];
+        for row in self.root_rows(ids)? {
+            if self.stage.parents[row] != target {
+                extend(
+                    &mut edits,
+                    self.reparent_branch(self.stage.id(row), parent, mode)?,
+                );
+            }
+        }
+        ensure!(!edits.is_empty(), "No branches need a new parent");
+        Ok(Change::Group(edits))
+    }
+
+    /// Insert a transform-only parent at the chosen world pivot. Keep a
+    /// shared parent if there is one, otherwise add a new root. The group
+    /// inherits its parent's axes and scale. The children keep world poses.
+    pub fn group_selection(&self, ids: &[Id], name: &str, pivot: DVec3) -> Result<(Change, Id)> {
+        let roots = self.root_rows(ids)?;
+        let &first = roots.first().context("Select at least one branch")?;
+        ensure!(pivot.is_finite(), "Invalid group pivot");
+        let parent = self.stage.parents[first]
+            .filter(|&p| roots.iter().all(|&r| self.stage.parents[r] == Some(p)));
+        let frame = parent.map(|p| self.stage.placed(p)).unwrap_or_default();
+        let local = Transform {
+            at: frame.local_position(pivot.into())?,
+            ..Default::default()
+        };
+        let id = IdText::mint();
+        let mut record =
+            crate::Record::new(&id.0, if name.is_empty() { "Group" } else { name }).with(&local)?;
+        record.parent = parent.map(|p| self.stage.entities[p].id.clone());
+        let next = WorldTransform::of(Some(&frame), &local);
+        let mut edits = vec![Change::Add(record)];
+        for row in roots {
+            extend(
+                &mut edits,
+                self.reparent_in_frame(row, Some(id.clone()), next, ReparentMode::KeepWorld)?,
+            );
+        }
+        Ok((Change::Group(edits), id.id()?))
+    }
+
+    /// Dissolve one local transform-only parent, preserving child order,
+    /// IDs and world poses. Refuse to discard components or linked data.
+    pub fn ungroup(&self, id: Id) -> Result<(Change, Vec<Id>)> {
+        let row = self.row_of(id).context("Missing group")?;
+        let record = &self.stage.entities[row];
+        ensure!(
+            record.from.is_none()
+                && self.stage.template_member(row).is_none()
+                && self.stage.defining_row(row).0 == self.stack.target(),
+            "Only a local group can be dissolved"
+        );
+        ensure!(
+            !record.off
+                && record.tags.is_empty()
+                && record.parts.iter().all(|(name, _)| name == Transform::NAME),
+            "Ungroup requires an enabled transform-only parent without tags"
+        );
+        let children = self
+            .stage
+            .child_rows(Some(row))
+            .iter()
+            .map(|&r| self.stage.id(r))
+            .collect::<Vec<_>>();
+        ensure!(!children.is_empty(), "Group has no children");
+        let parent = self.stage.parents[row].map(|r| self.stage.id(r));
+        let mut edits = vec![];
+        extend(
+            &mut edits,
+            self.reparent_selection(&children, parent, ReparentMode::KeepWorld)?,
+        );
+        edits.push(Change::Remove(record.id.clone()));
+        Ok((Change::Group(edits), children))
+    }
+}

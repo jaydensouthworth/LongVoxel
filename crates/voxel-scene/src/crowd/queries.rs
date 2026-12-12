@@ -92,6 +92,15 @@ impl Crowd {
 }
 
 impl Crowd {
+    /// Visit the animation envelopes of all units, with their authored
+    /// formation IDs. Tools can accumulate per-formation bounds or select
+    /// formations by their members in one pass, without looking up units.
+    pub fn visit_envelopes(&self, alpha: f32, mut visit: impl FnMut(Id, Bounds)) {
+        for (_, unit) in self.world.read::<Unit>().iter() {
+            visit(self.groups[unit.group as usize].id, self.bounds(unit, alpha));
+        }
+    }
+
     /// The enclosing box of the units currently owned by this authored
     /// formation, including units that have received individual orders.
     pub fn formation_bounds(&self, formation: Id, alpha: f32) -> Option<Bounds> {

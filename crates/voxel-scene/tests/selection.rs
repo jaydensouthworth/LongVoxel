@@ -255,3 +255,50 @@ fn an_explicit_child_edit_in_the_same_batch_is_composed_in_parent_order() -> Res
     assert_eq!(s.stack().layers(), before);
     check(&s)
 }
+
+#[test]
+fn arrange_linked_roots_and_dissolve_under_a_rotated_parent() -> Result<()> {
+    use voxel_scene::ReparentMode::KeepWorld;
+    let mut s = gates()?;
+    let a = s.id("first").unwrap();
+    let b = s.id("second").unwrap();
+    let c = s.id("third").unwrap();
+    let lamp = s.id("first/lamp/light").unwrap();
+    let ids = [a,lamp,b,a];
+    s.apply(s.reparent_selection(&ids,Some(c),KeepWorld)?)?;
+    assert!(s.reparent_selection(&[b,c],Some(lamp),KeepWorld).is_err());
+    assert!(s.reparent_selection(&ids,Some(c),KeepWorld).is_err());
+    let orig = s.stack().layers().to_vec();
+    let names = ["first","second","first/lamp/light","third"];
+    let world = names.map(|n|pose(&s,n));
+    let pivot = DVec3::new(29., 10., 32.);
+    let (make, group) = s.group_selection(&ids,"Gate pair",pivot)?;
+    let undo = s.apply(make)?;
+    let grouped = s.stack().layers().to_vec();
+    let row = s.row_of(group).unwrap();
+    assert_eq!(s.stage().entities()[row].parent.as_ref().unwrap().0,"third");
+    assert!(DVec3::from(s.stage().placed(row).at).abs_diff_eq(pivot,1e-8));
+    assert_eq!(s.stage().child_rows(Some(row)).len(),2);
+    assert!(s.ungroup(a).is_err());
+    let verify = |s:&Scene| -> Result<()> {
+        for (n,original) in names.into_iter().zip(world) {
+            let after = pose(s,n);
+            assert!(DVec3::from(original.at).abs_diff_eq(after.at.into(),1e-5),"{n}");
+            assert!(original.rot.dot(after.rot).abs() > 0.99999);
+            assert!((original.scale-after.scale).abs() < 1e-6);
+        }
+        check(s)
+    };
+    verify(&s)?;
+    let (remove, children) = s.ungroup(group)?;
+    assert_eq!(children,[a,b]);
+    let regroup = s.apply(remove)?;
+    assert!(s.row_of(group).is_none());
+    verify(&s)?;
+    s.apply(regroup)?;
+    assert_eq!(s.stack().layers(),grouped);
+    verify(&s)?;
+    s.apply(undo)?;
+    assert_eq!(s.stack().layers(),orig);
+    verify(&s)
+}

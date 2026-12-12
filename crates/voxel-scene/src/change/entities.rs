@@ -40,6 +40,21 @@ impl Scene {
             "{} already has that parent",
             record.id
         );
+        let frame = parent.map(|p| self.stage.placed(p)).unwrap_or_default();
+        let target = parent.map(|r| self.stage.entities[r].id.clone());
+        self.reparent_in_frame(row, target, frame, mode)
+    }
+
+    // The target can be a group created in the same transaction. The caller
+    // checks cycles before entering here or supplies a fresh parent ID.
+    fn reparent_in_frame(
+        &self,
+        row: usize,
+        parent: Option<IdText>,
+        frame: WorldTransform,
+        mode: ReparentMode,
+    ) -> Result<Change> {
+        let record = &self.stage.entities[row];
         let layer = self.stack.target();
         let origin = self.stage.defining_row(row).0;
         ensure!(
@@ -64,13 +79,12 @@ impl Scene {
         );
         let change = Change::Reparent {
             id: record.id.clone(),
-            parent: parent.map(|r| self.stage.entities[r].id.clone()),
+            parent,
         };
         if mode == ReparentMode::KeepLocal {
             return Ok(change);
         }
 
-        let frame = parent.map(|p| self.stage.placed(p)).unwrap_or_default();
         let world = self.stage.placed(row);
         let local = self.stage.part::<Transform>(record)?;
         let original = local.clone().unwrap_or_default();
