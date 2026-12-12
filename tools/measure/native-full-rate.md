@@ -488,3 +488,26 @@ worst four seconds missed by 0.008 ms. Quarter and full still need
 0.526 and 4.598 ms off their wall p99 to reach the target. The
 differences from the preceding runs are small enough to warrant
 repeats before attributing any improvement to the lookup change.
+
+## Choosing an adaptive target
+
+With build `ea027b2`, the same 40-second native flight and all effects
+running, the adaptive target affected how often a frame traced an eighth
+instead of a sixteenth. The default of 280 retains the requested performance
+headroom. The existing `--floor 250` setting doubled the share of fresh
+rays for more frames and held the 250 FPS floor even in the slowest
+four-second window of these five trials. Changing the target does not cap
+the frame rate. The default remains 280.
+
+| Target | Trials | Frames tracing 1/8 | Wall 1% low FPS | Slowest 4 s p99 ms |
+| --- | ---: | ---: | ---: | ---: |
+| 280 | 2 | 7–8% | 323.89–326.46 | 3.210–3.399 |
+| 260 | 1 | 11% | 318.05 | 3.753 |
+| 255 | 1 | 39% | 294.46 | 3.749 |
+| 250 | 5 | 39–89% | 265.80–299.60 | 3.674–3.899 |
+| Fixed eighth | 1 | 100% | 261.47 | 4.119 |
+
+The five 250 trials returned 269.08, 265.80, 272.03, 299.60 and 286.07 FPS.
+The moving scene and the governor's retry delay make the time spent at a
+particular rate variable. Use the fixed-rate runs for comparisons of
+rendering work at a given quality.
