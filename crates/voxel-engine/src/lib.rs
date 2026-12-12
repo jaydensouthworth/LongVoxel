@@ -47,6 +47,11 @@ pub mod shaders {
     pub const RESOLVE_BODIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/resolve_bodies.comp.spv"));
     pub const SHADE_BODIES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade_bodies.comp.spv"));
     pub const SHADE_MESHES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade_meshes.comp.spv"));
+    pub const SHADE_QUERY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade_query.comp.spv"));
+    pub const BODY_QUERY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/body_query.frag.spv"));
+    pub const MESH_QUERY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_query.frag.spv"));
+    pub const MESH_EARLY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_early.frag.spv"));
+    pub const MESH_QUERY_EARLY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_query_early.frag.spv"));
     pub const MESH_REFIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_refit.comp.spv"));
     pub const SHADE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade.comp.spv"));
     pub const GAS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.comp.spv"));

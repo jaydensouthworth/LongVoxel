@@ -275,7 +275,7 @@ void main() {
         // (a body's own edge is drawn pixel by pixel: it is cut at as it
         // is)
         float z = texelFetch(bodyDepths, ivec2(gl_FragCoord.xy), 0).r;
-        if (z < 1.0) {
+        if (z > 0.0) {
             float body = bodyForward(z) / dot(rd, pc.forward.xyz);
             if (body < scene) {
                 scene = farthest = body;

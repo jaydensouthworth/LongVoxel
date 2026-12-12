@@ -445,3 +445,24 @@ of the same build showed larger differences at small stationary sizes,
 including up to 15/255 in the 513×289 yard at sixteenth. These runs
 predate the fix for recovery rays at small sizes. They also predate
 persistent pipeline caching.
+
+### After adding mesh reflections and local shadows
+
+Four 40-second Alpine flights with the same private display, full
+starting world, effects, simulation and streaming. All 41 shader modules
+matched the release binary. Alpine has no skinned actors and serves as
+a control for the [crowd measurements](mesh-crowds.md). Each viewer
+returned 0 and Gamescope returned 139 on shutdown.
+
+| Rate | Frames | Avg FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst four seconds p99 ms | Over 4 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eighth | 17,076 | 426.87 | 3.202 | 3.8310 | 261.03 | 4.137 | 0.49% |
+| Quarter | 13,069 | 326.71 | 3.681 | 4.4660 | 223.91 | 4.780 | 5.69% |
+| Adaptive | 21,145 | 528.60 | 2.321 | 3.0898 | 323.65 | 3.569 | 0.05% |
+| Full | 6,424 | 160.58 | 8.149 | 8.7697 | 114.03 | 9.348 | 99.94% |
+
+Adaptive used sixteenth for 93% of the flight and eighth for 7%.
+Fixed eighth again passed overall and missed during the hardest stretch.
+Two pairs of 12-second quarter flights rechecked the driver's idle gap.
+With `LV_GAP_MS=0` the 1% lows were 204.63 and 207.16 FPS. The normal gap
+gave 222.75 and 219.55 FPS. The gap remains enabled for heavy frames.

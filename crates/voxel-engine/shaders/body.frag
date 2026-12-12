@@ -18,6 +18,10 @@
 // Water samples these same posed voxels in shade.comp.
 
 #extension GL_GOOGLE_include_directive : enable
+#ifdef MESH_HARDWARE
+#extension GL_EXT_ray_query : require
+#define MESH_RECEIVER
+#endif
 
 #include "frame.glsl"
 #include "atmo.glsl"
@@ -52,7 +56,7 @@ layout(location = 2) flat in float vSky;
 layout(location = 0) out vec4 outColor;
 // (never nearer than the triangle it is a fragment of: so the depth test
 // can be made before the fragment is worked out - body.vert)
-layout(depth_greater) out float gl_FragDepth;
+layout(depth_less) out float gl_FragDepth;
 
 #include "body_walk.glsl"
 #include "body_tree.glsl"
@@ -171,7 +175,7 @@ void main() {
         }
         wet = max(tHit - clearT, 0.0) * VOXEL_M;
     }
-    gl_FragDepth = max(bodyDepth(tHit * VOXEL_M * dot(rd, pc.forward.xyz)), gl_FragCoord.z);
+    gl_FragDepth = min(bodyDepth(tHit * VOXEL_M * dot(rd, pc.forward.xyz)), gl_FragCoord.z);
 
     vec3 radiance = bodyRadiance(b, vInst - pp.instanceBase, m, dims, ro, rl, axis, tHit, cell, mat, vSky,
                                  pc.pos.xyz / VOXEL_M + rd * tHit);

@@ -328,6 +328,7 @@ impl HeadlessRenderer {
             }
         })?;
         let parity = recorded?;
+        self.bodies.mesh_frame_submitted(parity);
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
     }
 
@@ -391,6 +392,7 @@ impl HeadlessRenderer {
             }
         })?;
         let parity = recorded?;
+        self.bodies.mesh_frame_submitted(parity);
         Ok(self.inner.read_times(gpu, parity, true)?.unwrap_or_default())
     }
 

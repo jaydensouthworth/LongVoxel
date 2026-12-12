@@ -28,6 +28,41 @@ bool meshFace(vec3 origin, vec3 dir, vec3 a, vec3 b, vec3 c, inout float t,
 }
 
 bool meshTrace(vec3 origin, vec3 dir, inout float distanceM, bool anyHit, out MeshHit hit) {
+    if (pp.meshCount == 0u || distanceM <= 0.00025) return false;
+#ifdef MESH_HARDWARE
+    // A single identity instance references every posed actor in this
+    // frame, one geometry per record. The portable tree starts immediately
+    // after this header when the frame doesn't fit the build budget.
+    uvec4 header = meshTable[2u * (pp.meshBase - 1u)];
+    if (header.w != 0u) {
+        rayQueryEXT q;
+        uint flags = gl_RayFlagsOpaqueEXT | (anyHit ? gl_RayFlagsTerminateOnFirstHitEXT : 0u);
+        rayQueryInitializeEXT(q, accelerationStructureEXT(header.xy), flags, 255u,
+                              origin, 0.00025, dir, distanceM);
+        while (rayQueryProceedEXT(q)) {}
+        if (rayQueryGetIntersectionTypeEXT(q, true) != gl_RayQueryCommittedIntersectionTriangleEXT)
+            return false;
+        float t = rayQueryGetIntersectionTEXT(q, true);
+        if (t >= distanceM) return false;
+        if (anyHit) return true;
+        distanceM = t;
+        uint pos = 2u * (header.z + uint(rayQueryGetIntersectionGeometryIndexEXT(q, true)));
+        uvec4 src = meshTable[pos];
+        uint verts = meshTable[pos+1u].x;
+        uint k = uint(rayQueryGetIntersectionPrimitiveIndexEXT(q, true));
+        uvec3 idx = meshTriangle(src.y + k * 3u);
+        vec3 a = uintBitsToFloat(posed[verts + idx.x].xyz);
+        vec3 b = uintBitsToFloat(posed[verts + idx.y].xyz);
+        vec3 c = uintBitsToFloat(posed[verts + idx.z].xyz);
+        vec2 uv = rayQueryGetIntersectionBarycentricsEXT(q, true);
+        uvec3 base = src.x + idx * 12u;
+        vec3 n = cross(b - a, c - a);
+        hit.normal = dot(n, dir) > 0. ? -n : n;
+        hit.colour = meshTriple(base.x+3u) * (1. - uv.x - uv.y)
+                   + meshTriple(base.y+3u) * uv.x + meshTriple(base.z+3u) * uv.y;
+        return true;
+    }
+#endif
     vec3 inv = 1. / nonzero(dir);
     bool found = false;
     for (uint i = 0u; i < pp.meshCount;) {

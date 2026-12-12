@@ -17,6 +17,9 @@ pub struct Gpu {
     /// (VK_KHR_fragment_shading_rate, by pipeline and by primitive, with
     /// a fragment shader that writes its own depth): see `bodies.rs`.
     pub coarse_shading: bool,
+    /// Optional inline triangle queries. Voxel traversal uses the same
+    /// compute shaders on every adapter.
+    pub(crate) triangle_queries: Option<ash::khr::acceleration_structure::Device>,
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
@@ -122,27 +125,32 @@ impl Gpu {
             if need_surface_ext {
                 dev_exts.push(ash::khr::swapchain::NAME.as_ptr());
             }
-            // (how much memory there is to be had: see `memory_available`)
-            let has_budget = instance
-                .enumerate_device_extension_properties(pdev)
-                .map(|exts| {
-                    exts.iter().any(|e| {
-                        CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::memory_budget::NAME
-                    })
-                })
-                .unwrap_or(false);
+            let available = instance.enumerate_device_extension_properties(pdev)?;
+            let supports = |name: &CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
+            let has_budget = supports(ash::ext::memory_budget::NAME);
             if has_budget {
                 dev_exts.push(ash::ext::memory_budget::NAME.as_ptr());
             }
+            let query_exts = [ash::khr::deferred_host_operations::NAME,
+                ash::khr::acceleration_structure::NAME, ash::khr::ray_query::NAME];
+            let mut accel_on = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default()
+                .acceleration_structure(true);
+            let mut query_on = vk::PhysicalDeviceRayQueryFeaturesKHR::default().ray_query(true);
+            let mut query_supported = false;
+            if std::env::var_os("LV_NO_MESH_RT").is_none() && query_exts.iter().all(|name| supports(name)) {
+                let mut accel = vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default();
+                let mut query = vk::PhysicalDeviceRayQueryFeaturesKHR::default();
+                let mut features = vk::PhysicalDeviceFeatures2::default().push_next(&mut accel).push_next(&mut query);
+                instance.get_physical_device_features2(pdev, &mut features);
+                query_supported = query.ray_query == vk::TRUE && accel.acceleration_structure == vk::TRUE
+                    && instance.get_physical_device_format_properties(pdev, vk::Format::R32G32B32_SFLOAT)
+                        .buffer_features.contains(vk::FormatFeatureFlags::ACCELERATION_STRUCTURE_VERTEX_BUFFER_KHR);
+                if query_supported {
+                    dev_exts.extend(query_exts.map(|name| name.as_ptr()));
+                }
+            }
             // (shading a primitive more coarsely than a fragment a pixel)
-            let has_rate_ext = instance
-                .enumerate_device_extension_properties(pdev)
-                .map(|exts| {
-                    exts.iter().any(|e| {
-                        CStr::from_ptr(e.extension_name.as_ptr()) == ash::khr::fragment_shading_rate::NAME
-                    })
-                })
-                .unwrap_or(false);
+            let has_rate_ext = supports(ash::khr::fragment_shading_rate::NAME);
             let mut rate_feats = vk::PhysicalDeviceFragmentShadingRateFeaturesKHR::default();
             let mut rate_props = vk::PhysicalDeviceFragmentShadingRatePropertiesKHR::default();
             if has_rate_ext {
@@ -197,6 +205,9 @@ impl Gpu {
             if coarse_shading {
                 device_info = device_info.push_next(&mut rate_on);
             }
+            if query_supported {
+                device_info = device_info.push_next(&mut accel_on).push_next(&mut query_on);
+            }
             let device = instance.create_device(pdev, &device_info, None)?;
             let queue = device.get_device_queue(qfi, 0);
 
@@ -219,6 +230,7 @@ impl Gpu {
             Ok(Self {
                 pipelines: pipeline_cache::Cache::new(&device, &props),
                 has_budget,
+                triangle_queries: query_supported.then(|| ash::khr::acceleration_structure::Device::new(&instance, &device)),
                 coarse_shading,
                 entry,
                 instance,

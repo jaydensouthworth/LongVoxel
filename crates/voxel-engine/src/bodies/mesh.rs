@@ -41,6 +41,7 @@ struct Range {
 // change leaves the previous set intact. Only the sun map is format-free.
 struct Surfaces {
     character: LightingPipelines,
+    early: LightingPipelines,
     voxels: LightingPipelines,
     ground: vk::Pipeline,
 }
@@ -70,8 +71,20 @@ impl Surfaces {
                 return Err(e);
             }
         };
+        let early = match lit(Program::MeshEarly) {
+            Ok(p) => p,
+            Err(e) => {
+                character.destroy(&gpu.device);
+                voxels.destroy(&gpu.device);
+                unsafe {
+                    gpu.device.destroy_pipeline(ground, None);
+                }
+                return Err(e);
+            }
+        };
         Ok(Self {
             character,
+            early,
             voxels,
             ground,
         })
@@ -79,6 +92,7 @@ impl Surfaces {
 
     fn destroy(self, d: &ash::Device) {
         self.character.destroy(d);
+        self.early.destroy(d);
         self.voxels.destroy(d);
         unsafe {
             d.destroy_pipeline(self.ground, None);
@@ -159,6 +173,7 @@ impl MeshDraw {
             end,
             vk::BufferUsageFlags::VERTEX_BUFFER
                 | vk::BufferUsageFlags::INDEX_BUFFER
+                | rays::input_usage(gpu)
                 | vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
@@ -211,7 +226,13 @@ impl MeshDraw {
                 return Err(e);
             }
         };
-        let rays = match rays::Rays::new(gpu, bodies.layout, &ranges, capacity) {
+        let rays = match rays::Rays::new(
+            gpu,
+            bodies.layout,
+            &ranges,
+            capacity,
+            geometry.device_address,
+        ) {
             Ok(rays) => rays,
             Err(e) => {
                 sun.destroy(gpu);
@@ -344,6 +365,7 @@ impl MeshDraw {
         bodies: &BodyRenderer,
         parity: usize,
         pass: [f32; 4],
+        keep_depth: bool,
     ) {
         let mut push = self.push(parity, pass);
         push[7] = bodies.bounds_count[parity];
@@ -355,7 +377,12 @@ impl MeshDraw {
             cb,
             bodies.layout,
             parity,
-            self.pipeline.character.get(bodies.point_lights[parity]),
+            if keep_depth {
+                &self.pipeline.character
+            } else {
+                &self.pipeline.early
+            }
+            .get(bodies.point_lights[parity]),
             push,
         );
     }
@@ -480,5 +507,14 @@ impl BodyRenderer {
         self.meshes
             .as_ref()
             .is_some_and(|mesh| !mesh.batches[parity].is_empty())
+    }
+
+    /// Call after successfully submitting this slot's frame to the render
+    /// queue, before recording the next frame. Omitting this safely disables
+    /// reuse of the previous frame's triangle acceleration structure.
+    pub fn mesh_frame_submitted(&mut self, parity: usize) {
+        if let Some(mesh) = &mut self.meshes {
+            mesh.rays.submitted(parity);
+        }
     }
 }

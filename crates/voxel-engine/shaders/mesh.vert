@@ -27,7 +27,7 @@ void main() {
     colour = albedo;
     vec3 v = vec3(dot(relative, pc.right.xyz), dot(relative, pc.up.xyz), dot(relative, pc.forward.xyz));
     vec2 proj = vec2(1.0 / (pc.params.x * pc.params.y), -1.0 / pc.params.x);
-    gl_Position = vec4(v.xy * proj, v.z - BODY_NEAR, v.z);
+    gl_Position = vec4(v.xy * proj, BODY_NEAR, v.z);
 
     // Sample the voxel world once per vertex. In the open above the
     // terrain there is nothing to block the sun or sky.

@@ -174,12 +174,12 @@ struct LightingPipelines([vk::Pipeline; 2]);
 impl LightingPipelines {
     fn new(
         device: &ash::Device,
-        mut create: impl FnMut(&vk::SpecializationInfo) -> Result<vk::Pipeline>,
+        mut create: impl FnMut(&vk::SpecializationInfo, bool) -> Result<vk::Pipeline>,
     ) -> Result<Self> {
         let entries = [vk::SpecializationMapEntry::default().constant_id(2).size(4)];
         let mut variant = |lit: u32| {
             let data = lit.to_ne_bytes();
-            create(&vk::SpecializationInfo::default().map_entries(&entries).data(&data))
+            create(&vk::SpecializationInfo::default().map_entries(&entries).data(&data), lit != 0)
         };
         let sun = variant(0)?;
         match variant(1) {
@@ -203,7 +203,7 @@ impl LightingPipelines {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Program { Voxels, MeshReceiver, Mesh, MeshSun, Ground }
+enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground }
 
 impl BodyRenderer {
     fn compute(gpu: &Gpu, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
@@ -221,18 +221,25 @@ impl BodyRenderer {
     }
 
     fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format, program: Program) -> Result<LightingPipelines> {
-        LightingPipelines::new(&gpu.device, |spec| Self::surface(gpu, layout, format, depth_format, program, Some(spec)))
+        LightingPipelines::new(&gpu.device, |spec, lamps| Self::surface(gpu, layout, format, depth_format, program, Some((spec, lamps))))
     }
 
     fn surface(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format,
-        program: Program, spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
+        program: Program, spec: Option<(&vk::SpecializationInfo, bool)>) -> Result<vk::Pipeline> {
         use crate::shaders;
         let d = &gpu.device;
         let depth_only = program == Program::MeshSun;
-        let triangles = matches!(program, Program::Mesh | Program::MeshSun);
+        let triangles = matches!(program, Program::Mesh | Program::MeshEarly | Program::MeshSun);
         let coarse = gpu.coarse_shading && matches!(program, Program::Voxels | Program::MeshReceiver);
         let voxel_vert = if coarse { shaders::BODY_VERT_COARSE } else { shaders::BODY_VERT };
+        // A ray-query module costs fragment time even when specialization
+        // removes its lamp loop. Sunlight uses the ordinary depth map.
+        let queries = gpu.triangle_queries.is_some() && spec.is_some_and(|(_, lamps)| lamps);
         let (vertex, fragment) = match program {
+            Program::Mesh if queries => (shaders::MESH_VERT, shaders::MESH_QUERY_FRAG),
+            Program::MeshEarly if queries => (shaders::MESH_VERT, shaders::MESH_QUERY_EARLY_FRAG),
+            Program::MeshEarly => (shaders::MESH_VERT, shaders::MESH_EARLY_FRAG),
+            Program::MeshReceiver if queries => (voxel_vert, shaders::BODY_QUERY_FRAG),
             Program::Mesh | Program::MeshSun => (shaders::MESH_VERT, shaders::MESH_FRAG),
             Program::Ground => (shaders::MESH_GROUND_VERT, shaders::MESH_GROUND_FRAG),
             Program::MeshReceiver => (voxel_vert, shaders::BODY_MESH_FRAG),
@@ -240,7 +247,7 @@ impl BodyRenderer {
         };
         gpu.surface_pipeline(vertex, fragment, |stages| unsafe {
             let mut stages = [stages[0], stages[1]];
-            if let Some(spec) = spec { stages[1] = stages[1].specialization_info(spec); }
+            if let Some((spec, _)) = spec { stages[1] = stages[1].specialization_info(spec); }
             let bindings = [vk::VertexInputBindingDescription::default()
                 .stride(size_of::<crate::mesh::Vertex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
             let attributes = mesh::attributes();
@@ -260,7 +267,7 @@ impl BodyRenderer {
             let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
                 .depth_write_enable(true)
-                .depth_compare_op(vk::CompareOp::LESS);
+                .depth_compare_op(if depth_only { vk::CompareOp::LESS } else { vk::CompareOp::GREATER });
             // (the image's fourth component is left as it is)
             let blend_att = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(
                 vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B,
@@ -411,7 +418,7 @@ impl BodyRenderer {
             )?;
             let pipeline = Self::draw_pipeline(gpu, layout, format, depth.format, Program::Voxels)?;
             let light_pipeline = Self::compute(gpu, layout, crate::shaders::BODY_LIGHT, None)?;
-            let reflected_shade = LightingPipelines::new(d, |spec| Self::compute(gpu, layout, crate::shaders::SHADE_BODIES, Some(spec)))?;
+            let reflected_shade = LightingPipelines::new(d, |spec, _| Self::compute(gpu, layout, crate::shaders::SHADE_BODIES, Some(spec)))?;
             Ok(Self {
                 format,
                 meshes: None,
@@ -786,7 +793,7 @@ impl BodyRenderer {
             }
             rays.record(d, cb, self.layout, parity);
         }
-        self.record_lit(d, cb, frame_set, parity, target, area, count)
+        self.record_lit(d, cb, frame_set, parity, target, area, count, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -799,6 +806,7 @@ impl BodyRenderer {
         target: vk::ImageView,
         area: vk::Rect2D,
         count: u32,
+        keep_depth: bool,
     ) -> bool {
         let fits = area.offset.x as u32 + area.extent.width <= self.depth.width
             && area.offset.y as u32 + area.extent.height <= self.depth.height;
@@ -850,8 +858,8 @@ impl BodyRenderer {
                 .load_op(vk::AttachmentLoadOp::CLEAR)
                 // (kept: the gases are laid over the frame as far as a
                 // body, where one is nearer than what the frame shows)
-                .store_op(vk::AttachmentStoreOp::STORE)
-                .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 1.0, stencil: 0 } });
+                .store_op(if keep_depth { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
+                .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
             let mesh = self.meshes.as_ref().filter(|_| self.has_meshes(parity));
             if let Some(draw) = mesh {
@@ -918,7 +926,7 @@ impl BodyRenderer {
                 d.cmd_draw(cb, 36, of, 0, first as u32);
             }
             if let Some(draw) = mesh {
-                draw.record(d, cb, self, parity, pass);
+                draw.record(d, cb, self, parity, pass, keep_depth);
             }
             d.cmd_end_rendering(cb);
         }

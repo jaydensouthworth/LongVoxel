@@ -1,5 +1,12 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
+#ifdef MESH_HARDWARE_EARLY
+#define MESH_EARLY
+#define MESH_HARDWARE
+#endif
+#ifdef MESH_HARDWARE
+#extension GL_EXT_ray_query : require
+#endif
 #include "frame.glsl"
 #include "atmo.glsl"
 #include "svo.glsl"
@@ -13,6 +20,12 @@
 #define MESH_RECEIVER
 #include "mesh_sun.glsl"
 
+#ifdef MESH_EARLY
+// The mesh is last, and this depth attachment has no later readers.
+// A triangle behind the terrain can still write depth on discard.
+// Every fragment it rejects is farther behind that same terrain.
+layout(early_fragment_tests) in;
+#endif
 layout(binding = 5, r32f) uniform readonly image2D tOut;
 layout(constant_id = 2) const bool meshPointLights = true;
 layout(location = 0) in vec3 relative;

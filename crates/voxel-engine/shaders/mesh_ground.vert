@@ -29,5 +29,6 @@ void main() {
     }
     vec3 p = pp.volume.xyz + basis * local;
     vec2 v = vec2(dot(p, pc.right.xyz), -dot(p, pc.up.xyz));
-    gl_Position = vec4(v / (pc.params.x * vec2(pc.params.y, 1.)), 0., dot(p, pc.forward.xyz));
+    float forward = dot(p, pc.forward.xyz);
+    gl_Position = vec4(v / (pc.params.x * vec2(pc.params.y, 1.)), forward, forward);
 }

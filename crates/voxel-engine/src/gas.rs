@@ -860,9 +860,10 @@ impl OverFrame<'_> {
         area: vk::Rect2D,
         mark: &dyn Fn(u32),
     ) {
-        let drawn = self.bodies.record_lit(d, cb, frame_set, parity, target, area, self.body_count);
+        let keep_depth = self.gas.any(parity);
+        let drawn = self.bodies.record_lit(d, cb, frame_set, parity, target, area, self.body_count, keep_depth);
         mark(1);
-        if self.gas.any(parity) {
+        if keep_depth {
             self.bodies.depth_to_read(d, cb, drawn);
             self.gas.record_over(d, cb, frame_set, parity, target, area, drawn);
         }

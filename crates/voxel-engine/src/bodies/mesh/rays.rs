@@ -1,9 +1,11 @@
 //! Camera-relative triangle queries for water rays and finite light segments.
 //! A small CPU tree bounds the actors. The GPU skins and refits their
-//! triangle trees before shading. No readback or hardware ray extension.
+//! triangle trees before shading. Inline hardware queries are optional.
 use super::*;
 use crate::bodies::bounds::Bounds;
 use glam::{Vec3, Vec4};
+mod hardware;
+pub(super) use hardware::input_usage;
 
 const GROUP: u32 = 128;
 const LEAF: u32 = 8;
@@ -134,12 +136,14 @@ struct Job {
 
 #[derive(Default)]
 struct Slot {
+    plan: hardware::Plan,
     jobs: Vec<Job>,
     count: u32,
     bounds: Option<([f32; 3], [f32; 3])>,
 }
 
 pub(in crate::bodies) struct Rays {
+    hardware: Option<hardware::Hardware>,
     pub(super) top: Buffer,
     pub(super) scratch: Buffer,
     refit: vk::Pipeline,
@@ -157,6 +161,7 @@ impl Rays {
         layout: vk::PipelineLayout,
         ranges: &[Range],
         capacity: usize,
+        indices: u64,
     ) -> Result<Self> {
         let limit = u64::from(gpu.props.limits.max_storage_buffer_range);
         let table_size = (capacity * 2 * 3 * RECORD) as u64;
@@ -183,19 +188,28 @@ impl Rays {
             usage,
             MemoryLocation::CpuToGpu,
         )?;
-        let scratch =
-            match gpu.create_buffer("mesh-ray-refit", room, usage, MemoryLocation::GpuOnly) {
-                Ok(s) => s,
-                Err(e) => {
-                    gpu.destroy_buffer(top);
-                    return Err(e);
-                }
-            };
+        let scratch = match gpu.create_buffer(
+            "mesh-ray-refit",
+            room,
+            usage | input_usage(gpu),
+            MemoryLocation::GpuOnly,
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                gpu.destroy_buffer(top);
+                return Err(e);
+            }
+        };
         let stages = (|| {
             let d = &gpu.device;
             let refit = BodyRenderer::compute(gpu, layout, crate::shaders::MESH_REFIT, None)?;
-            match LightingPipelines::new(d, |spec| {
-                BodyRenderer::compute(gpu, layout, crate::shaders::SHADE_MESHES, Some(spec))
+            let code = if gpu.triangle_queries.is_some() {
+                crate::shaders::SHADE_QUERY
+            } else {
+                crate::shaders::SHADE_MESHES
+            };
+            match LightingPipelines::new(d, |spec, _| {
+                BodyRenderer::compute(gpu, layout, code, Some(spec))
             }) {
                 Ok(shade) => Ok((refit, shade)),
                 Err(e) => {
@@ -212,7 +226,15 @@ impl Rays {
                 return Err(e);
             }
         };
+        let hardware = if gpu.triangle_queries.is_some() {
+            hardware::Hardware::new(gpu, ranges, capacity, scratch.device_address, indices)
+                .map_err(|e| log::warn!("using software mesh queries: {e:#}"))
+                .ok()
+        } else {
+            None
+        };
         Ok(Self {
+            hardware,
             top,
             scratch,
             refit,
@@ -226,6 +248,9 @@ impl Rays {
     }
 
     pub(super) fn destroy(self, gpu: &mut Gpu) {
+        if let Some(hw) = self.hardware {
+            hw.destroy(gpu);
+        }
         unsafe { gpu.device.destroy_pipeline(self.refit, None) };
         self.shade.destroy(&gpu.device);
         gpu.destroy_buffer(self.scratch);
@@ -233,6 +258,9 @@ impl Rays {
     }
 
     pub(super) fn upload(&mut self, parity: usize, frame: &Frame, ranges: &[Range]) -> Result<()> {
+        if let Some(hw) = &mut self.hardware {
+            hw.reuse(parity);
+        }
         let base = (parity * 3 * self.capacity) as u32;
         let actors = base + 2 * self.capacity as u32;
         let slot = &mut self.slots[parity];
@@ -253,7 +281,11 @@ impl Rays {
             // The remaining instances still participate when the temporary
             // tree buffer fills. They use their original triangles directly.
             let fitting = ((self.scratch.size / 16) as u32 - pos) / shape.stride;
-            let posed = batch.count.min(fitting);
+            let posed = if (1u32 << shape.level).div_ceil(GROUP) <= 65535 {
+                batch.count.min(fitting)
+            } else {
+                0
+            };
             let mut begin = 0u32;
             while begin < posed {
                 let actors = (posed - begin).min(65535);
@@ -296,33 +328,63 @@ impl Rays {
                 }
             }
         }
-        let nodes = self.tree.build_actors(self.boxes.iter().copied());
-        if let Some(root) = nodes.first() {
+        let header = self
+            .hardware
+            .as_ref()
+            .map_or([0; 4], |hw| hw.plan(slot, &self.records, actors));
+        if !self.boxes.is_empty() {
+            // A binary tree of n actors uses 2n-1 nodes. The one spare
+            // record holds the query address and actor offset for this slot.
             write(
                 &mut self.top,
                 base as usize * RECORD,
-                bytemuck::cast_slice(nodes),
+                bytemuck::bytes_of(&header),
             )?;
             write(
                 &mut self.top,
                 actors as usize * RECORD,
                 bytemuck::cast_slice(&self.records),
             )?;
-            slot.bounds = Some((root.lo, root.hi));
-            slot.count = nodes.len() as u32;
+            if slot.plan.active {
+                // Hardware traversal only needs the aggregate for the lamp
+                // broad phase. Skip sorting and uploading a second hierarchy.
+                let mut lo = Vec3::splat(f32::INFINITY);
+                let mut hi = -lo;
+                for &(a, b, _) in &self.boxes {
+                    lo = lo.min(a);
+                    hi = hi.max(b);
+                }
+                slot.bounds = Some((lo.into(), hi.into()));
+                slot.count = self.boxes.len() as u32;
+            } else {
+                let nodes = self.tree.build_actors(self.boxes.iter().copied());
+                write(
+                    &mut self.top,
+                    (base as usize + 1) * RECORD,
+                    bytemuck::cast_slice(nodes),
+                )?;
+                slot.bounds = Some((nodes[0].lo, nodes[0].hi));
+                slot.count = nodes.len() as u32;
+            }
         }
         Ok(())
     }
 
     pub(in crate::bodies) fn params(&self, parity: usize) -> [u32; 2] {
         [
-            (parity * 3 * self.capacity) as u32,
+            (parity * 3 * self.capacity) as u32 + 1,
             self.slots[parity].count,
         ]
     }
 
     pub(in crate::bodies) fn bounds(&self, parity: usize) -> Option<([f32; 3], [f32; 3])> {
         self.slots[parity].bounds
+    }
+
+    pub(super) fn submitted(&mut self, parity: usize) {
+        if let (Some(hw), Some(slot)) = (&mut self.hardware, self.slots.get(parity)) {
+            hw.confirm(parity, &slot.plan);
+        }
     }
 
     /// The scratch buffer never crosses queues. Finish the preceding
@@ -354,11 +416,21 @@ impl Rays {
                     &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&barrier)),
                 );
             };
-            sync(readers, read | write, compute, write);
+            let build = if self.hardware.is_some() {
+                vk::PipelineStageFlags2::ACCELERATION_STRUCTURE_BUILD_KHR
+            } else {
+                vk::PipelineStageFlags2::empty()
+            };
+            sync(readers | build, read | write, compute, write);
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.refit);
             let last = jobs.iter().map(|j| j.push[8] / 8).max().unwrap();
             for pass in std::iter::once(0).chain((0..=last).map(|i| 1 + i * 8)) {
                 if pass > 0 {
+                    let plan = &self.slots[parity].plan;
+                    if plan.active {
+                        self.hardware.as_ref().unwrap().record(d, cb, parity, plan);
+                        break;
+                    }
                     sync(compute, write, compute, read | write);
                 }
                 for job in jobs {

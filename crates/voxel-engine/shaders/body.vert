@@ -93,7 +93,7 @@ void main() {
     vec3 boxM = dims * VOXEL_M;
     bool within = all(greaterThan(eyeL, vec3(-0.3))) && all(lessThan(eyeL, boxM + 0.3));
     bool back = pp.mode == 1u || within;
-    gl_Position = vec4(v.xy * proj, back ? 0.0 : v.z - BODY_NEAR, v.z);
+    gl_Position = vec4(v.xy * proj, back ? v.z : BODY_NEAR, v.z);
     // (no sun, or nothing to fall on: no shadow)
     if (pp.mode == 1u && (pc.sun.y <= 0.02 || none)) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
 #ifdef COARSE

@@ -3,6 +3,10 @@
 // cache -> lit, fogged, tonemapped colour.
 
 #extension GL_GOOGLE_include_directive : enable
+#ifdef MESH_HARDWARE
+#extension GL_EXT_ray_query : require
+#define MESH_RAYS
+#endif
 #ifdef MESH_RAYS
 #define BODY_REFLECTIONS
 #endif

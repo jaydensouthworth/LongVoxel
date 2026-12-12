@@ -69,6 +69,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("trace.comp", "trace_sway.comp.spv", "SWAY_PASS"),
         ("shade.comp", "shade_bodies.comp.spv", "BODY_REFLECTIONS"),
         ("shade.comp", "shade_meshes.comp.spv", "MESH_RAYS"),
+        ("shade.comp", "shade_query.comp.spv", "MESH_HARDWARE"),
+        ("body.frag", "body_query.frag.spv", "MESH_HARDWARE"),
+        ("mesh.frag", "mesh_query.frag.spv", "MESH_HARDWARE"),
+        ("mesh.frag", "mesh_early.frag.spv", "MESH_EARLY"),
+        ("mesh.frag", "mesh_query_early.frag.spv", "MESH_HARDWARE_EARLY"),
         (
             "resolve.comp",
             "resolve_bodies.comp.spv",

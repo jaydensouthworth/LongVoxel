@@ -1209,7 +1209,7 @@ impl App {
         renderer.set_gases(gases);
         let sheets = self.swap.as_mut().unwrap().sheet.prepare(gas_parity, eye, &live.sheets, self.cfg.sheet_liquid);
         renderer.set_sheets(sheets);
-        let swap = self.swap.as_ref().unwrap();
+        let swap = self.swap.as_mut().unwrap();
         let frame_no = self.frame_idx;
 
         let t_prepared = Instant::now();
@@ -1622,6 +1622,7 @@ impl App {
                     .signal_semaphore_infos(signal.as_slice())],
                 fence,
             )?;
+            swap.bodies.mesh_frame_submitted(parity);
             self.last_submit = Instant::now();
             self.frames[slot].timings = Some((frame_no, parity));
             if let Some(t) = self.gpu_times.last() {

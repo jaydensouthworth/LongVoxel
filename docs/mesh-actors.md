@@ -70,6 +70,10 @@ data, two million expanded vertices and six million triangle indices.
 3. Submit `poses.frame()` every frame. The headless path consumes the
    frame once. Use `set_mesh_frame` again for a stationary pose. In a
    window use `upload_meshes` after that frame slot's fence has completed.
+   When driving Vulkan directly, call `mesh_frame_submitted(parity)`
+   immediately after a successful submission on the render queue and
+   before recording another frame. Skip that call if recording or
+   submission fails. Without confirmation the next build starts fresh.
 4. Use the same poses for bounds and `Meshes::pick`. The hit reports the
    entity, triangle, distance and normal. Re-evaluate poses after an edit.
    `try_sync_with_capacity` reuses existing geometry when the asset set
@@ -82,6 +86,14 @@ characters themselves. Nearby voxel bodies can block sun and point
 lights reaching a character. A world-aligned cube extending 48 m from
 the eye on each axis bounds the actors used to size the projection.
 Widely spaced characters share the available shadow resolution.
+
+Mesh and voxel actors share a floating-point depth buffer. It stores
+the near distance divided by forward distance, preserving precision for
+closely spaced surfaces far from the camera. When the mesh draw ends
+the pass and there are no later depth readers, early depth tests skip
+lighting hidden fragments. A gas overlay needs the final visible depth,
+so those frames use late tests to keep discarded fragments out of the
+buffer.
 
 Water reflections use the current joint palette. The closest character
 or voxel body can appear in the water if the terrain leaves the path
@@ -96,6 +108,17 @@ a single larger mesh within the device limit. A character that does
 not fit uses direct intersections against the same skinned triangles.
 This keeps the image complete, but large crowds under lamps or reflected
 in water can exceed a 4 ms frame.
+
+Devices with Vulkan inline ray queries can traverse those same triangles
+in hardware. Each actor contributes one geometry to a bottom-level
+acceleration structure. A single identity instance keeps positions
+relative to the camera. Changing joint poses updates the structure in
+place. Changing the ordered list of meshes rebuilds it. The renderer
+checks the requested build and scratch sizes against the device limits
+and a shared 192 MiB allowance. If a device reports a memory budget, the
+allowance is also capped at one eighth of its remaining memory. The
+portable renderer handles frames that exceed either limit. Set
+`LV_NO_MESH_RT=1` to use the portable path for comparison.
 
 The mesh is a visual and picking component. Use gameplay collision
 shapes separately. Textured materials and clip blending remain open. For voxel
@@ -118,3 +141,19 @@ sites use the same relative camera at opposite signed coordinates
 The pool test checks motion, removal, voxel occlusion and the same
 pose after filling the temporary buffer. The point-light test moves a
 caster beside and behind the light for all three receiver types.
+Two cards one voxel apart must show the nearer colour in both draw
+orders at 64 m, 4,096 m and 200 km. The test puts the camera above the
+atmosphere so that scattering cannot hide an error. It also places
+gas between two nearby cards and checks which one it obscures.
+
+For repeatable crowd measurements run the following from the project
+root with a release build. Use a new directory for each run.
+
+```sh
+python3 tools/measure/mesh_crowd.py /tmp/courier-perf --counts 1 64 256
+```
+
+The script saves scenes, frame images, launch logs and GPU timestamps.
+It reports the median and p99 after 32 warmup frames. Use the
+[native fullscreen flight](../tools/measure/native-full-rate.md)
+for end-to-end frame intervals.

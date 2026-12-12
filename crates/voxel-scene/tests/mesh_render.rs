@@ -418,3 +418,182 @@ fn a_mesh_between_a_lamp_and_terrain_body_or_mesh_casts_a_finite_shadow() -> Res
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn surfaces_one_voxel_apart_keep_their_depth_order_out_to_two_hundred_km() -> Result<()> {
+    use glam::Affine3A;
+    use voxel_engine::mesh::{Batch, Geometry, Joint, Vertex};
+    let mut gpu = Gpu::new(false)?;
+    // Test above the atmosphere. Rayleigh scattering otherwise makes
+    // distant red and blue indistinguishable even with haze turned off.
+    let eye = DVec3::new(-2_000_000., 128_000., 2_000_000.);
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/scenes/courier/courier.scene.ron");
+    let scene = Scene::read(
+        &path,
+        &Registry::core(),
+        &Overrides {
+            anchor: Some(eye.to_array()),
+            ..Default::default()
+        },
+    )?;
+    let mut r = HeadlessRenderer::new(&mut gpu, 257, 151)?;
+    let terrain = world(&scene, &mut gpu, &mut r)?;
+    let mut env = scene.env();
+    env.sun_dir = Vec3::new(-1., 1., 0.).normalize();
+    env.haze = 0.;
+    r.inner.set_environment(env);
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    let card = |albedo| Geometry {
+        vertices: [[0., -1., -1.], [0., 1., -1.], [0., 1., 1.], [0., -1., 1.]]
+            .into_iter()
+            .map(|position| Vertex {
+                position,
+                albedo,
+                joints: [0; 4],
+                weights: [1., 0., 0., 0.],
+            })
+            .collect(),
+        indices: vec![0, 1, 2, 0, 2, 3],
+        joints: 1,
+    };
+    r.set_meshes(&mut gpu, &[&card([1., 0., 0.]), &card([0., 0., 1.])], 2)?;
+    let setup = FrameSetup {
+        camera: Camera {
+            pos: eye,
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 50f32.to_radians(),
+        },
+        lod_bias: 1.,
+        debug: 0.,
+        beam: false,
+        checkerboard: false,
+        quarter: false,
+        eighth: false,
+        sixteenth: false,
+        temporal_start: true,
+        eye_submerged: false,
+        clearance_vox: 12.,
+        time_s: 0.,
+    };
+    let mut comparisons = Vec::new();
+    let center = |rgba: &[u8]| {
+        let mut tile = Vec::new();
+        for y in 66..85 {
+            tile.extend_from_slice(&rgba[4 * (y * 257 + 119)..4 * (y * 257 + 138)]);
+        }
+        tile
+    };
+    for distance in [64., 4096., 200_000.] {
+        // The distant walls subtend the same angle. Their separation
+        // along the view axis is always one 6.25 cm voxel.
+        let mut frame = Frame {
+            joints: [distance, distance + 0.0625]
+                .map(|x| {
+                    Joint::from(Affine3A::from_scale_rotation_translation(
+                        Vec3::splat(distance * 0.18),
+                        Quat::IDENTITY,
+                        Vec3::new(x, 0., 0.),
+                    ))
+                })
+                .to_vec(),
+            batches: vec![],
+            shadow: None,
+        };
+        let mut pixels = Vec::new();
+        for (i, order) in [vec![0], vec![1], vec![1, 0], vec![0, 1]]
+            .into_iter()
+            .enumerate()
+        {
+            frame.batches = order
+                .into_iter()
+                .map(|mesh| Batch {
+                    mesh,
+                    first_joint: mesh as u32,
+                    count: 1,
+                })
+                .collect();
+            let rgba = snap(
+                &mut r,
+                &gpu,
+                &setup,
+                Some(&frame),
+                &format!("depth-{distance}-{i}"),
+            )?;
+            pixels.push(center(&rgba));
+        }
+        let counts = [1, 2, 3].map(|i| difference(&pixels[0], &pixels[i]));
+        eprintln!("depth {distance} m, front vs back and both draw orders {counts:?}");
+        comparisons.push((distance, counts));
+    }
+
+    // Exercise the late depth test and its consumer. Put dense gas
+    // between 4 and 7 m. It must veil only the more distant card.
+    use voxel_engine::gas::{GasPuff, GAS_GRID};
+    let [nx, ny, nz] = GAS_GRID.map(|n| n as usize);
+    let mut cells = vec![0; 4 * nx * ny * nz];
+    let mut tints = cells.clone();
+    for (row, colours) in cells.chunks_mut(nx * 4).zip(tints.chunks_mut(nx * 4)) {
+        row[32 * 4..38 * 4].fill(255);
+        for tint in colours.chunks_exact_mut(4) {
+            tint.copy_from_slice(&[16, 255, 16, 255]);
+        }
+    }
+    let puff = GasPuff {
+        id: 0,
+        version: 1,
+        origin_m: (eye - DVec3::new(12., 10., 12.)).to_array(),
+        cell_m: 0.5,
+        lo: [32, 0, 0],
+        hi: [38, GAS_GRID[1], GAS_GRID[2]],
+        full: 8.,
+        between: 1.,
+        clock_s: 0.,
+        drift: [0.; 3],
+        cells: cells.into(),
+        tints: tints.into(),
+    };
+    let mut veiled = Vec::new();
+    for distance in [2., 9.] {
+        let frame = Frame {
+            joints: vec![Joint::from(Affine3A::from_scale_rotation_translation(
+                Vec3::splat(distance * 0.18),
+                Quat::IDENTITY,
+                Vec3::new(distance, 0., 0.),
+            ))],
+            batches: vec![Batch {
+                mesh: 0,
+                first_joint: 0,
+                count: 1,
+            }],
+            shadow: None,
+        };
+        r.set_gases(Vec::new());
+        let dry = snap(
+            &mut r,
+            &gpu,
+            &setup,
+            Some(&frame),
+            &format!("dry-{distance}"),
+        )?;
+        r.set_gases(vec![puff.clone()]);
+        let gas = snap(
+            &mut r,
+            &gpu,
+            &setup,
+            Some(&frame),
+            &format!("gas-{distance}"),
+        )?;
+        veiled.push(difference(&center(&dry), &center(&gas)));
+    }
+    r.destroy(&mut gpu);
+    terrain.destroy(&mut gpu);
+    for (distance, counts) in comparisons {
+        assert_eq!(counts, [361, 0, 0], "incorrect occlusion at {distance} m");
+    }
+    eprintln!("card pixels veiled by gas [near, far] {veiled:?}");
+    assert_eq!(veiled, [0, 361]);
+    Ok(())
+}
