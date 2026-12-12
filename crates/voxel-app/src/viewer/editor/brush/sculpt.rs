@@ -71,6 +71,7 @@ impl Brush {
     }
 
     pub(super) fn choose_material(&mut self, name: &str) -> Result<()> {
+        self.region=None;
         self.material = self
             .materials
             .iter()
@@ -84,6 +85,7 @@ impl Brush {
     pub(in crate::viewer::editor) fn configure(&mut self, action: ToolAction) -> Result<()> {
         let cycle =
             |i: usize, n: usize, d: isize| (i as isize + d).rem_euclid(n.max(1) as isize) as usize;
+        if !matches!(action,ToolAction::Layer(_)){self.region=None;}
         self.sample = false;
         match action {
             ToolAction::Carve(carve) => self.carve = carve,

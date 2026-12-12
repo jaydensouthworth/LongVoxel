@@ -14,6 +14,7 @@ use voxel_scene::Change;
 use voxel_sim::runner::Snapshot;
 
 const SIZES: [i64; 4] = [1, 3, 7, 15];
+pub(super) mod region;
 mod sculpt;
 pub(super) use sculpt::{Form, ToolAction};
 const ADD: [u8; 3] = [106, 232, 205];
@@ -125,6 +126,7 @@ pub(super) struct Brush {
     carve: bool,
     form: Form,
     sample: bool,
+    pub(super) region:Option<Box<region::Region>>,
     hit: Option<VoxelHit<()>>,
     drag: Option<sculpt::Slab>,
     unit: f64,
@@ -158,6 +160,7 @@ impl Brush {
             carve: false,
             form: Form::Block,
             sample: false,
+            region:None,
             hit: None,
             drag: None,
             unit: scene.frame().voxel_m,
@@ -197,6 +200,7 @@ impl Brush {
         current.size = self.size;
         current.form = self.form;
         current.sample = self.sample;
+        current.region=self.region.take();
         *self = current;
         true
     }
@@ -210,9 +214,11 @@ impl Brush {
         self.ticket = None;
     }
     pub(super) fn bounds(&self) -> Option<Bounds> {
+        if self.region.is_some(){return self.mark_region().map(|s|s.bounds(self.unit));}
         self.stamp.map(|s| s.bounds(self.unit))
     }
     pub(super) fn color(&self) -> [u8; 3] {
+        if self.region.is_some(){return [255,196,96];}
         if self.carve {
             CARVE
         } else {
@@ -235,7 +241,7 @@ impl Brush {
         if self.drag.is_some() { return Ok(self.stamp); }
         if panel.holds(cursor)
             || self.layers.is_empty()
-            || (!self.carve && self.materials.is_empty())
+            || (!self.carve && self.region.is_none() && self.materials.is_empty())
         {
             self.invalidate();
             return Ok(None);
@@ -460,6 +466,7 @@ impl Editor {
         let Some(brush) = &mut self.brush else {
             return Ok(());
         };
+        let previous=brush.region_preview();
         let (Some(cursor), Some(picture)) = (self.cursor, &self.picture) else {
             brush.invalidate();
             return Ok(());
@@ -477,6 +484,7 @@ impl Editor {
             cursor,
             false,
         )?;
+        if previous!=brush.region_preview(){self.repaint_region();}
         Ok(())
     }
 
@@ -537,6 +545,9 @@ impl Editor {
         else {
             return Ok(Some(false));
         };
+        if brush.region.is_some(){
+            return self.region_op(scene,region::Op::Pick).map(Some);
+        }
         if brush.sample {
             let hit = brush.hit.unwrap();
             let id = scene.voxels()?.voxel(hit.voxel);

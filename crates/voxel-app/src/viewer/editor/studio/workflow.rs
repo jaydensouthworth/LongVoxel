@@ -2061,3 +2061,124 @@ fn layered_files_revert_only_selection_and_keep_undo_bound_to_original_file() ->
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn select_voxel_corners_rotate_cut_paste_export_and_cancel_on_a_stale_read() -> Result<()> {
+    use voxel_engine::edit::Shape;
+    use voxel_scene::Change;
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = std::env::temp_dir().join(format!("lv-region-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    p.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["waystation".into()].into(),
+            ..Default::default()
+        },
+    )?;
+    let file = Project::find(&dir)?.scene("waystation");
+    let open = || Scene::read(&file, &reg, &Overrides::default());
+    let mut s = open()?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    let size = vk::Extent2D {
+        width: 1760,
+        height: 1050,
+    };
+    e.layout_docks(size, 1.);
+    let view = e.viewport(1760, 1050, size);
+    let cam = Camera {
+        pos: [12.03125, 12., 14.03125].into(),
+        yaw: 0.,
+        pitch: -std::f32::consts::FRAC_PI_2,
+        fov_y: 60f32.to_radians(),
+    };
+    let middle = [
+        view.offset.x as f64 + view.extent.width as f64 * 0.5,
+        view.offset.y as f64 + view.extent.height as f64 * 0.5,
+    ];
+    let click = |e: &mut Editor, s: &mut Scene, point| -> Result<bool> {
+        e.move_pointer(point);
+        e.update_scale(1.);
+        e.brush_click(s, None, &cam, view)?
+            .context("region not active")
+    };
+    let finish = |e: &mut Editor, s: &mut Scene| -> Result<bool> {
+        let limit = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(out) = e.poll_region(s) {
+                let changed = out?;
+                if e.brush
+                    .as_ref()
+                    .and_then(|b| b.region.as_ref())
+                    .is_none_or(|r| !r.pending())
+                {
+                    return Ok(changed);
+                }
+            }
+            ensure!(Instant::now() < limit, "Region job didn't finish");
+            std::thread::yield_now();
+        }
+    };
+    send(&mut e, &mut s, KeyB, None, Mods::SHIFT)?;
+    assert!(!click(&mut e, &mut s, middle)?);
+    assert!(!click(&mut e, &mut s, [middle[0] + 112., middle[1] + 80.])?);
+    let mark = e
+        .brush
+        .as_ref()
+        .unwrap()
+        .region
+        .as_ref()
+        .unwrap()
+        .selected()
+        .unwrap();
+    assert_eq!((mark.0[1], mark.1[1]), (127, 127));
+    assert!(mark.1[0] > mark.0[0] && mark.1[2] > mark.0[2]);
+    keys(&mut e, &mut s, &[KeyY])?;
+    assert!(!finish(&mut e, &mut s)?);
+    assert!(!s.has_unsaved_changes());
+    let [w, h, d] = e.voxel_clipboard.as_ref().unwrap().size();
+    keys(&mut e, &mut s, &[KeyR])?;
+    assert_eq!(e.voxel_clipboard.as_ref().unwrap().size(), [d, h, w]);
+    assert!(click(&mut e, &mut s, middle)?);
+    let point = [192, 128, 224];
+    assert_eq!(s.voxels()?.voxel(point), s.material("pavers").unwrap());
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(s.voxels()?.voxel(point), 0);
+    ex(&mut e, &mut s, "cut 193 127 224 192 127 224")?;
+    let late = Change::Voxels {
+        layer: "edits".into(),
+        brush: Shape::Box {
+            lo: point,
+            hi: point,
+        },
+        material: "gold".into(),
+    };
+    let inverse = s.apply(late)?;
+    assert!(finish(&mut e, &mut s).is_err());
+    assert_eq!(s.voxels()?.voxel(point), s.material("gold").unwrap());
+    assert_ne!(s.voxels()?.voxel([192, 127, 224]), 0);
+    s.apply(inverse)?;
+    ex(&mut e, &mut s, "cut 193 127 224 192 127 224")?;
+    assert!(finish(&mut e, &mut s)?);
+    assert_eq!(s.voxels()?.voxel([192, 127, 224]), 0);
+    keys(&mut e, &mut s, &[KeyU, Escape])?;
+    assert!(!s.has_unsaved_changes());
+    ex(&mut e, &mut s, "paste 192 128 224")?;
+    assert_ne!(s.voxels()?.voxel(point), 0);
+    ex(&mut e, &mut s, "extract Tile")?;
+    assert!(finish(&mut e, &mut s)?);
+    assert_eq!(s.bake_model("Tile")?.grid().size, [2, 1, 1]);
+    assert_eq!(e.studio.state.focus, Focus::Assets);
+    send(&mut e, &mut s, KeyS, None, Mods::CONTROL)?;
+    let saved = open()?;
+    assert_eq!(
+        saved.bake_model("Tile")?.voxels(),
+        &[s.material("pavers").unwrap(); 2]
+    );
+    assert_ne!(saved.voxels()?.voxel(point), 0);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

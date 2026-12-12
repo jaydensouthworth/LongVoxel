@@ -317,6 +317,39 @@ and [the orbital example](../crates/voxel-app/src/content/sector.rs).
 inspector. Use `generator_pack` only for generator libraries. Shared game
 components and logic need `pack` so save compatibility tracks them.
 
+## Voxel regions and reusable models
+
+Press **Shift+B**, choose **Create → Select voxel region**, or press **t**
+in the brush. Click two opposite corners on voxel faces. The amber outline
+encloses both corners. For exact bounds press **i** or use
+`:region 409 128 473 422 175 486` to select part of the first pillar in
+Waystation. All coordinates are absolute fine voxel indices.
+
+| In the region tool | Action |
+|---|---|
+| **h l**, **[ ]**, **k j** | Move the box along X, Y or Z. Hold **Shift** to adjust the high corner. |
+| **y** or **d** | Copy or cut the selection. Cut writes air into the chosen edit layer and can be undone. Both start a live paste preview. |
+| **x**, **r**, **z** | Turn the copied grid 90 degrees around X, Y or Z. Each voxel stays intact. |
+| **h l**, **[ ]**, **k j** during paste | Offset the paste by one voxel. **Shift** moves by 16. |
+| **a** | Include air so that voids in the source carve the destination. Otherwise empty cells leave it alone. |
+| Click | Paste once and keep the preview active. Each paste takes one undo step. |
+| **m** or `:extract Plinth` | Write the selection or oriented clipboard to a new native model in Assets. **Enter** starts placement. |
+| **t**, **p**, **Esc** | Start a fresh selection, recall the clipboard or leave the tool. |
+
+`:yank` and `:cut` accept the same optional bounds as `:region`.
+`:paste 384 128 480` places the low corner exactly. `:paste!` includes
+air. The clipboard survives opening a different scene. Materials resolve
+by name, so a missing material stops the paste. The receiving scene sets
+voxel size. Selection includes generated interiors, static placements and
+authored edits. Characters, entity links and lights stay in their scene.
+Use prefab export to preserve a hierarchy.
+
+Selections allow up to 8,388,608 voxels and 4,096 per edge. A preview
+over 2,048 on any edge uses the bounding outline. Reading and writing
+assets run on workers. Leaving the tool cancels an unfinished operation.
+Export stores an immutable LVM. Undo removes its registration and leaves
+the file available for redo.
+
 ## Creating a material
 
 Press **Shift+M** or click **+ paint** in Assets. Give the material a

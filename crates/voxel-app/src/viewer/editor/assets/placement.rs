@@ -257,6 +257,9 @@ impl super::Editor {
         eye: DVec3,
     ) -> Option<voxel_engine::ghost::Instance<'_>> {
         use voxel_engine::ghost::{Volume, PREVIEW_LIMIT};
+        if let Some(b)=&self.brush{
+            return b.region_ghost(scene,eye);
+        }
         let p = self.palette.as_mut().filter(|p| p.placing())?;
         let at = p.preview?.at;
         let rev = scene.inspection_revision();

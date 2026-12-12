@@ -369,6 +369,7 @@ impl Editor {
                 | Action::Import
                 | Action::Reimport
                 | Action::Brush(_)
+                | Action::Region(_)
                 | Action::Material(_)
         ) {
             self.studio.state.timeline = None;
@@ -440,6 +441,7 @@ impl Editor {
                 self.focus_dock(f)
             }
             Action::SizePrompt => self.prompt(Prompt::Command, "brush ")?,
+            Action::Region(op) => return self.run_region(scene, op),
             Action::Brush(action) => {
                 if self.brush.is_none() {
                     self.toggle_brush(scene);
@@ -682,6 +684,9 @@ impl Editor {
                 return Ok(Request::Changed);
             }
             "duplicate" => Action::Duplicate,
+            "region" | "yank" | "cut" | "paste" | "paste!" | "extract" => {
+                return self.region_command(scene, head, arg)
+            }
             "brush" if arg.is_empty() => Action::Key(KeyCode::KeyB),
             "brush" => Action::Brush(ToolAction::Size(
                 arg.parse().context("Enter a brush size in voxels")?,
@@ -1073,6 +1078,14 @@ impl Editor {
         let shift = mods.shift_key();
         let plain = mods.is_empty();
         let handle = Some(Request::Handled);
+        if chord.is_none() {
+            if let Some(op) = self.region_key(key, mods) {
+                if repeat && !matches!(op, RegionOp::Adjust(..) | RegionOp::Translate(..)) {
+                    return Ok(handle);
+                }
+                return self.perform(scene, live, Action::Region(op)).map(Some);
+            }
+        }
         if let Some(action) = self.placement_key(key, mods) {
             if repeat && !matches!(key, PageUp | PageDown) {
                 return Ok(handle);

@@ -410,6 +410,17 @@ impl Editor {
                 m.prompt("Place prefab...", "", "prefab ");
                 m.action("Material...", "M", A::Material(material::Control::New));
                 m.action("Voxel brush", "b", A::Key(KeyCode::KeyB));
+                m.action(
+                    "Select voxel region",
+                    "B",
+                    A::Region(super::RegionOp::Select),
+                );
+                m.action(
+                    "Paste voxel region",
+                    ":paste",
+                    A::Region(super::RegionOp::Paste),
+                )
+                .enabled = self.voxel_clipboard.is_some();
             }
             Tab::View => {
                 m.action("Hierarchy", "^1", A::Focus(Focus::Tree));

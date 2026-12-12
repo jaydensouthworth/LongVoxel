@@ -86,7 +86,23 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, brush: &Brush) {
             tint,
         );
     }
-    ui.label(14., 176., w - 27., Bold, 15., "shape", BLUE);
+    ui.label(14., 176., w - 128., Bold, 15., "shape", BLUE);
+    let hot = ui.target(
+        w - 112.,
+        161.,
+        96.,
+        28.,
+        Action::Region(super::RegionOp::Select),
+    );
+    ui.label(
+        w - 108.,
+        176.,
+        94.,
+        Mono,
+        14.,
+        "region t",
+        if hot { WHITE } else { ACCENT },
+    );
     for (i, (name, kind)) in [
         ("box", Form::Block),
         ("ball", Form::Ball),

@@ -89,6 +89,7 @@ pub(super) struct Editor {
     graphics: Option<graphics::GraphicsMenu>,
     palette: Option<assets::Palette>,
     brush: Option<brush::Brush>,
+    voxel_clipboard: Option<voxel_scene::VoxelStamp>,
     brush_worker: Option<brush::worker::Worker>,
     browser: Option<hierarchy::Browser>,
     notice: Option<String>,

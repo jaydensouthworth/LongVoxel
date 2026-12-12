@@ -21,6 +21,7 @@ mod menu;
 mod motions;
 mod patrol;
 mod place;
+mod region;
 mod source;
 mod thumbnail;
 mod timeline;
@@ -30,7 +31,7 @@ mod workflow;
 mod world;
 
 use super::{
-    brush::{Form, ToolAction},
+    brush::{region::Op as RegionOp, Form, ToolAction},
     handles::Tool,
     text::Line as EditLine,
     Editor, Live, Rect,
@@ -86,6 +87,7 @@ enum Action {
     Prompt(Prompt),
     Clear(Prompt),
     Brush(ToolAction),
+    Region(RegionOp),
     Material(material::Control),
     Placement(place::Control),
     Patrol(patrol::Control),
@@ -279,6 +281,7 @@ impl Editor {
         next.toggle(true);
         next.was_locked = self.was_locked;
         next.cursor = self.cursor;
+        next.voxel_clipboard = self.voxel_clipboard.clone();
         next.studio.state.sizes = self.studio.state.sizes;
         next.studio.state.quality = self.studio.state.quality;
         next.mount(scene, Some(live))?;
@@ -523,6 +526,10 @@ impl Editor {
         Ok(())
     }
 
+    pub(in crate::viewer::editor) fn repaint_region(&mut self) {
+        self.studio.state.repaint |= INSPECTOR;
+    }
+
     pub(in crate::viewer::editor) fn repaint_import(&mut self) {
         self.studio.state.repaint |= (1 << 4) | STATUS;
     }
@@ -598,7 +605,11 @@ impl Editor {
                         material::draw(ui, state, draft);
                     } else if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none())
                     {
-                        brush::draw(ui, state, scene, b);
+                        if let Some(r) = &b.region {
+                            region::draw(ui, state, scene, b, r, self.voxel_clipboard.as_ref());
+                        } else {
+                            brush::draw(ui, state, scene, b);
+                        }
                     } else if let Some(p) = self
                         .palette
                         .as_ref()
