@@ -21,12 +21,18 @@ fn scene(name: &str) -> Result<Scene> {
 #[ignore = "uses the full procedural forest and 32,768 units"]
 fn forest_routes() -> Result<()> {
     for name in ["switchback", "ridgeline"] {
-        routes(name)?;
+        routes(name, 32_768, 45)?;
     }
     Ok(())
 }
 
-fn routes(name: &str) -> Result<()> {
+#[test]
+#[ignore = "exercises a complete 65,536 walker circuit through Alpine terrain"]
+fn forest_double() -> Result<()> {
+    routes("ridgeline64", 65_536, 135)
+}
+
+fn routes(name: &str, total: usize, seconds: usize) -> Result<()> {
     let scene = scene(name)?;
     let (mut voxels, _) = scene.character_world()?;
     let mut clashes = 0;
@@ -45,8 +51,8 @@ fn routes(name: &str) -> Result<()> {
     assert!((rig.center_y() - height * 0.5).abs() < 1e-5);
     eprintln!("posed envelope {height:.3} m");
     eprintln!("{stats:?} built in {:.3}s", start.elapsed().as_secs_f64());
-    assert_eq!(crowd.len(), 32768);
-    assert_eq!(stats.grounded, 32768);
+    assert_eq!(crowd.len(), total);
+    assert_eq!(stats.grounded, total);
     assert!(stats.diverted > 500);
     let mut occupied = HashSet::new();
     let mut low = f64::INFINITY;
@@ -82,7 +88,9 @@ fn routes(name: &str) -> Result<()> {
     let mut max_step = 0f64;
     let mut max_bias = 0f64;
     const DT: f64 = 1. / 60.;
-    for i in 1..=2700 {
+    let mut outbound = vec![false; total];
+    let mut returned = vec![false; total];
+    for i in 1..=seconds * 60 {
         camera.yaw = yaw + 0.045 * (i as f32 * 0.014).sin();
         let a = Instant::now();
         crowd.step(DT)?;
@@ -143,7 +151,7 @@ fn routes(name: &str) -> Result<()> {
                 // Independently probe the actual 6.25 cm physics voxels
                 // at a staggered instant along every walker's route. The
                 // broad outdoor grid must catch trees even near cell edges.
-                if k % 45 == i / 60 - 1 {
+                if k % seconds == i / 60 - 1 {
                     let [x, y, z] = (at * 16.).floor().as_i64vec3().to_array();
                     probes += 1;
                     if voxels.any_solid([x - 3, y + 7, z - 3], [x + 3, y + 27, z + 3]) {
@@ -159,6 +167,9 @@ fn routes(name: &str) -> Result<()> {
                         floating += 1;
                     }
                 }
+                let displacement = at.xz().distance(starts[k].xz());
+                outbound[k] |= displacement > 30.;
+                returned[k] |= outbound[k] && displacement < 8.;
                 if i == 600 && at.distance(starts[k]) <= 3. {
                     if stuck < 2 {
                         eprintln!(
@@ -195,7 +206,7 @@ fn routes(name: &str) -> Result<()> {
         .iter()
         .map(|(_, u)| u.guide())
         .collect::<Vec<_>>();
-    crowd.seek_patrol(2700, DT)?;
+    crowd.seek_patrol((seconds * 60) as u64, DT)?;
     let error = crowd
         .world()
         .read::<Unit>()
@@ -206,12 +217,19 @@ fn routes(name: &str) -> Result<()> {
     eprintln!("max guide replay displacement {error:.8} m");
     assert!(error < 1e-6);
     eprintln!("{probes} voxel probes, {clashes} intersections, {floating} unsupported");
-    eprintln!("{stuck} of 32768 moved less than 3 m by 10 s");
+    eprintln!("{stuck} of {total} moved less than 3 m by 10 s");
+    if seconds >= 135 {
+        // Even the company crossing the longest detour must make it
+        // back. Holding ranks stationary would make spacing trivial.
+        let completed = returned.iter().filter(|&&back| back).count();
+        eprintln!("{completed} walked out and returned near the start");
+        assert_eq!(completed, total);
+    }
     assert_eq!(stuck, 0);
-    assert_eq!(probes, 32768);
+    assert_eq!(probes, total);
     assert_eq!(clashes, 0);
     assert_eq!(floating, 0);
-    assert_eq!(min_submitted, 32768);
+    assert_eq!(min_submitted, total);
     assert_eq!(fast, 0);
     assert_eq!(clipped, 0);
     assert!(max_overlaps <= 16);

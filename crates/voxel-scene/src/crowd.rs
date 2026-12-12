@@ -53,6 +53,10 @@ pub struct Formation {
     /// voxel obstacles. Heights of patrol offsets then come from the map.
     #[serde(default)]
     pub grounded: bool,
+    /// Ground patrols with a shared name match pace to the slowest
+    /// planned circuit. Individual move orders use the full speed.
+    #[serde(default)]
+    pub march: Option<String>,
 }
 
 fn default_spacing() -> [f32; 2] {
@@ -284,6 +288,12 @@ impl Scene {
             if Some(&delta) != route.last() && (!route.is_empty() || delta != DVec3::ZERO) {
                 route.push(delta);
             }
+        }
+        if let Some(name) = &f.march {
+            ensure!(
+                !name.trim().is_empty() && f.grounded && f.speed_mps > 0. && !route.is_empty(),
+                "a march needs a name and a moving grounded patrol"
+            );
         }
         if !route.is_empty() && route.last() != Some(&DVec3::ZERO) {
             route.push(DVec3::ZERO);

@@ -6,8 +6,12 @@ use glam::{DVec2, DVec3, Vec2, Vec3Swizzles};
 
 // Horizontal space for a walking body in close ranks, in metres.
 const DISTANCE: f32 = 0.72;
-// Prioritise walkers falling behind their route at a choke point.
-const LAG: f32 = 2.5;
+// Start favouring the delayed walker after a two metre gap. Priority
+// increases by one every four metres. It is used as an inverse mass
+// during contact resolution, not as permission to skip a terrain test.
+const LAG: f32 = 2.;
+const PRIORITY_SPAN: f32 = 4.;
+const CATCH_UP_MPS: f64 = 3.95;
 const NONE: u32 = u32::MAX;
 
 #[derive(Default)]
@@ -16,9 +20,13 @@ pub(super) struct Neighbors {
     pitch: usize,
     heads: Vec<u32>,
     points: Vec<Point>,
+    pairs: Vec<(u32, u32)>,
     index: usize,
     search: super::PathSearch,
-    correction: Vec<DVec3>,
+    correction: Vec<usize>,
+    // A route search is pure for a pair of cells within this map. A foot
+    // crosses one cell every few dozen ticks. Cache its first turn only.
+    turns: Vec<[u32; 3]>,
 }
 
 struct Point {
@@ -26,8 +34,47 @@ struct Point {
     pos: Vec2,
     return_to: Vec2,
     priority: f32,
+    yield_factor: f32,
+    prior: Vec2,
+    limit: f32,
     next: u32,
     moving: bool,
+    edges: u8,
+}
+
+impl Point {
+    #[inline]
+    fn constrain(&mut self) {
+        // Keep successive pair corrections within a single step. These
+        // are local half-metre cell coordinates, with the two-metre
+        // border supplied by Neighbors::new. Bits follow walk::OFFSETS.
+        // apply() rechecks the complete segment in world coordinates.
+        let mut step = (self.pos - self.prior).clamp_length_max(self.limit);
+        if self.edges != u8::MAX {
+            let to = self.prior + step;
+            let x = ((to.x * 2.) as i32 - (self.prior.x * 2.) as i32).signum();
+            let z = ((to.y * 2.) as i32 - (self.prior.y * 2.) as i32).signum();
+            if x != 0 && self.edges & (if x > 0 { 2 } else { 1 }) == 0 {
+                step.x = 0.;
+            }
+            if z != 0 && self.edges & (if z > 0 { 8 } else { 4 }) == 0 {
+                step.y = 0.;
+            }
+            if x != 0
+                && z != 0
+                && step.x != 0.
+                && step.y != 0.
+                && self.edges & (16 << (i32::from(x > 0) + 2 * i32::from(z > 0))) == 0
+            {
+                if step.y.abs() > step.x.abs() {
+                    step.x = 0.;
+                } else {
+                    step.y = 0.;
+                }
+            }
+        }
+        self.pos = self.prior + step;
+    }
 }
 
 impl Neighbors {
@@ -47,11 +94,42 @@ impl Neighbors {
         self.index = 0;
     }
 
+    fn next_turn(&mut self, map: &WalkMap, from: DVec2, to: DVec2) -> Option<DVec2> {
+        let start = map.cell(from)?;
+        let goal = map.cell(to)?;
+        if self.turns.is_empty() {
+            self.turns
+                .resize(map.cells().next_power_of_two().min(16384), [NONE; 3]);
+        }
+        let hash =
+            (start as u32).wrapping_mul(0x9e37_79b9) ^ (goal as u32).wrapping_mul(0x85eb_ca6b);
+        let index = ((hash as u64 * self.turns.len() as u64) >> 32) as usize;
+        let entry = &mut self.turns[index];
+        if entry[0] != start as u32 || entry[1] != goal as u32 {
+            if !self
+                .search
+                .between(map, start, goal, &mut self.correction, true, &[])
+            {
+                return None;
+            }
+            *entry = [start as u32, goal as u32, *self.correction.first()? as u32];
+        }
+        let first = map.point(entry[2] as usize);
+        // The segment was validated from the centre of the start cell.
+        // Recheck from the actual feet, even on a cache hit.
+        Some(if map.straight(from, first) {
+            first
+        } else {
+            map.point(start)
+        })
+    }
+
     #[inline]
     pub(super) fn add(&mut self, u: &Unit, dt: f64, map: &WalkMap, cycles: f32) {
         let guide = (u.at.xz() - self.origin).as_vec2();
         let mut bias = u.shift.xz().as_vec2();
         let mut priority = 0.;
+        let mut limit = f64::from(u.travel / cycles) + dt * 1.5;
         // An individual order may finish while the unit is still
         // displaced. Let it close the gap as its neighbours move on.
         let moving = u.travel > 0. || u.shift != DVec3::ZERO;
@@ -67,9 +145,11 @@ impl Neighbors {
                 // overwrite separation or send a walker through a peer.
                 let prior = u.previous.xz();
                 let desired = u.at.xz();
-                let limit = f64::from(u.travel / cycles) + dt * 1.5;
                 let lag = bias.length();
-                priority = ((lag - LAG) * 0.25).clamp(0., 1.);
+                if lag > 0.5 {
+                    limit += (CATCH_UP_MPS * dt - limit).max(0.) * f64::from((lag - 0.5).min(1.));
+                }
+                priority = ((lag - LAG) / PRIORITY_SPAN).clamp(0., 8.);
                 // When separated from the route, close directly on the
                 // guide instead of copying its velocity past a corner.
                 let mut step = if lag > LAG {
@@ -78,17 +158,9 @@ impl Neighbors {
                     desired + bias.as_dvec2() - prior
                 };
                 if !map.straight(prior, desired) {
-                    step = DVec2::ZERO;
-                    if self.search.route(map, prior, desired, &mut self.correction) {
-                        if let Some(target) = self
-                            .correction
-                            .iter()
-                            .map(|p| p.xz())
-                            .find(|q| q.distance_squared(prior) > 1e-18)
-                        {
-                            step = target - prior;
-                        }
-                    }
+                    step = self
+                        .next_turn(map, prior, desired)
+                        .map_or(DVec2::ZERO, |p| p - prior);
                 }
                 bias = (prior + step.clamp_length_max(limit) - desired).as_vec2();
             }
@@ -98,12 +170,23 @@ impl Neighbors {
             pos: guide + bias,
             return_to: bias,
             priority,
+            yield_factor: if !moving {
+                0.
+            } else if priority == 0. {
+                1.
+            } else {
+                (-12. * priority).exp2()
+            },
+            prior: (u.previous.xz() - self.origin).as_vec2(),
+            limit: limit as f32,
             next: NONE,
             moving,
+            edges: map.cell(u.previous.xz()).map_or(0, |i| map.edges[i]),
         });
     }
 
-    fn solve(&mut self) {
+    fn solve(&mut self, seeking: bool) {
+        self.pairs.clear();
         self.heads.fill(NONE);
         let pitch = self.pitch;
         for i in 0..self.points.len() {
@@ -115,38 +198,23 @@ impl Neighbors {
             let x = (point.pos.x as usize).clamp(1, pitch - 2);
             let z = (point.pos.y as usize).clamp(1, self.heads.len() / pitch - 2);
             let center = z * pitch + x;
+            let pair_limit = self.pairs.len() + 16;
             for row in [center - pitch, center, center + pitch] {
                 for &first in &self.heads[row - 1..row + 2] {
                     let mut peer = first;
-                    while peer != NONE {
+                    // Packed game orders can converge on a single target.
+                    // Bound work per bin even for thousands of ties.
+                    let mut visits = 0;
+                    while peer != NONE && visits < 16 {
+                        visits += 1;
                         let other = &mut seen[peer as usize];
                         let v = point.pos - other.pos;
                         let r2 = v.length_squared();
-                        if r2 < DISTANCE * DISTANCE && (point.moving || other.moving) {
-                            let diff = if r2 > 1e-10 {
-                                v * (DISTANCE / r2.sqrt() - 1.)
-                            } else {
-                                // Exact ties, including intersecting paths,
-                                // must still separate in a stable direction.
-                                (point.guide - other.guide)
-                                    .try_normalize()
-                                    .unwrap_or(Vec2::Y)
-                                    * DISTANCE
-                            };
-                            // A little clearance keeps following ranks
-                            // from closing the gap in the next tick.
-                            let diff = diff * 1.1;
-                            let shift = if point.moving && other.moving {
-                                diff * (0.5 + 0.5 * (other.priority - point.priority))
-                            } else {
-                                diff
-                            };
-                            if point.moving {
-                                point.pos += shift;
+                        if r2 < 0.98 * 0.98 && (point.moving || other.moving) {
+                            if !seeking && self.pairs.len() < pair_limit {
+                                self.pairs.push((i as u32, peer));
                             }
-                            if other.moving {
-                                other.pos -= if point.moving { diff - shift } else { shift };
-                            }
+                            Self::separate(point, other, v, r2, seeking, DISTANCE);
                         }
                         peer = other.next;
                     }
@@ -155,10 +223,82 @@ impl Neighbors {
             point.next = self.heads[center];
             self.heads[center] = i as u32;
         }
+        if seeking {
+            return;
+        }
+        // Correct towards the next clear corner, then solve contacts
+        // again. Restoring the route unconditionally here used to send
+        // later ranks through walkers waiting behind a tree.
+        for p in &mut self.points {
+            if p.priority > 0. {
+                p.pos = p
+                    .pos
+                    .lerp(p.guide + p.return_to, p.priority.min(1.).powi(3));
+                p.constrain();
+            }
+        }
+        // One bin walk found all the nearby pairs. Additional passes
+        // cost only the active contacts, with a shrinking radius so
+        // residual deep contacts take precedence over personal space.
+        for spacing in [DISTANCE, 0.69, 0.58, 0.53] {
+            for &(index, peer) in &self.pairs {
+                let (seen, rest) = self.points.split_at_mut(index as usize);
+                let point = &mut rest[0];
+                let other = &mut seen[peer as usize];
+                let v = point.pos - other.pos;
+                Self::separate(point, other, v, v.length_squared(), false, spacing);
+            }
+        }
     }
 
     #[inline]
-    fn apply(&mut self, u: &mut Unit, map: &WalkMap, cycles: f32, dt: f64, seeking: bool) {
+    fn separate(
+        point: &mut Point,
+        other: &mut Point,
+        v: Vec2,
+        r2: f32,
+        seeking: bool,
+        distance: f32,
+    ) {
+        if r2 >= distance * distance {
+            return;
+        }
+        // Let close ranks compress when one member has fallen 5–6 m behind.
+        let rush = (4. * point.priority.max(other.priority) - 3.).clamp(0., 1.);
+        let distance = (distance - rush * 0.10).max(0.53);
+        if r2 >= distance * distance {
+            return;
+        }
+        let diff = if r2 > 1e-10 {
+            v * (distance / r2.sqrt() - 1.)
+        } else {
+            (point.guide - other.guide)
+                .try_normalize()
+                .unwrap_or(Vec2::Y)
+                * DISTANCE
+        } * 1.1;
+        let a = point.yield_factor;
+        let b = other.yield_factor;
+        let mut share = a / (a + b);
+        if distance <= 0.58 && point.moving && other.moving {
+            share = share.clamp(0.18, 0.82);
+        }
+        if point.moving {
+            point.pos += share * diff;
+            if !seeking {
+                point.constrain();
+            }
+        }
+        if other.moving {
+            other.pos -= (1. - share) * diff;
+            if !seeking {
+                other.constrain();
+            }
+        }
+    }
+
+    #[inline]
+    fn apply(&mut self, u: &mut Unit, map: &WalkMap, cycles: f32, seeking: bool) {
         let point = &self.points[self.index];
         self.index += 1;
         if !point.moving || (point.pos == point.guide && u.shift == DVec3::ZERO) {
@@ -167,7 +307,7 @@ impl Neighbors {
         let desired = u.at.xz();
         let prior = u.previous.xz();
         let mut next = desired + (point.pos - point.guide).as_dvec2();
-        let max_step = f64::from(u.travel / cycles) + dt * 1.5;
+        let max_step = f64::from(point.limit);
         if !seeking {
             let step = next - prior;
             if step.length_squared() > max_step * max_step {
@@ -177,9 +317,13 @@ impl Neighbors {
         let mut preferred = next;
         if !seeking && point.priority > 0. {
             preferred = desired + point.return_to.as_dvec2();
-            // A gentle bias while yielding, strong only when a
-            // choke point has put the route several metres ahead.
-            next = next.lerp(preferred, f64::from(point.priority).powi(3));
+            // Persistent queues get a final bias toward the next clear
+            // corner between 6.5 and 8.5 m of lag. This is soft spacing.
+            // The same speed and collision limits still apply.
+            if point.priority > 1.125 {
+                let recover = ((point.priority - 1.125) * 2.).min(1.);
+                next = next.lerp(preferred, f64::from(recover));
+            }
         }
         // Do not trade a contact between walkers for one with a tree.
         let p = if map.straight(prior, next) {
@@ -234,19 +378,19 @@ impl Crowd {
         }
     }
 
-    pub(super) fn settle(&mut self, dt: f64, seeking: bool) {
+    pub(super) fn settle(&mut self, seeking: bool) {
         if self.spacing.is_empty() {
             return;
         }
         for area in &mut self.spacing {
-            for _ in 0..if seeking { 6 } else { 2 } {
-                area.solve();
+            for _ in 0..if seeking { 6 } else { 1 } {
+                area.solve(seeking);
             }
         }
         for (_, u) in self.world.write::<Unit>().iter_mut() {
             let group = &self.groups[u.group as usize];
             if let Some(ground) = &group.ground {
-                self.spacing[ground.area].apply(u, &ground.map, group.cycles_per_m, dt, seeking);
+                self.spacing[ground.area].apply(u, &ground.map, group.cycles_per_m, seeking);
             }
         }
     }

@@ -4,6 +4,7 @@
 Run from the project root after building voxel in release mode. The first
 pass may have to generate three terrain caches. Captures are unscaled.
     python3 tools/measure/crowd_terrain.py /tmp/forest-test
+    python3 tools/measure/crowd_terrain.py /tmp/forest-double --double
 Use --check-only to remeasure the saved depth buffers.
 """
 import argparse
@@ -22,12 +23,14 @@ SHOTS = {
     "full": ["--scene", "switchback", "--no-stream", "--pos", EYE, *VIEW],
     "settled": ["--scene", "switchback", "--settle-first", "--view-pos", EYE, *VIEW],
     "field": ["--scene", "ridgeline"],
+    "field64": ["--scene", "ridgeline64"],
 }
 
 
 def capture(binary, directory, name):
+    time = "10.125" if name == "field64" else "0.55"
     args = [str(binary), "--full-start", "--no-cb", "--frames", "40",
-            "--width", str(W), "--height", str(H), "--animation-time", "0.55",
+            "--width", str(W), "--height", str(H), "--animation-time", time,
             "--depth-out", str(directory / f"{name}.f32"),
             "--out", str(directory / f"{name}.png"), *SHOTS[name]]
     log = directory / f"{name}.log"
@@ -70,18 +73,19 @@ def planes(depth):
     return counts
 
 
-def verify(directory):
-    for name in SHOTS:
+def verify(directory, shots):
+    for name in shots:
+        total = 65536 if name == "field64" else 32768
         log = (directory / f"{name}.log").read_text()
-        if "32768 ECS units" not in log:
+        if f"{total} ECS units" not in log or f"{total} grounded" not in log:
             raise ValueError(f"{name}: scene missing walkers")
         depth = load_depth(directory / f"{name}.f32")
-        if name == "field":
+        if name in ("field", "field64"):
             distances = [m for m in depth if isfinite(m) and m >= 50_000]
-            print(f"field: {len(distances):,} terrain hits >=50 km, "
+            print(f"{name}: {total:,} walkers, {len(distances):,} terrain hits >=50 km, "
                   f"furthest {max(distances, default=0)/1000:.1f} km")
-            if len(distances) < 1000 or "32768..32768" not in log:
-                raise ValueError("expected distant terrain with all 32,768 walkers submitted")
+            if len(distances) < 1000 or f"submitted {total}..{total}" not in log:
+                raise ValueError(f"expected distant terrain with all {total:,} walkers submitted")
             continue
         if name == "settled" and "0 pending, 0 out-of-space" not in log:
             raise ValueError("terrain refinement did not complete")
@@ -103,9 +107,12 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--binary", type=Path, default=Path("target/release/voxel"))
     parser.add_argument("--check-only", action="store_true")
+    parser.add_argument("--double", action="store_true",
+                        help="only check the 65,536 walker Ridgeline view")
     args = parser.parse_args()
+    shots = [name for name in SHOTS if (name == "field64") == args.double]
     if not args.check_only:
         args.directory.mkdir(parents=True, exist_ok=False)
-        for shot in SHOTS:
+        for shot in shots:
             capture(args.binary, args.directory, shot)
-    verify(args.directory)
+    verify(args.directory, shots)

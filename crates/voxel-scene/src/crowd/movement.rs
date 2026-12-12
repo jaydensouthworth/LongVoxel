@@ -142,7 +142,14 @@ impl Unit {
             delta.y = 0.;
         }
         let distance = delta.length();
-        let step = g.speed_mps as f64 * seconds;
+        let pace = if self.on_patrol() {
+            g.ground
+                .as_ref()
+                .map_or(1., |gr| gr.slots[self.slot as usize].pace)
+        } else {
+            1.
+        };
+        let step = seconds * g.speed_mps as f64 * pace;
         if distance > 1e-9 && step > 0. {
             let mut proposed = if step + 1e-9 >= distance {
                 self.target
@@ -374,7 +381,7 @@ impl Crowd {
                 }
             }
         }
-        self.settle(seconds, false);
+        self.settle(false);
         Ok(())
     }
 }
@@ -388,14 +395,20 @@ struct PatrolSample {
 }
 
 impl Group {
-    fn sample_patrol(&self, route: &[DVec3], ticks: u64, seconds: f64) -> Result<PatrolSample> {
+    fn sample_patrol(
+        &self,
+        route: &[DVec3],
+        ticks: u64,
+        seconds: f64,
+        pace: f64,
+    ) -> Result<PatrolSample> {
         let mut sample = PatrolSample {
             offset: DVec3::ZERO,
             phase: 0.,
             facing: self.facing,
             target: (!route.is_empty()).then_some(0),
         };
-        let stride = seconds * self.speed_mps as f64;
+        let stride = seconds * self.speed_mps as f64 * pace;
         if ticks == 0 || stride == 0. || route.is_empty() {
             return Ok(sample);
         }
@@ -469,14 +482,19 @@ impl Crowd {
         let samples = self
             .groups
             .iter()
-            .map(|g| g.sample_patrol(&g.route, tick.saturating_sub(1), seconds))
+            .map(|g| g.sample_patrol(&g.route, tick.saturating_sub(1), seconds, 1.))
             .collect::<Result<Vec<_>>>()?;
         for (_, u) in self.world.write::<Unit>().iter_mut() {
             let group = &self.groups[u.group as usize];
             let route = group.patrol(u.slot);
             let terrain_sample;
-            let sample = if group.ground.is_some() {
-                terrain_sample = group.sample_patrol(route, tick.saturating_sub(1), seconds)?;
+            let sample = if let Some(ground) = &group.ground {
+                terrain_sample = group.sample_patrol(
+                    route,
+                    tick.saturating_sub(1),
+                    seconds,
+                    ground.slots[u.slot as usize].pace,
+                )?;
                 &terrain_sample
             } else {
                 &samples[u.group as usize]
@@ -507,7 +525,7 @@ impl Crowd {
                 }
             }
         }
-        self.settle(seconds, true);
+        self.settle(true);
         Ok(())
     }
 }

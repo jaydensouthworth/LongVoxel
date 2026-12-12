@@ -1,5 +1,8 @@
 # Moving voxel formations
 
+Run `voxel --view --scene ridgeline64` for 65,536 moving walkers in a
+procedural Alpine forest. The same scene opens in the editor with `--edit`.
+
 Run `voxel --view --scene muster` for 32,768 walkers, or `muster64` for
 65,536. These are controlled flat-field cases for visibility, animation and
 renderer throughput. They don't measure the combined cost of a forest and
@@ -22,6 +25,16 @@ A formation faces local +X. Ranks and files spread along X and Z around
 the transform. A patrol returns to its start. Omit the patrol for units
 awaiting orders. An animation cycle covers `stride_m` metres. Animation
 advances with accepted travel, so a blocked unit stops stepping.
+
+Grounded patrols can share a march. Give each participating formation the
+same `march: Some("west")` and set `grounded: true`. The planner accounts
+for detours, estimates each walker's circuit time at its authored speed,
+and sets the pace from the longest of those times. This keeps adjacent
+companies from turning back through one another on steep ground. There
+can be small timing differences as corners round to whole ticks. Use
+separate names for groups that should move independently. Omitting the
+name preserves full patrol speed. Individual gameplay orders always use
+the unit's own speed.
 
 ## Gameplay
 
@@ -90,11 +103,21 @@ reads 6.25 cm voxels and their physics phases. Averaging into a 25 cm cell
 can conceal a solid branch among permeable leaves. Walkers favour paths
 with space on both sides when there are several routes around a tree.
 
+Planning a large company interleaves ranks and files in batches. Each
+batch plans in parallel. The next batch sees how heavily the earlier
+routes use each half-metre cell. Units prefer alternate passages around
+trunks and steep slopes. If there is only one usable passage, the whole
+formation can still take it. These reservations apply during planning.
+The live solver looks at the actual feet of nearby units every tick.
+
 Grounded groups sharing a map also share a neighbourhood grid. Each tick
 resolves nearby pairs, checks the corrected steps against obstacles and
 tries to return each walker to its route. `Unit::position()` gives its feet.
 `Unit::guide()` gives the planned route position. This is soft separation.
-In dense traffic some bodies can still overlap. Use
+Ranks compress at a choke point. Walkers falling behind can briefly jog
+to catch up, and some bodies can still overlap. Local corrections reuse
+the first clear corner between pairs of cells. The engine checks every
+corrected step against the ground snapshot. Use
 `crowd.enable_spacing(false)` before the first step for games that own local
 avoidance. A custom `step_with` resolver sees the proposed move after
 separation and can stop a step or return an alternative position.
@@ -107,7 +130,10 @@ responsible for its own ECS and order timing. The viewer logs waits longer
 than 100 microseconds and any large time jumps.
 
 `cargo test -p voxel-app --test forest -- --ignored --nocapture` checks
-45 seconds on each of two generated slopes. It checks every swept step,
+45 seconds on each of two generated slopes with 32,768 walkers, then a
+135-second circuit on the ridge with 65,536 walkers. For the circuit, each
+unit must travel over 30 m from its start and later return within 8 m.
+The test checks every swept step,
 counts neighbours within 35 cm once a second, probes collision and support
 voxels independently for every walker at staggered times, and checks route
 replay and submission counts. It also prints CPU timings. The native viewer benchmark
@@ -120,6 +146,7 @@ measures the actual frame including the world and unit renderer.
 | `switchback` | Overhead in the Alpine valley | Inspect all sixteen moving formations and patrols |
 | `trailhead` | In the same valley at ground level | Check feet, wildflowers, trunks and near shadows |
 | `ridgeline` | Looking over a wooded ridge towards distant mountains | Check crowd occlusion and both world trees in one view |
+| `ridgeline64` | A wider approach to the same ridge | Test company pacing, forest traffic and all 65,536 submissions |
 
 The rigs stand about 1.77 m high. Nearby ground cells are 6.25 cm
 wide. The generator draws small blades and flowers separately at this
@@ -137,7 +164,8 @@ Run `python3 tools/measure/crowd_terrain.py /tmp/forest-check` from the
 project root after a release build. This captures the same view with
 three different build and streaming conditions, reconstructs heights
 from the depth buffer, then checks distant terrain in `ridgeline`.
-Use a new output directory. `--check-only` repeats the analysis.
+Pass `--double` to check the 65,536-walker view instead. Use a new output
+directory for each run. `--check-only` repeats the analysis.
 
 `voxel --depth-out ground.f32` writes a headless capture of the resolved
 voxel world depth in metres along each unit ray. The output is row-major

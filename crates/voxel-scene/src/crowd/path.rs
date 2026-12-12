@@ -71,7 +71,14 @@ impl WalkMap {
     }
 
     #[inline]
-    pub(super) fn clear(&self, mut i: usize, end: usize, wide: bool) -> bool {
+    pub(super) fn clear(&self, mut i: usize, end: usize, wide: bool, traffic: &[u16]) -> bool {
+        // String pulling must not undo a deliberate detour around
+        // a busy passage. Allow the endpoint load plus a few walkers.
+        let limit = if traffic.is_empty() {
+            u16::MAX
+        } else {
+            traffic[i].max(traffic[end]).saturating_add(24)
+        };
         let w = self.width;
         let dx = (end % w) as i32 - (i % w) as i32;
         let dz = (end / w) as i32 - (i / w) as i32;
@@ -93,7 +100,10 @@ impl WalkMap {
                 i = add(i, 0, sz, w);
                 err -= 2 * dx;
             }
-            if self.edges[i] == 0 || (wide && self.edges[i] != u8::MAX && i != end) {
+            if self.edges[i] == 0
+                || (wide && self.edges[i] != u8::MAX && i != end)
+                || (!traffic.is_empty() && traffic[i] > limit)
+            {
                 return false;
             }
         }
@@ -161,7 +171,7 @@ impl PathSearch {
         }
         if !map.straight(from, to) {
             let mut path = std::mem::take(&mut self.path);
-            if !self.between(map, start, end, &mut path, false) {
+            if !self.between(map, start, end, &mut path, false, &[]) {
                 self.path = path;
                 return false;
             }
@@ -195,6 +205,7 @@ impl PathSearch {
         end: usize,
         out: &mut Vec<usize>,
         wide: bool,
+        traffic: &[u16],
     ) -> bool {
         out.clear();
         if map.edges[start] == 0 || map.components[start] != map.components[end] {
@@ -203,7 +214,7 @@ impl PathSearch {
         if start == end {
             return true;
         }
-        if map.clear(start, end, wide) {
+        if map.clear(start, end, wide, traffic) {
             out.push(end);
             return true;
         }
@@ -247,7 +258,7 @@ impl PathSearch {
                 let mut prev = start;
                 while remaining > 0 {
                     let mut next = remaining - 1;
-                    while next > 0 && map.clear(prev, self.chain[next - 1], wide) {
+                    while next > 0 && map.clear(prev, self.chain[next - 1], wide, traffic) {
                         next -= 1;
                     }
                     prev = self.chain[next];
@@ -271,11 +282,26 @@ impl PathSearch {
                 // leaves room for their neighbours to pass on either
                 // side. A single unit can still take a narrow shortcut.
                 let penalty = if wide {
-                    map.edges[next].count_zeros() * 4
+                    // Prefer a detour of up to 25 cells over sending
+                    // an entire company through a single-file gap.
+                    let exits = map.edges[next];
+                    let squeeze = if exits & 3 == 0 || exits & 12 == 0 {
+                        250
+                    } else {
+                        0
+                    };
+                    exits.count_zeros() * 12 + squeeze
                 } else {
                     0
                 };
-                let cost = g + penalty + if j < 4 { 10 } else { 14 };
+                // Reservations are soft. The only open route is still
+                // usable, and costs stay bounded on a fully packed map.
+                let load = if traffic.is_empty() {
+                    0
+                } else {
+                    (traffic[next] as u32 / 10).min(30)
+                };
+                let cost = g + penalty + load + if j < 4 { 10 } else { 14 };
                 let visit = self.record(next);
                 if visit.stamp == stamp && visit.cost <= cost {
                     continue;

@@ -478,3 +478,52 @@ fn walker_finishes_its_order_when_a_neighbour_vacates_the_destination() -> Resul
     assert_eq!(play.unit(first).unwrap().position(), goal);
     Ok(())
 }
+
+#[test]
+fn march_matches_grounded_patrol_durations_across_maps_but_leaves_orders_alone() -> Result<()> {
+    let source = SOURCE
+        .replace("(32, 64)", "(1, 1)")
+        .replacen(
+            "rig: \"worker\"",
+            "grounded: true, march: Some(\"column\"), rig: \"worker\"",
+            2,
+        )
+        .replacen("patrol: [(14.0", "patrol: [(7.0", 1);
+    let mut play = scene(&source)?.crowd()?;
+    assert_eq!(play.walk_stats().maps, 2);
+    let mut walkers = play
+        .world()
+        .read::<Unit>()
+        .iter()
+        .filter(|(_, u)| play.walk_map(u.id()).is_some())
+        .map(|(_, u)| (u.id(), u.position()))
+        .collect::<Vec<_>>();
+    walkers.sort_by(|a, b| a.1.z.total_cmp(&b.1.z));
+    assert_eq!(walkers.len(), 2);
+    let (a, from) = walkers[0];
+    let (b, other) = walkers[1];
+    for _ in 0..300 {
+        play.step(DT)?;
+    }
+    let half_a = play.unit(a).unwrap().position();
+    let half_b = play.unit(b).unwrap().position();
+    assert!((half_a.x - from.x - 3.5).abs() < 1e-5);
+    assert!((half_b.x - other.x - 7.).abs() < 1e-5);
+    play.seek_patrol(300, DT)?;
+    assert!(play.unit(a).unwrap().position().distance(half_a) < 1e-6);
+    assert!(play.unit(b).unwrap().position().distance(half_b) < 1e-6);
+    play.unit_mut(a).unwrap().move_to(from)?;
+    for _ in 0..60 {
+        play.step(DT)?;
+    }
+    assert!((half_a.x - play.unit(a).unwrap().position().x - 1.4).abs() < 1e-5);
+    for bad in [
+        source.replacen("grounded: true", "grounded: false", 1),
+        source.replacen("\"column\"", "\" \"", 1),
+        source.replacen("speed_mps: 1.40", "speed_mps: 0.0", 1),
+        source.replacen("[(7.0, 0, 0)]", "[(0, 1, 0)]", 1),
+    ] {
+        assert!(scene(&bad).and_then(|s| s.crowd()).is_err());
+    }
+    Ok(())
+}

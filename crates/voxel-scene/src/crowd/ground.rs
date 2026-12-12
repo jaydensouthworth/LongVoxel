@@ -13,6 +13,7 @@ pub(super) struct Ground {
 
 pub(super) struct Slot {
     pub at: DVec3,
+    pub pace: f64,
     pub offsets: Box<[DVec3]>,
 }
 
@@ -155,12 +156,7 @@ pub(super) fn prepare(scene: &Scene, groups: &mut [(Group, u32)]) -> Result<Walk
                 }
             }
             stats.grounded += *count as usize;
-            let slots = orders
-                .par_chunks(stride)
-                .map_init(Planner::default, |planner, row| {
-                    planner.plan(&map, row[0], &row[1..])
-                })
-                .collect::<Result<Vec<_>>>()
+            let slots = Planner::routes(&map, g, &orders, stride)
                 .with_context(|| format!("formation {:?} patrol", g.id))?;
             for slot in &slots {
                 stats.diverted += usize::from(slot.offsets.len() > g.route.len());
@@ -173,7 +169,70 @@ pub(super) fn prepare(scene: &Scene, groups: &mut [(Group, u32)]) -> Result<Walk
             }));
         }
     }
+    match_pace(groups);
     Ok(stats)
+}
+
+// Match circuit durations across companies that share a march. The
+// longest detour at its author's speed sets the minimum time. All cut
+// their pace proportionately, including companies on other walk maps.
+// Rounding to a fixed tick at each corner can still cause slight drift.
+fn match_pace(groups: &mut [(Group, u32)]) {
+    let mut times = std::collections::BTreeMap::<String, f64>::new();
+    for (g, _) in groups.iter() {
+        if let (Some(name), Some(ground)) = (&g.source.march, &g.ground) {
+            let longest = ground.slots.iter().map(Slot::length).fold(0., f64::max);
+            let time = times.entry(name.clone()).or_default();
+            *time = time.max(longest / f64::from(g.speed_mps));
+        }
+    }
+    for (g, _) in groups {
+        if let (Some(name), Some(ground)) = (&g.source.march, &mut g.ground) {
+            let full_distance = times[name] * f64::from(g.speed_mps);
+            if full_distance > 0. {
+                let ground = Arc::get_mut(ground).expect("ground has not been shared yet");
+                for slot in &mut ground.slots {
+                    slot.pace = (slot.length() / full_distance).min(1.);
+                }
+            }
+        }
+    }
+}
+
+impl Slot {
+    fn length(&self) -> f64 {
+        let mut last = DVec3::ZERO;
+        let mut result = 0.;
+        for &end in &self.offsets {
+            result += last.distance(end);
+            last = end;
+        }
+        result
+    }
+
+    // One sample per half metre on the dominant axis. Spread the cost
+    // onto adjacent cells so a planner cannot dodge a queue by walking
+    // along the other side of the same cell boundary. WalkMap blocks its
+    // outer ring, so every sample has four neighbours.
+    fn add_traffic(&self, map: &WalkMap, traffic: &mut [u16], round_trip: bool) {
+        let mut prev = self.at.xz();
+        let steps = self.offsets.len();
+        let n = if round_trip { steps / 2 } else { steps };
+        for &offset in &self.offsets[..n] {
+            let end = self.at.xz() + offset.xz();
+            let d = end - prev;
+            let samples = (d.abs().max_element() * 2.).round() as usize;
+            for j in 0..samples {
+                let p = prev + d * (j as f64 / samples as f64);
+                let i = map.cell(p).expect("a route stays inside its map");
+                traffic[i] = traffic[i].saturating_add(2);
+                for index in [i + 1, i - 1, i + map.width, i - map.width] {
+                    traffic[index] = traffic[index].saturating_add(1);
+                }
+            }
+            prev = end;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -183,7 +242,59 @@ struct Planner {
 }
 
 impl Planner {
-    fn plan(&mut self, map: &WalkMap, start: usize, route: &[usize]) -> Result<Slot> {
+    // Interleave ranks and files. Each wave sees the same, immutable
+    // reservations regardless of Rayon worker count. Later waves spread
+    // onto available alternatives before steering begins.
+    fn routes(map: &WalkMap, group: &Group, orders: &[usize], stride: usize) -> Result<Vec<Slot>> {
+        let count = orders.len() / stride;
+        let batches = if stride == 1 {
+            1
+        } else {
+            count.div_ceil(256).min(16)
+        };
+        let mut traffic = if batches == 1 {
+            Vec::new()
+        } else {
+            vec![0u16; map.cells()]
+        };
+        let mut slots: Vec<Option<Slot>> = (0..count).map(|_| None).collect();
+        let mut schedule = vec![Vec::new(); batches];
+        for i in 0..count {
+            let rank = i / group.files as usize;
+            let file = i % group.files as usize;
+            schedule[(5 * rank + file) % batches].push(i);
+        }
+        for (batch, list) in schedule.into_iter().enumerate() {
+            let planned = list
+                .into_par_iter()
+                .with_min_len(8)
+                .map_init(Self::default, |planner, i| {
+                    let row = &orders[i * stride..i * stride + stride];
+                    planner
+                        .plan(map, row[0], &row[1..], &traffic)
+                        .map(|s| (i, s))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            for (i, slot) in planned {
+                if batch + 1 < batches {
+                    slot.add_traffic(map, &mut traffic, stride == 3);
+                }
+                slots[i] = Some(slot);
+            }
+        }
+        Ok(slots
+            .into_iter()
+            .map(|s| s.expect("scheduled every slot"))
+            .collect())
+    }
+
+    fn plan(
+        &mut self,
+        map: &WalkMap,
+        start: usize,
+        route: &[usize],
+        traffic: &[u16],
+    ) -> Result<Slot> {
         let at = map.foot(start);
         let mut current = start;
         let mut offsets = Vec::with_capacity(route.len());
@@ -199,7 +310,7 @@ impl Planner {
             }
             ensure!(
                 self.search
-                    .between(map, current, goal, &mut self.path, true),
+                    .between(map, current, goal, &mut self.path, true, traffic),
                 "disconnected route"
             );
             for &cell in &self.path {
@@ -210,6 +321,7 @@ impl Planner {
         }
         Ok(Slot {
             at,
+            pace: 1.,
             offsets: offsets.into_boxed_slice(),
         })
     }
