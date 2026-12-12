@@ -436,6 +436,7 @@ impl Editor {
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Prefab(op) => return self.prefab_control(scene, live, op),
             Action::Package(op) => return self.package_control(scene, op),
+            Action::Sources(op) => return self.sources_control(scene, op),
             Action::References(op) => return self.references_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
             Action::Patrol(op) => return self.patrol_control(scene, op),
@@ -618,6 +619,7 @@ impl Editor {
             "definitions" | "uses" | "inputs" | "audit" => {
                 return self.find_references(scene, head, arg)
             }
+            "watch" | "changes" | "checktime" => return self.watch_command(head, arg),
             "package" | "verify" => return self.open_package(scene, arg, head == "verify"),
             "menu" => Action::Menu(menu::Tab::File),
             n if !n.is_empty() && arg.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
@@ -1142,6 +1144,9 @@ impl Editor {
             }
         }
         if chord != Some(KeyW) {
+            if let Some(op) = self.sources_key(key, mods, chord == Some(KeyG), count, repeat) {
+                return self.perform(scene, live, op).map(Some);
+            }
             if let Some(op) = self.package_key(key, mods, chord == Some(KeyG), count, repeat) {
                 return self.perform(scene, live, op).map(Some);
             }

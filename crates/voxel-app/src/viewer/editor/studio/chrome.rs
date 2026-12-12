@@ -484,6 +484,7 @@ pub(super) fn status(
     let name = match state.focus {
         Focus::Tree => "hierarchy",
         Focus::Assets if state.files.is_some() => "project",
+        Focus::Assets if matches!(state.detail, Some(super::Detail::Sources(_))) => "sources",
         Focus::Assets if state.package_open() => "build",
         Focus::Assets if state.references().is_some() => "refs",
         Focus::Assets if state.prefab().is_some() => "prefab",
@@ -579,6 +580,10 @@ pub(super) fn status(
         n
     } else if let Some(files) = &state.files {
         files.hints()
+    } else if matches!(state.detail, Some(super::Detail::Sources(_)))
+        && state.focus == Focus::Assets
+    {
+        "j k  Move   Enter  Reimport   R  Relink   l  Reveal   d  Changes   c  Check   a  Auto   Esc  Assets"
     } else if state.package_open() && state.focus == Focus::Assets {
         if state.editing(Prompt::Output) {
             "Enter  Set output    Esc  Cancel"

@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use voxel_scene::{import::{MediaKind, PreparedImport, PreparedMedia}, Project};
 
-enum Prepared {
+pub(in crate::viewer::editor) enum Prepared {
     Model(PreparedImport),
     Media(PreparedMedia),
 }
@@ -52,7 +52,13 @@ impl Import {
             scene.model_file(name)?.is_some(),
             "generated models have no source file"
         );
-        if let Some(link) = scene.model_source(name)? {
+        // A damaged sidecar should still allow R to point at a new file.
+        // Leave the path blank to require an explicit choice in this case.
+        let source = scene.model_source(name).unwrap_or_else(|error| {
+            log::warn!("cannot read the source of {name}: {error:#}");
+            None
+        });
+        if let Some(link) = source {
             ui.path.text = link
                 .source
                 .to_str()
@@ -75,15 +81,27 @@ impl Import {
         self.replacing_media.or_else(|| MediaKind::for_path(Path::new(self.path.text.trim())))
     }
 
-    pub(in crate::viewer::editor) fn relink(scene:&Scene,kind:MediaKind,name:&str) -> Result<Self> {
-        let mut ui=Self::new(scene);
-        ui.replacing_media=Some(kind);
-        ui.replace=Some(name.into());
-        let path=match scene.media_source(kind,name)? {
-            Some(link)=>link.source,
-            None=>scene.media_file(kind,name)?,
+    pub(in crate::viewer::editor) fn relink(
+        scene: &Scene,
+        kind: MediaKind,
+        name: &str,
+    ) -> Result<Self> {
+        let mut ui = Self::new(scene);
+        ui.replacing_media = Some(kind);
+        ui.replace = Some(name.into());
+        let file = scene.media_file(kind, name)?;
+        let path = match scene.media_source(kind, name) {
+            Ok(Some(link)) => link.source,
+            Ok(None) => file,
+            Err(error) => {
+                log::warn!("cannot read the source of {name}: {error:#}");
+                Default::default()
+            }
         };
-        ui.path.text=path.to_str().context("source path contains invalid Unicode")?.into();
+        ui.path.text = path
+            .to_str()
+            .context("source path contains invalid Unicode")?
+            .into();
         ui.path.select_all();
         Ok(ui)
     }
@@ -150,17 +168,48 @@ impl Import {
                 let plan=scene.plan_model_import(&source,&fallback,self.replace.as_deref())?;
                 Box::new(move || plan.run().map(Prepared::Model))
             };
-        let (tx, rx) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("asset-import".into())
-            .spawn(move || {
-                voxel_engine::stream::background_priority();
-                let _ = tx.send(run());
-            })?;
-        self.worker = Some(rx);
+        self.worker = Some(spawn(run)?);
         Ok(())
     }
 
+    pub(in crate::viewer::editor) fn refresh(
+        scene: &Scene,
+        file: &voxel_scene::import::ImportFile,
+        source: &voxel_scene::import::ImportSource,
+    ) -> Result<Receiver<Result<Prepared>>> {
+        let name = Some(file.name.as_str());
+        if let Some(kind) = file.media {
+            ensure!(
+                scene.media_file(kind, &file.name)? == file.path,
+                "Asset changed, check sources again"
+            );
+            let plan = scene.plan_media_import(kind, &source.source, name)?;
+            spawn(move || plan.run().map(Prepared::Media))
+        } else {
+            ensure!(
+                scene.model_file(&file.name)?.as_deref() == Some(&file.path),
+                "Model changed, check sources again"
+            );
+            let plan = scene.plan_model_import(&source.source, &source.fallback, name)?;
+            spawn(move || plan.run().map(Prepared::Model))
+        }
+    }
+}
+
+fn spawn(
+    run: impl FnOnce() -> Result<Prepared> + Send + 'static,
+) -> Result<Receiver<Result<Prepared>>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("asset-import".into())
+        .spawn(move || {
+            voxel_engine::stream::background_priority();
+            let _ = tx.send(run());
+        })?;
+    Ok(rx)
+}
+
+impl Import {
     pub(super) fn panel(&self, scale: f64, notice: Option<&str>, rebuilding: bool) -> Panel {
         let size = [WIDTH, 180].map(|x| (x as f64 * scale).ceil() as u32);
         let mut p = Panel {
@@ -344,51 +393,84 @@ impl Editor {
         };
         ui.worker = None;
         let replaced = ui.replace.is_some();
-        let outcome = result.and_then(|prepared| {
-            let prepared = match prepared {
-                Prepared::Media(job) => {
-                    let asset=scene.commit_media_import(job)?;
-                    let changed=asset.undo.is_some();
-                    self.palette=None;
-                    if let Some(change)=asset.undo {self.remember_edit(change);}
-                    self.reveal_dock_media(asset.kind,&asset.name);
-                    let action=if !changed {"Unchanged"} else if replaced {"Reimported"} else {"Imported"};
-                    log::info!("{action} {} {} as {}",asset.kind.definition(),asset.name,asset.path.display());
-                    self.status(Some(format!("{action} {} {}",asset.kind.definition(),asset.name)));
-                    return Ok(changed)
+        Some(
+            result
+                .and_then(|prepared| self.commit_import(scene, live, prepared, replaced, true))
+                .map_err(|e| {
+                    log::warn!("import failed: {e:#}");
+                    anyhow::anyhow!("{}", e.root_cause())
+                }),
+        )
+    }
+
+    pub(in crate::viewer::editor) fn commit_import(
+        &mut self,
+        scene: &mut Scene,
+        live: Option<&super::Live>,
+        prepared: Prepared,
+        replaced: bool,
+        reveal: bool,
+    ) -> Result<bool> {
+        let prepared = match prepared {
+            Prepared::Media(job) => {
+                let asset = scene.commit_media_import(job)?;
+                let changed = asset.undo.is_some();
+                if let Some(change) = asset.undo {
+                    self.remember_edit(change);
                 }
-                Prepared::Model(model) => model,
-            };
-            if let Some((name, grid)) = prepared.replacement() {
-                if let Some(live) = live {
-                    live.check_model_replacement(name, grid.size)?;
+                if reveal {
+                    self.palette = None;
+                    self.reveal_dock_media(asset.kind, &asset.name);
                 }
-                if !scene.model_rule_layers(name)?.is_empty() {
-                    self.rebuild_world(scene.plan_world_import(prepared)?)?;
-                    return Ok(false);
-                }
+                let action = if !changed {
+                    "Unchanged"
+                } else if replaced {
+                    "Reimported"
+                } else {
+                    "Imported"
+                };
+                log::info!(
+                    "{action} {} {} as {}",
+                    asset.kind.definition(),
+                    asset.name,
+                    asset.path.display()
+                );
+                self.status(Some(format!(
+                    "{action} {} {}",
+                    asset.kind.definition(),
+                    asset.name
+                )));
+                return Ok(changed);
             }
-            let asset = scene.commit_model_import(prepared)?;
-            let changed = asset.undo.is_some();
+            Prepared::Model(model) => model,
+        };
+        if let Some((name, grid)) = prepared.replacement() {
+            if let Some(live) = live {
+                live.check_model_replacement(name, grid.size)?;
+            }
+            if !scene.model_rule_layers(name)?.is_empty() {
+                self.rebuild_world(scene.plan_world_import(prepared)?)?;
+                return Ok(false);
+            }
+        }
+        let asset = scene.commit_model_import(prepared)?;
+        let changed = asset.undo.is_some();
+        if reveal {
             self.show_model_revision(&asset);
-            if let Some(change) = asset.undo {
-                self.remember_edit(change);
-            }
-            let action = if !changed {
-                "Unchanged"
-            } else if replaced {
-                "Reimported"
-            } else {
-                "Imported"
-            };
-            log::info!("{action} model {} as {}", asset.name, asset.path.display());
-            self.status(Some(format!("{action} {}", asset.name)));
-            Ok(changed)
-        });
-        Some(outcome.map_err(|e| {
-            log::warn!("import failed: {e:#}");
-            anyhow::anyhow!("{}", e.root_cause())
-        }))
+        }
+        if let Some(change) = asset.undo {
+            self.remember_edit(change);
+        }
+        let action = if !changed {
+            "Unchanged"
+        } else if replaced {
+            "Reimported"
+        } else {
+            "Imported"
+        };
+        log::info!("{action} model {} as {}", asset.name, asset.path.display());
+        self.status(Some(format!("{action} {}", asset.name)));
+        Ok(changed)
     }
 
     pub(in crate::viewer::editor) fn show_model_revision(

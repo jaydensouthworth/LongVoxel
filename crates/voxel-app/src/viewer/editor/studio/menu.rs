@@ -475,6 +475,7 @@ impl Editor {
                 m.command("Definitions", "", "definitions");
                 m.command("Project inputs", "", "inputs");
                 m.command("Check dependencies", "", "audit");
+                m.command("Watch sources", "", "watch");
                 m.action("All assets", "", A::Filter(Filter::All));
                 m.action("Models", "", A::Filter(Filter::Models));
                 m.action("Prefabs", "", A::Filter(Filter::Prefabs));

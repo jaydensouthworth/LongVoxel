@@ -29,6 +29,7 @@ mod source;
 mod thumbnail;
 mod timeline;
 mod tree;
+mod watch;
 #[cfg(test)]
 mod workflow;
 mod world;
@@ -98,6 +99,7 @@ enum Action {
     Prefab(prefab::Control),
     References(references::Control),
     Package(package::Control),
+    Sources(watch::Control),
     Patrol(patrol::Control),
     Timeline(timeline::Control),
     Property(controls::Control),
@@ -174,6 +176,7 @@ struct State {
     world: Option<world::World>,
     material: Option<material::Draft>,
     gallery: gallery::Gallery,
+    watch: watch::Watch,
     audition: voxel_audio::Audition,
     listening: Option<String>,
     timeline: Option<timeline::Panel>,
@@ -210,6 +213,7 @@ struct State {
 enum Detail {
     Prefab(Box<prefab::Panel>),
     References(Box<references::Panel>),
+    Sources(watch::Panel),
     Package,
 }
 impl Detail {
@@ -217,6 +221,7 @@ impl Detail {
         match self {
             Self::Prefab(p) => p.scroll(lines),
             Self::References(p) => p.scroll(lines),
+            Self::Sources(p) => p.scroll(lines),
             Self::Package => {
                 if let Some(p) = package {
                     p.scroll(lines);
@@ -229,6 +234,7 @@ impl Detail {
         match self {
             Self::Prefab(p) => p.draw(ui, state, scene),
             Self::References(p) => p.draw(ui, state, scene),
+            Self::Sources(p) => p.draw(ui, state, scene),
             Self::Package => {
                 if let Some(p) = &state.package {
                     p.draw(ui, state, scene)
@@ -280,6 +286,7 @@ impl State {
                     }
                 }
                 Some(Detail::References(panel)) => panel.layout(l.assets.h as f32 / s),
+                Some(Detail::Sources(panel)) => panel.layout(l.assets.h as f32 / s),
                 Some(Detail::Package) => {
                     if let Some(panel) = &mut self.package {
                         panel.layout(l.assets.h as f32 / s);

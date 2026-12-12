@@ -347,6 +347,29 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
         });
     let add_material = !reimport && w - x > 208.;
     let right = if reimport || add_material { 216. } else { 110. };
+    let changed = state.watch.count();
+    if changed > 0 && w - right - x > 111. {
+        let hot = ui.target(
+            x,
+            5.,
+            108.,
+            30.,
+            Action::Sources(super::watch::Control::Open),
+        );
+        if hot {
+            ui.box_at(x, 7., 108., 26., HOVER);
+        }
+        ui.center(
+            x,
+            20.,
+            108.,
+            Mono,
+            15.,
+            &format!("~ {changed} changed"),
+            GOLD,
+        );
+        x += 111.;
+    }
     let search_w = (w - right - 10. - x).min(240.);
     if search_w > 78. {
         ui.search(
@@ -508,6 +531,18 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
                 }
             }
             Filter::All => unreachable!(),
+        }
+        if changed > 0 && gallery.set.is_none() {
+            let kind = match kind {
+                Filter::Models => "model",
+                Filter::Meshes => "mesh",
+                Filter::Sounds => "sound",
+                _ => "",
+            };
+            if state.watch.changed(kind, key) {
+                ui.box_at(x + 5., y + 4., 18., 18., BAR);
+                ui.center(x + 5., y + 13., 18., Mono, 17., "~", GOLD);
+            }
         }
         let name = key.rsplit('/').next().unwrap_or(key);
         ui.center(

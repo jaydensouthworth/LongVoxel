@@ -6,7 +6,7 @@ mod rig;
 pub(super) use media::Media;
 mod placement;
 pub(super) use placement::{rotation, Placement, Snap};
-pub(super) use import::Import;
+pub(super) use import::{Import, Prepared};
 use super::{
     area, ray, Bounds, Camera, Editor, Live, Panel, Rect, Scene, ACCENT, WIDTH,
 };

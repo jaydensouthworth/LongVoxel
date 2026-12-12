@@ -638,6 +638,33 @@ A successful import selects its model for surface placement. A scene without a m
 
 Registration and placement are separate undo steps. Undo preserves the generated file for redo.
 
+### Watching import sources
+
+Open **Assets → Watch sources** or use `:watch`. The lower dock lists file
+assets from the active scene. `:changes` opens just the ones that need
+attention. A gold **~** on an asset tile means its source has changed. The
+same mark in the Assets header opens the review list. On a wide dock the
+right column lists the input files and short content hashes. **=** means
+current, **~** means changed and **!** flags an unreadable file.
+
+Use **j k**, **gg**, **G** or a count to move, **d** for changes only,
+**l** to reveal the asset, **Enter** to reimport and **R** to relink.
+**Esc** returns to Assets. A legacy recipe becomes tracked on the first
+managed reimport. A direct GLB or WAV needs a managed import to keep
+an independent copy of its last good revision.
+
+The default `:watch notify` checks linked inputs on a background worker
+while editing. **c** or `:checktime` forces a fresh hash even if the
+filesystem kept the same metadata. `:watch off` disables checks. Press
+**a** or use `:watch auto` to follow future saves in this document.
+When an input change survives two checks, the editor imports the file
+into the same writable layer as the current revision. It waits during
+gestures and working drafts. Previously stale imports, other layers,
+models baked into generation rules and edits made with outstanding redo
+history stay available for manual review. A failed conversion preserves
+the last good revision. A successful one takes one undo step. Save the
+scene to persist it.
+
 ### Replacing a model
 
 In Assets, select the model or scroll it to the first row. Press **R** or click **Reimport**. The form recalls the source file and fallback material. Press **Enter** to rebuild, or type or drop another file to relink. Older LVM files can use an adjacent `<name>.import.ron` recipe. For an LVM without a link or recipe, supply the source in the form.
@@ -650,7 +677,7 @@ If a placement rule uses the model, reimport, undo and redo also rebuild the pro
 
 The replacement keeps unsaved terrain edits, the camera, animation time and the pose and velocity of intact authored rigid bodies. Contact and sleep state start fresh against the new terrain. Other transient simulation state, including anonymous bodies, starts over. Stop a running game session before replacing a world. Generated model sets have no source file to replace.
 
-Tools can call `Scene::model_source`, `Scene::models_using_source` and `Scene::model_users` to inspect dependencies. The last query covers composed placements, procedural rules, rigs and actors, including disabled entities. Call `Scene::plan_model_import` or `Scene::plan_model_reimport` on the scene thread, `ModelImport::run` on a worker and `Scene::commit_model_import` on the scene thread. Keep the returned inverse for undo. Source scanning is explicit and does no per-frame work.
+Tools can call `Scene::model_source`, `Scene::models_using_source` and `Scene::model_users` to inspect dependencies. The last query covers composed placements, procedural rules, rigs and actors, including disabled entities. Call `Scene::plan_model_import` or `Scene::plan_model_reimport` on the scene thread, `ModelImport::run` on a worker and `Scene::commit_model_import` on the scene thread. Keep the returned inverse for undo. Capture `Scene::import_catalog` on the authoring thread. `ImportScanner::check` can run on a worker and shares fingerprints between recipes. Standalone players do no source checks.
 
 When `Scene::model_rule_layers` reports a dependency, use `Scene::plan_world_import` with the prepared import. Run `RebuildPlan::run` and `StagedScene::scene().build_voxels_at` on a worker. Prepare the new readers against that staged scene. Call `StagedScene::install_with` at the handoff, then replace the old readers and keep the inverse. Apply that inverse through `Scene::plan_world_change`. This path retains the original terrain stores. Changing the store layout is a separate operation.
 

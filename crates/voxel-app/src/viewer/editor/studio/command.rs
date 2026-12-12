@@ -71,6 +71,9 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("prefab ", "Place a linked prefab", ""),
     ("export ", "Save this branch as a new prefab", ""),
     ("package", "Build and verify a project folder", ""),
+    ("watch", "Linked import sources   notify | auto | off", ""),
+    ("changes", "Changed or missing import sources", ""),
+    ("checktime", "Read linked source hashes again", ""),
     ("verify ", "Check an existing build", ""),
     ("uses", "Find references to the asset in focus", "U"),
     (
