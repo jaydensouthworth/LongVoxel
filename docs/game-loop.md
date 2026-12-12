@@ -25,6 +25,31 @@ The default policy allows four fixed updates per frame. A hitch executes up to t
 
 `set_paused(true)` freezes the clock and its interpolation phase. `step_once` consumes one tick of input and shows the resulting pose. Resuming includes only the elapsed time the host supplies after the pause. A failed callback or physics step puts the loop in `State::Failed` so a partial update cannot be replayed. Call `stop` to join the worker, discard Play changes and collect the changed voxel bounds for a renderer. Dropping the loop also restores the scene.
 
+## Slow motion and fast-forward
+
+Set the multiplier between frames with `game.set_time_scale(0.25)?` for
+slow motion or `game.set_time_scale(4.)?` for fast-forward. Read it with
+`game.time_scale()`. Only future wall time changes rate. Fixed ticks,
+input order and the fractional progress of the current tick stay intact.
+Use `frame.sample_seconds` to drive [animation](voxel-animation.md#changing-an-actors-motion)
+at the same interpolated time as drawn bodies.
+
+The clock stores the multiplier in millionths. The rounded value must
+be positive and fit a `u32`. Call `set_paused(true)` to freeze the game.
+Pause and manual stepping preserve the selected speed. Checkpoints
+include the multiplier and any extra fractional digits. Older saves
+load at normal speed.
+
+Budget for the fastest mode. At 60 fixed ticks per game second, 4×
+speed needs eight updates per 30 Hz presentation frame. Increase
+`TimePolicy::max_steps_per_frame` to allow that work and leave room for
+uneven frame intervals. A game can use `frame.discarded` to tell when
+the requested speed exceeds its catch-up budget.
+
+The course test compares all 120 fixed positions and command results
+at 0.25×, 0.5×, 1×, 4× and 16×. It also checks normal speed at
+30, 60, 144, 250 and 1,000 presentation frames per second.
+
 ## Save game-owned state
 
 Use `GameLoop::start_saveable` when the game needs checkpoints. It computes the authored scene fingerprint once, before Play. A game that always starts fresh can keep using `start`. The ownership boundary is explicit. The game supplies its data, including any runtime entities it wants to restore. The engine captures the fixed clock, pause and interpolation phase, pending commands in submission order, and edits to the Play voxel layer.

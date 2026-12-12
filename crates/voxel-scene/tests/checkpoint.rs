@@ -110,7 +110,8 @@ fn paused_campaign_preserves_orders_fractional_time_and_lazy_terrain_across_two_
     for order in ORDERS {
         game.command_at(2, order)?;
     }
-    game.advance(Duration::from_millis(30), |_, _, _| Ok(()))?;
+    game.set_time_scale(2.)?;
+    game.advance(Duration::from_millis(15), |_, _, _| Ok(()))?;
     game.set_paused(true)?;
     assert_eq!(game.tick(), 1);
     game.scene().voxels()?.edit(|l| l.set(DEST, 1));
@@ -129,6 +130,7 @@ fn paused_campaign_preserves_orders_fractional_time_and_lazy_terrain_across_two_
     assert!(!file.recovered);
     assert_eq!(file.value.scene(), "sector");
     assert_eq!(file.value.clock().tick(), 1);
+    assert_eq!(file.value.clock().time_scale(), 2.);
     assert_eq!(
         file.value
             .clock()
@@ -138,6 +140,7 @@ fn paused_campaign_preserves_orders_fractional_time_and_lazy_terrain_across_two_
         ORDERS
     );
     let (mut game, mut state) = file.value.resume(&mut scene, policy)?;
+    assert_eq!(game.time_scale(), 2.);
     assert_eq!(game.state(), State::Paused);
     assert_eq!(state.technology, 8);
     let voxels = game.scene().voxels()?;
@@ -145,7 +148,7 @@ fn paused_campaign_preserves_orders_fractional_time_and_lazy_terrain_across_two_
     assert_eq!(voxels.voxel(DEST), 1);
     game.scene().edit_storage_status()?;
     game.set_paused(false)?;
-    let frame = game.advance(Duration::from_millis(4), |_, tick, cmds| {
+    let frame = game.advance(Duration::from_millis(2), |_, tick, cmds| {
         assert_eq!(tick.number, 2);
         assert_eq!(cmds, ORDERS);
         state.technology += 1;
@@ -159,6 +162,7 @@ fn paused_campaign_preserves_orders_fractional_time_and_lazy_terrain_across_two_
         .value
         .resume(&mut scene, policy)?;
     assert_eq!(game.tick(), 2);
+    assert_eq!(game.time_scale(), 2.);
     assert_eq!(state.technology, 9);
     assert_eq!(game.scene().voxels()?.voxel(DEST), 1);
     assert!(game.clock()?.pending().next().is_none());

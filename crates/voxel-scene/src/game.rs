@@ -45,6 +45,9 @@ pub struct Frame {
     pub discarded: u128,
     /// Interpolation between the last two fixed poses, including BodyPose::at.
     pub alpha: f64,
+    /// Interpolated game time for drawing animation and other effects
+    /// alongside the two fixed poses. Frozen during pause.
+    pub sample_seconds: f64,
     pub snapshot: Option<Arc<Snapshot>>,
 }
 
@@ -53,6 +56,32 @@ pub struct Frame {
 // integer rate from a simulation's rounded single-precision dt.
 const HZ_SCALE: f64 = 10_000.;
 const TICK: u128 = 1_000_000_000 * HZ_SCALE as u128;
+// Time scale in millionths. Carry even a fraction of a clock unit over
+// speed changes. Store the extra digits separately in saves so old phase
+// values and saves made at normal speed retain their original meaning.
+const NORMAL: u32 = 1_000_000;
+const SCALED_TICK: u128 = TICK * NORMAL as u128;
+
+fn normal() -> u32 {
+    NORMAL
+}
+fn is_normal(scale: &u32) -> bool {
+    *scale == NORMAL
+}
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+fn accumulate(phase: u128, elapsed: Duration, rate: u64, scale: u32) -> (u128, u128) {
+    // Even Duration::MAX times a u32 rate fits u128. Split off whole
+    // ticks before multiplying by scale so the largest speed also fits.
+    let units = elapsed.as_nanos() * u128::from(rate);
+    let scale = u128::from(scale);
+    let whole = (units / TICK) * scale;
+    let fraction = phase + (whole % u128::from(NORMAL)) * TICK + (units % TICK) * scale;
+    let due = whole / u128::from(NORMAL) + fraction / SCALED_TICK;
+    (due, fraction % SCALED_TICK)
+}
 
 /// The host serializes this beside its game and physics state. The clock
 /// alone cannot recreate a simulation or a game's callback-owned state.
@@ -61,6 +90,10 @@ const TICK: u128 = 1_000_000_000 * HZ_SCALE as u128;
 pub struct GameClock<C> {
     tick: u64,
     phase: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    phase_remainder: u32,
+    #[serde(default = "normal", skip_serializing_if = "is_normal")]
+    scale_ppm: u32,
     dt: f64,
     rate: u64,
     limit: u32,
@@ -74,17 +107,23 @@ impl<C> GameClock<C> {
         self.tick
     }
 
+    pub fn time_scale(&self) -> f64 {
+        f64::from(self.scale_ppm) / f64::from(NORMAL)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.dt.is_finite()
                 && self.dt > 0.
-                && self.rate > 0
+                && (1..=u64::from(u32::MAX)).contains(&self.rate)
+                && self.scale_ppm > 0
                 && self.rate == (HZ_SCALE / self.dt).round() as u64
                 && self.limit > 0,
             "invalid saved clock rate or catch-up budget"
         );
         ensure!(
             u128::from(self.phase) < TICK
+                && self.phase_remainder < NORMAL
                 && self.tick < u64::MAX
                 && self.commands.keys().all(|t| *t > self.tick),
             "invalid saved clock phase or command tick"
@@ -106,6 +145,7 @@ pub struct GameLoop<'a, C> {
     dt: f64,
     rate: u64,
     phase: u128,
+    scale_ppm: u32,
     tick: u64,
     limit: u32,
     state: State,
@@ -153,6 +193,7 @@ impl<'a, C> GameLoop<'a, C> {
             dt,
             rate: (HZ_SCALE / dt).round() as u64,
             phase: 0,
+            scale_ppm: NORMAL,
             tick: 0,
             limit: policy.max_steps_per_frame,
             state: State::Running,
@@ -168,6 +209,27 @@ impl<'a, C> GameLoop<'a, C> {
     pub fn state(&self) -> State {
         self.state
     }
+
+    /// How many game seconds accrue per wall second before the catch-up
+    /// limit. Pause and single-step leave this value alone.
+    pub fn time_scale(&self) -> f64 {
+        f64::from(self.scale_ppm) / f64::from(NORMAL)
+    }
+
+    /// Change the rate of future wall time, keeping the fixed timestep,
+    /// fractional progress and queued command ticks. The multiplier is
+    /// rounded to millionths. Use `set_paused` to stop time.
+    pub fn set_time_scale(&mut self, multiplier: f64) -> Result<()> {
+        ensure!(self.state != State::Failed, "cannot retime a failed game");
+        let scaled = (multiplier * f64::from(NORMAL)).round();
+        ensure!(
+            (1. ..=f64::from(u32::MAX)).contains(&scaled),
+            "invalid time scale {multiplier}"
+        );
+        self.scale_ppm = scaled as u32;
+        Ok(())
+    }
+
     pub fn scene(&self) -> &Scene {
         self.scene
     }
@@ -183,7 +245,9 @@ impl<'a, C> GameLoop<'a, C> {
         );
         Ok(GameClock {
             tick: self.tick,
-            phase: self.phase as u64,
+            phase: (self.phase / u128::from(NORMAL)) as u64,
+            phase_remainder: (self.phase % u128::from(NORMAL)) as u32,
+            scale_ppm: self.scale_ppm,
             dt: self.dt,
             rate: self.rate,
             limit: self.limit,
@@ -215,7 +279,9 @@ impl<'a, C> GameLoop<'a, C> {
             "saved clock and restored simulation steps differ"
         );
         self.tick = saved.tick;
-        self.phase = saved.phase.into();
+        self.phase =
+            u128::from(saved.phase) * u128::from(NORMAL) + u128::from(saved.phase_remainder);
+        self.scale_ppm = saved.scale_ppm;
         self.commands = saved.commands;
         self.show_current = saved.show_current;
         self.set_paused(saved.paused)
@@ -284,14 +350,20 @@ impl<'a, C> GameLoop<'a, C> {
     }
 
     fn frame(&self, steps: u32, discarded: u128) -> Frame {
+        let alpha = if self.show_current {
+            1.
+        } else {
+            self.phase as f64 / SCALED_TICK as f64
+        };
         Frame {
             tick: self.tick,
             steps,
             discarded,
-            alpha: if self.show_current {
-                1.
+            alpha,
+            sample_seconds: if self.tick == 0 {
+                0.
             } else {
-                self.phase as f64 / TICK as f64
+                ((self.tick - 1) as f64 + alpha) * self.dt
             },
             snapshot: self.snapshot.clone(),
         }
@@ -311,10 +383,9 @@ impl<'a, C> GameLoop<'a, C> {
         if self.state == State::Paused {
             return Ok(self.frame(0, 0));
         }
-        let accumulated = self.phase + elapsed.as_nanos() * u128::from(self.rate);
-        let due = accumulated / TICK;
+        let (due, phase) = accumulate(self.phase, elapsed, self.rate, self.scale_ppm);
         let steps = due.min(u128::from(self.limit)) as u32;
-        self.phase = accumulated % TICK;
+        self.phase = phase;
         for _ in 0..steps {
             self.update(&mut control)?;
         }

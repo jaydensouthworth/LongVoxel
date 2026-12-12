@@ -27,7 +27,7 @@ struct Trace {
     scores: Vec<i32>,
 }
 
-fn play(fps: u64) -> Trace {
+fn play(fps: u64, multiplier: f64) -> Trace {
     let mut scene = open(COURSE);
     let scores = Arc::new(Mutex::new(Vec::new()));
     let out = scores.clone();
@@ -39,6 +39,7 @@ fn play(fps: u64) -> Trace {
         Ok(())
     })
     .unwrap();
+    game.set_time_scale(multiplier).unwrap();
     for (tick, value) in [(2, 2), (2, 3), (37, 4), (119, 5)] {
         game.command_at(tick, value).unwrap();
     }
@@ -48,7 +49,9 @@ fn play(fps: u64) -> Trace {
     let mut empty_frames = 0;
     let mut interpolated = false;
     let mut previous_display = None;
-    for frame in 1..=2 * fps {
+    let frames = (2. * fps as f64 / multiplier) as u64;
+    let mut seconds = 0.;
+    for frame in 1..=frames {
         let end = frame * 1_000_000_000 / fps;
         let result = game
             .advance(Duration::from_nanos(end - last), |scene, tick, commands| {
@@ -67,6 +70,8 @@ fn play(fps: u64) -> Trace {
         assert!(result.alpha >= 0. && result.alpha <= 1.);
         assert_eq!(result.tick, result.snapshot.as_ref().unwrap().step);
         assert_eq!(result.discarded, 0);
+        assert!(result.sample_seconds >= seconds);
+        seconds = result.sample_seconds;
         let displayed = result.snapshot.as_ref().unwrap().bodies[0]
             .at(result.alpha as f32)
             .pos;
@@ -79,7 +84,7 @@ fn play(fps: u64) -> Trace {
         last = end;
     }
     assert_eq!(game.tick(), 120);
-    if fps > 60 {
+    if fps as f64 > 60. * multiplier {
         assert!(empty_frames > 0 && interpolated);
     }
     positions.push(
@@ -102,9 +107,12 @@ fn play(fps: u64) -> Trace {
 
 #[test]
 fn physics_and_game_commands_are_identical_at_different_presentation_rates() {
-    let baseline = play(30);
+    let baseline = play(30, 1.);
     for fps in [60, 144, 250, 1000] {
-        assert_eq!(play(fps), baseline);
+        assert_eq!(play(fps, 1.), baseline);
+    }
+    for speed in [0.25, 0.5, 4., 16.] {
+        assert_eq!(play(256, speed), baseline);
     }
 }
 
@@ -366,5 +374,109 @@ fn editor_play_voxel_checkpoint_restores_shapes_and_pages_without_authoring() ->
     assert_eq!(scene.voxels()?.voxel(far), 0);
     assert_eq!(authored.voxel([0, -1, 0]), 2);
     assert_eq!(rendered_cell(far), 0);
+    Ok(())
+}
+
+#[test]
+fn scaling_time_only_changes_future_elapsed_and_never_spends_a_paused_frame() -> Result<()> {
+    let mut scene = open(STATIC);
+    let policy = TimePolicy {
+        fallback_hz: 20,
+        max_steps_per_frame: 4,
+    };
+    let mut game = GameLoop::<i32>::start(&mut scene, policy)?;
+    let mut log = Vec::new();
+    let mut tick = |_: &mut Scene, tick: voxel_scene::game::FixedTick, commands: &[i32]| {
+        assert_eq!(tick.dt, 0.05);
+        log.extend(commands.iter().map(|&n| (tick.number, n)));
+        Ok(())
+    };
+    game.command_at(2, 14)?;
+    game.command_at(2, 35)?;
+    game.command_at(8, 52)?;
+    assert_eq!(game.time_scale(), 1.);
+    let original = ron::to_string(&game.clock()?)?;
+    assert!(!original.contains("scale_ppm") && !original.contains("phase_remainder"));
+    let a = game.advance(Duration::from_millis(75), &mut tick)?;
+    assert_eq!((a.tick, a.alpha, a.sample_seconds), (1, 0.5, 0.025));
+    game.set_time_scale(0.25)?;
+    for speed in [0., -2., 0.0000001, f64::NAN, f64::INFINITY, f64::MAX] {
+        assert!(game.set_time_scale(speed).is_err());
+        assert_eq!(game.time_scale(), 0.25);
+    }
+    let slow = game.advance(Duration::from_millis(50), &mut tick)?;
+    assert_eq!((slow.tick, slow.alpha), (1, 0.75));
+    game.set_paused(true)?;
+    game.set_time_scale(4.)?;
+    let frozen = game.advance(Duration::MAX, &mut tick)?;
+    assert_eq!(frozen.sample_seconds, slow.sample_seconds);
+    let next = game.step_once(&mut tick)?;
+    assert_eq!((next.tick, next.sample_seconds), (2, 0.1));
+    game.set_paused(false)?;
+    let hitch = game.advance(Duration::from_millis(103), &mut tick)?;
+    assert_eq!((hitch.tick, hitch.discarded, hitch.alpha), (6, 4, 0.24));
+    let caught = game.advance(Duration::from_millis(22), &mut tick)?;
+    assert_eq!((caught.tick, caught.alpha), (8, 0.));
+    assert_eq!(log, [(2, 14), (2, 35), (8, 52)]);
+    game.stop()?;
+    Ok(())
+}
+
+#[test]
+fn fast_forward_is_bounded_even_for_the_largest_wall_duration() -> Result<()> {
+    let mut scene = open(STATIC);
+    let mut game = GameLoop::<()>::start(
+        &mut scene,
+        TimePolicy {
+            fallback_hz: u16::MAX,
+            max_steps_per_frame: 2,
+        },
+    )?;
+    game.set_time_scale(4096.)?;
+    let frame = game.advance(Duration::MAX, |_, _, _| Ok(()))?;
+    let expected = Duration::MAX.as_nanos() * u128::from(u16::MAX) * 4096;
+    assert_eq!(frame.tick, 2);
+    assert_eq!(frame.discarded, expected / 1_000_000_000 - 2);
+    let alpha = (expected % 1_000_000_000) as f64 / 1e9;
+    assert!((frame.alpha - alpha).abs() < 1e-15);
+    game.stop()?;
+    Ok(())
+}
+
+#[test]
+fn scaled_subnanosecond_progress_survives_partitions_and_clock_serialization() -> Result<()> {
+    let mut scene = open(STATIC);
+    let policy = TimePolicy {
+        fallback_hz: 25,
+        max_steps_per_frame: 8,
+    };
+    let mut game = GameLoop::<()>::start(&mut scene, policy)?;
+    game.set_time_scale(0.333333)?;
+    // One million nanoseconds is 333333 game ns. Partition it so that
+    // the first save falls on a fractional nanosecond.
+    game.advance(Duration::from_nanos(1), |_, _, _| Ok(()))?;
+    let save = ron::to_string(&game.clock()?)?;
+    // A quarter of one clock unit remains beyond the legacy phase.
+    assert!(save.contains("phase_remainder:250000"));
+    assert_eq!(game.clock()?.time_scale(), 0.333333);
+    game.stop()?;
+    let mut game = GameLoop::<()>::start(&mut scene, policy)?;
+    for invalid in [
+        save.replace("scale_ppm:333333", "scale_ppm:0"),
+        save.replace("phase_remainder:250000", "phase_remainder:1000000"),
+    ] {
+        assert!(game.restore_clock(ron::from_str(&invalid)?).is_err());
+    }
+    game.restore_clock(ron::from_str(&save)?)?;
+    assert_eq!(game.time_scale(), 0.333333);
+    for _ in 0..999 {
+        game.advance(Duration::from_nanos(1001), |_, _, _| Ok(()))?;
+    }
+    game.set_time_scale(1.)?;
+    let almost = game.advance(Duration::from_nanos(39_666_666), |_, _, _| Ok(()))?;
+    assert_eq!(almost.tick, 0);
+    let finish = game.advance(Duration::from_nanos(1), |_, _, _| Ok(()))?;
+    assert_eq!((finish.tick, finish.alpha), (1, 0.));
+    game.stop()?;
     Ok(())
 }
