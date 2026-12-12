@@ -1,0 +1,12 @@
+// Reuse the Switchback companies on a forested shelf facing the range.
+(
+    format: 1, name: "ridgeline", role: Scene, needs: ["alpine"],
+    layers: [File("../switchback/switchback.scene.ron")],
+    over: (entities: {
+        "camp": (parts: {"Transform": (at: (45088, 1735, 11680))}),
+        "spawn": (parts: {
+            "Transform": (at: (45088, 1840, 12064), rot: YawPitch(-90.0, -17.0)),
+            "viewer:flight": (speed_m_s: 0.0, over_ground_m: 110.0, weave_rad: 0.045),
+        }),
+    }),
+)

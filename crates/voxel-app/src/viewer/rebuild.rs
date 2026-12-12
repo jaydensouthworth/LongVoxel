@@ -223,6 +223,7 @@ impl App {
                     result.room,
                     gpu.memory_available().map(Budget::replacement),
                     true,
+                    gpu.props.limits.max_storage_buffer_range,
                 )?;
                 let transfer = WorldUpload::new(gpu, result.world, nodes, mats)?;
                 let (_, total) = transfer.progress();

@@ -47,6 +47,7 @@ struct Args {
     width: u32,
     height: u32,
     out: std::path::PathBuf,
+    depth_out: Option<std::path::PathBuf>,
     frames: u32,
     /// `--scene <name|path>`: the scene to open - one of the project's by
     /// its name, or a scene file.
@@ -247,6 +248,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         width: 2560,
         height: 1440,
         out: "out.png".into(),
+        depth_out: None,
         frames: 48,
         scene: "alpine".into(),
         pos: None,
@@ -343,6 +345,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--width" => a.width = val().parse().unwrap(),
             "--height" => a.height = val().parse().unwrap(),
             "--out" => a.out = val().into(),
+            "--depth-out" => a.depth_out = Some(val().into()),
             "--audio-out" => a.audio_out = Some(val().into()),
             "--audio-seconds" => a.audio_seconds = val().parse().unwrap(),
             "--frames" => a.frames = val().parse().unwrap(),
@@ -3482,6 +3485,10 @@ fn main() -> Result<()> {
         args.pitch_deg = stop.pitch_deg;
     }
     let args = args;
+    if let Some(path) = &args.depth_out {
+        anyhow::ensure!(!args.view, "--depth-out is a headless capture option");
+        anyhow::ensure!(path != &args.out, "--depth-out and --out must be distinct files");
+    }
     // where the camera starts: the build anchor unless told otherwise
     let cam_pos = {
         let mut p = args.view_pos.or(args.pos).unwrap_or_else(|| DVec3::from(scene.start().at));
@@ -3636,7 +3643,7 @@ fn main() -> Result<()> {
     let meshes = scene.meshes()?;
     let formations = animation::Formations::new(scene.crowd()?);
     let (event_loop, mut gpu) = match early_gpu { Some(device) => device, None => start_gpu()? };
-    let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget(&gpu), adapt)
+    let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget(&gpu), adapt, gpu.props.limits.max_storage_buffer_range)
         .context("initial world allocation at the requested render resolution and quality")?;
     if !deferred.is_empty() {
         log::info!(
@@ -4078,6 +4085,15 @@ fn main() -> Result<()> {
         pos.z,
         setup_for(cam, live.streamer()).clearance_vox * VOXEL_SIZE_M
     );
+    // A detached diagnostic camera can look down at a tree built for
+    // a high flyover. Frozen snapshots cannot request the missing grass.
+    if !streaming && cam.pos.distance(pos) * gen_angle >= 4. * VOXEL_SIZE_M as f64 {
+        log::warn!(
+            "streaming is disabled {:.1} m from the build point. Nearby voxels may be coarse. \
+             Use --pos to build around the camera or replace --no-stream with --settle-first",
+            cam.pos.distance(pos)
+        );
+    }
     if args.emitter_test {
         // (`--emitter-test`, emitter_test.rs: the same frames several
         // times over, each with a renderer of its own, made as the one
@@ -4847,6 +4863,17 @@ fn main() -> Result<()> {
         log::info!("wrote {}", args.out.display());
     }
 
+    if let Some(path) = &args.depth_out {
+        let mut depth = renderer.read_world_depth(&gpu)?;
+        let hits = depth.iter().filter(|m| m.is_finite()).count();
+        let far = depth.iter().filter(|m| m.is_finite() && **m >= 50_000.).count();
+        let max_m = depth.iter().copied().filter(|m| m.is_finite()).fold(0f32, f32::max);
+        if cfg!(target_endian = "big") {
+            for v in &mut depth { *v = f32::from_bits(v.to_bits().swap_bytes()); }
+        }
+        std::fs::write(path, bytemuck::cast_slice(&depth))?;
+        log::info!("world depth: {hits} hits, {far} at least 50 km, furthest {max_m:.1} m, wrote {}", path.display());
+    }
     #[cfg(debug_assertions)]
     if args.path.as_deref().is_some_and(|p| p.starts_with("bench:")) {
         assert_eq!(voxel_scene::effects::build_count(), effects_builds, "effects rebuilt during the benchmark flight");

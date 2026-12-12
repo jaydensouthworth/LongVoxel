@@ -68,7 +68,8 @@ fn draw(
     frame: Option<&Frame>,
     name: &str,
 ) -> Result<Vec<u8>> {
-    for _ in 0..6 {
+    // Compare at the same Halton ray offset on either side of a draw.
+    for _ in 0..8 {
         if let Some(f) = frame {
             r.set_crowd_frame(f)?;
         }
@@ -140,7 +141,18 @@ fn geometry_depth_lighting_and_clearing_at_both_world_signs() -> Result<()> {
         let over = view(models, camera, &[actor; 100])?;
         assert!(r.set_crowd_frame(&over).is_err());
         let blank = draw(&mut r, &gpu, camera, None, "empty")?;
+        let floor = r.read_world_depth(&gpu)?;
+        assert_eq!(floor.len(), blank.len() / 4);
+        assert!(floor[(SMALL[0] / 2) as usize].is_infinite());
+        let bottom = floor[(SMALL[0] * (SMALL[1] - 1) + SMALL[0] / 2) as usize];
+        assert!(
+            (bottom - 1. / 19f32.to_radians().sin()).abs() < 0.08,
+            "floor distance {bottom}"
+        );
         let first = draw(&mut r, &gpu, camera, Some(&near), "near")?;
+        let after = r.read_world_depth(&gpu)?;
+        let changed = floor.iter().zip(&after).filter(|(a, b)| a != b).count();
+        assert_eq!(changed, 0, "an overlay changed the world depth");
         let step = view(
             models,
             camera,

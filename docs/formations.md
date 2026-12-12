@@ -87,3 +87,36 @@ Rebuild after changing terrain or obstacles.
 motion across the generated terrain, submitted counts, placement and
 preview seeking. It also prints CPU timings. The native viewer benchmark
 measures the actual frame including the world and unit renderer.
+
+## Forest cameras and terrain detail
+
+| Scene | View | Suggested use |
+| --- | --- | --- |
+| `switchback` | Overhead in the Alpine valley | Inspect all sixteen moving formations and patrols |
+| `trailhead` | In the same valley at ground level | Check feet, wildflowers, trunks and near shadows |
+| `ridgeline` | Looking over a wooded ridge towards distant mountains | Check crowd occlusion and both world trees in one view |
+
+The rigs stand about 1.77 m high. Nearby ground cells are 6.25 cm
+wide. The generator draws small blades and flowers separately at this
+scale. At coarser levels their colour and coverage are combined with
+the ground.
+
+Use `--pos X,Y,Z` to move both the build point and the camera.
+`--view-pos X,Y,Z` keeps the original build point. Pair this with
+`--settle-first` for a still image after a long jump. Freezing a tree
+with `--no-stream` preserves the detail distribution at its build point.
+In particular, an overhead build frozen at the trailhead can show
+25 cm steps where a streamed camera sees individual grass blades.
+
+Run `python3 tools/measure/crowd_terrain.py /tmp/forest-check` from the
+project root after a release build. This captures the same view with
+three different build and streaming conditions, reconstructs heights
+from the depth buffer, then checks distant terrain in `ridgeline`.
+Use a new output directory. `--check-only` repeats the analysis.
+
+`voxel --depth-out ground.f32` writes a headless capture of the resolved
+voxel world depth in metres along each unit ray. The output is row-major
+from the top left, one little-endian float per pixel, with infinity for
+sky. Characters draw in a later pass and leave these values unchanged.
+Use `--no-cb` for individual ray measurements. Interleaved modes include
+reconstructed distances.

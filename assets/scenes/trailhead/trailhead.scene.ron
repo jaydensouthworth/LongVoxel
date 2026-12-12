@@ -1,0 +1,12 @@
+// Same forest and companies as Switchback. Build at ground level so
+// even a frozen capture has the 6.25 cm grass and understory from frame one.
+(
+    format: 1, name: "trailhead", role: Scene, needs: ["alpine"],
+    layers: [File("../switchback/switchback.scene.ron")],
+    over: (entities: {
+        "spawn": (parts: {
+            "Transform": (at: (28892, 1177.45, 30752), rot: YawPitch(-11.0, -5.0)),
+            "viewer:flight": (speed_m_s: 0.0, over_ground_m: 2.62, weave_rad: 0.06),
+        }),
+    }),
+)

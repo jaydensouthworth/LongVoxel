@@ -145,6 +145,7 @@ pub fn capacities(
     room: [f64; 2],
     budget: Option<Budget>,
     adaptive: bool,
+    max_storage_range: u32,
 ) -> Result<[u32; 2]> {
     let initial = resident(world);
     const LIMIT: u64 = u32::MAX as u64 - 63;
@@ -152,11 +153,12 @@ pub fn capacities(
         initial[0] <= LIMIT && initial[1] <= LIMIT,
         "initial geometry exceeds 32-bit GPU addressing"
     );
-    let wanted = [2 << 20, 32 << 20].map(|v| v as f64);
-    let mut caps = std::array::from_fn(|i| {
-        ((room[i] * 1.2 + wanted[i]).min(LIMIT as f64) as u64).max(initial[i])
-    });
-    caps[1] = caps[1].next_multiple_of(4);
+    let range = LIMIT.min(u64::from(max_storage_range));
+    ensure!(
+        initial[0] * 16 <= range && initial[1] <= range,
+        "resident tree exceeds the device storage-buffer range ({range} bytes)"
+    );
+    let mut caps = growth(initial, room, range);
     if let Some(budget) = budget {
         if !adaptive && bytes(initial) > budget.available() {
             log::warn!("requested geometry is {:.2} GB; the driver reports {:.2} GB free with {:.2} GB reserved for rendering; attempting the full initial allocation without extra streaming capacity", gb(bytes(initial)), gb(budget.free), gb(budget.renderer));
@@ -184,11 +186,45 @@ pub fn capacities(
     Ok(caps.map(|n| n as u32))
 }
 
+fn growth(initial: [u64; 2], room: [f64; 2], range: u64) -> [u64; 2] {
+    let nodes = ((room[0] * 1.2) as u64)
+        .saturating_add(2 << 20)
+        .clamp(initial[0], range / 16);
+    let usual = ((room[1] * 1.2) as u64).saturating_add(32 << 20);
+    // A high build anchor contains mostly inner nodes. Descending into
+    // a forest adds dense leaves (about 18 material bytes per new node
+    // on Switchback), even when the resident average is below ten.
+    // Preserve the normal budget for sparse worlds. On devices that
+    // have the space, cover 20 bytes per new node plus allocator slack.
+    let full_nodes = (room[0] as u64).max(initial[0]);
+    let leaves = (room[1] as u64)
+        .max(initial[1])
+        .saturating_add(nodes.saturating_sub(full_nodes) * 20)
+        .saturating_add(8 << 20);
+    let materials = usual
+        .max(leaves)
+        .clamp(initial[1], range & !3)
+        .next_multiple_of(4);
+    [nodes, materials]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::Path;
     use voxel_scene::{Overrides, Project, Registry};
+
+    #[test]
+    fn descending_from_a_sparse_view_reserves_materials_for_dense_leaves() {
+        let loaded = [96_019_443, 907_000_000];
+        let caps = growth(loaded, loaded.map(|n| n as f64), 2 << 30);
+        assert!(caps[0] > 107_000_000);
+        assert!(caps[1] > 1_200_000_000);
+        assert!(caps[1] - loaded[1] >= (caps[0] - loaded[0]) * 20);
+        let capped = growth(loaded, loaded.map(|n| n as f64), 1_600_000_000);
+        assert!(capped[0] * 16 <= 1_600_000_000 && capped[1] <= 1_600_000_000);
+        assert!(capped[0] >= loaded[0] && capped[1] >= loaded[1]);
+    }
 
     #[test]
     fn capacity_keeps_both_initial_arrays_and_fits_every_intermediate_budget() {
@@ -210,22 +246,22 @@ mod tests {
         };
         let initial = resident(&world);
         let room = [3600., 1100.];
-        let wanted = capacities(&world, room, None, true).unwrap();
+        let wanted = capacities(&world, room, None, true, u32::MAX).unwrap();
         let budget = |free| Budget { free, renderer: 0 };
-        assert!(capacities(&world, room, Some(budget(bytes(initial) - 1)), true).is_err());
+        assert!(capacities(&world, room, Some(budget(bytes(initial) - 1)), true, u32::MAX).is_err());
         assert_eq!(
-            capacities(&world, room, Some(budget(1)), false)
+            capacities(&world, room, Some(budget(1)), false, u32::MAX)
                 .unwrap()
                 .map(u64::from),
             initial
         );
         assert_eq!(
-            capacities(&world, room, Some(budget(u64::MAX)), true).unwrap(),
+            capacities(&world, room, Some(budget(u64::MAX)), true, u32::MAX).unwrap(),
             wanted
         );
         for extra in 0..800 {
             let have = bytes(initial) + extra;
-            let cap = capacities(&world, room, Some(budget(have)), true)
+            let cap = capacities(&world, room, Some(budget(have)), true, u32::MAX)
                 .unwrap()
                 .map(u64::from);
             assert!(cap[0] >= initial[0] && cap[1] >= initial[1] && cap[1] % 4 == 0);

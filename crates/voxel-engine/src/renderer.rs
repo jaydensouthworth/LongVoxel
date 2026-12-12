@@ -482,9 +482,10 @@ impl TraceRenderer {
                 gpu.create_storage_image("color-b", width, height, hdr, color_usage)?,
             ];
             let t_usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
+            let resolved_depth = t_usage | vk::ImageUsageFlags::TRANSFER_SRC;
             let t_img = [
-                gpu.create_storage_image("t-a", width, height, vk::Format::R32_SFLOAT, t_usage)?,
-                gpu.create_storage_image("t-b", width, height, vk::Format::R32_SFLOAT, t_usage)?,
+                gpu.create_storage_image("t-a", width, height, vk::Format::R32_SFLOAT, resolved_depth)?,
+                gpu.create_storage_image("t-b", width, height, vk::Format::R32_SFLOAT, resolved_depth)?,
             ];
             let t_near = [
                 gpu.create_storage_image("near-a", width, height, vk::Format::R32_SFLOAT, t_usage)?,
@@ -1294,6 +1295,10 @@ impl TraceRenderer {
 
     pub fn frame_set(&self, parity: usize) -> vk::DescriptorSet {
         self.dsets[parity]
+    }
+
+    pub(crate) fn world_depth(&self) -> &Image {
+        &self.t_img[self.last_parity]
     }
 
     pub fn output(&self) -> &Image {

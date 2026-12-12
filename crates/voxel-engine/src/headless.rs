@@ -420,6 +420,44 @@ impl HeadlessRenderer {
         self.inner.take_trace_stats()
     }
 
+    /// Resolved camera-ray distances to the voxel world in metres, in
+    /// row-major display order, before raster overlays. Sky is infinity.
+    /// A synchronous diagnostic readback. For exact rays capture at full
+    /// rate, since interleaved modes also contain reconstructed distances.
+    pub fn read_world_depth(&mut self, gpu: &Gpu) -> Result<Vec<f32>> {
+        let (w, h) = (self.inner.width, self.inner.height);
+        let src = self.inner.world_depth().raw;
+        let target = self.readback.raw;
+        gpu.one_shot(|d, cb| unsafe {
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(vk::ImageAspectFlags::COLOR).level_count(1).layer_count(1);
+            let transition = |from, to, src_stage, dst_stage, src_access, dst_access| {
+                let barrier = [vk::ImageMemoryBarrier2::default()
+                    .old_layout(from).new_layout(to)
+                    .src_stage_mask(src_stage).dst_stage_mask(dst_stage)
+                    .src_access_mask(src_access).dst_access_mask(dst_access)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(src).subresource_range(range)];
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barrier));
+            };
+            use vk::{AccessFlags2 as Access, ImageLayout as Layout, PipelineStageFlags2 as Stage};
+            transition(Layout::GENERAL, Layout::TRANSFER_SRC_OPTIMAL,
+                Stage::ALL_COMMANDS, Stage::COPY, Access::MEMORY_WRITE, Access::TRANSFER_READ);
+            let copy = [vk::BufferImageCopy::default()
+                .image_subresource(vk::ImageSubresourceLayers::default()
+                    .aspect_mask(vk::ImageAspectFlags::COLOR).layer_count(1))
+                .image_extent(vk::Extent3D { width: w, height: h, depth: 1 })];
+            d.cmd_copy_image_to_buffer(cb, src, Layout::TRANSFER_SRC_OPTIMAL, target, &copy);
+            transition(Layout::TRANSFER_SRC_OPTIMAL, Layout::GENERAL, Stage::COPY, Stage::ALL_COMMANDS,
+                Access::TRANSFER_READ, Access::MEMORY_READ | Access::MEMORY_WRITE);
+        })?;
+        let n = w as usize * h as usize;
+        let data = self.readback.mapped_slice().context("depth readback not mapped")?;
+        let depths: &[f32] = bytemuck::cast_slice(&data[..n * 4]);
+        Ok(depths.iter().map(|&v| if v > 1e29 { f32::INFINITY } else { v * crate::VOXEL_SIZE_M }).collect())
+    }
+
     /// The last rendered frame as rgba8.
     pub fn read_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
         let (w, h) = (self.inner.width, self.inner.height);
