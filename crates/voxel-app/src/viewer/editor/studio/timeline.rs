@@ -346,6 +346,7 @@ impl Editor {
         self.cancel_assets();
         self.close_browser();
         self.stop_piloting();
+        self.studio.state.prefab = None;
         self.studio.state.timeline = Some(Panel::new(clip));
         self.focus_dock(Focus::Assets);
         self.status(None);

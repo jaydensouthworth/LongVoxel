@@ -121,6 +121,7 @@ impl Editor {
         self.focus_dock(focus);
         if p == Prompt::Assets {
             self.studio.state.timeline = None;
+            self.studio.state.prefab = None;
         }
         if p == Prompt::Command {
             if let Some(panel) = self.studio.state.timeline.as_mut() {
@@ -373,6 +374,7 @@ impl Editor {
                 | Action::Material(_)
         ) {
             self.studio.state.timeline = None;
+            self.studio.state.prefab = None;
         }
         let key = match action {
             Action::Key(c) => Some((c, Mods::empty())),
@@ -404,6 +406,7 @@ impl Editor {
             Action::MenuDismiss => self.dismiss_menu(),
             Action::Caret(_) | Action::MenuInside => {}
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
+            Action::Prefab(op) => return self.prefab_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
             Action::Patrol(op) => return self.patrol_control(scene, op),
             Action::Material(op) => return self.material_control(scene, op),
@@ -658,6 +661,9 @@ impl Editor {
                 self.focus_dock(Focus::Inspector);
                 return Ok(Request::Changed);
             }
+            "overrides" if arg.is_empty() => Action::Prefab(prefab::Control::Open),
+            "fork" => return self.publish_prefab(scene, Some(arg)),
+            "share" if arg.is_empty() => return self.publish_prefab(scene, None),
             "enable" | "disable" | "reset" | "unpack" | "export" => {
                 let id = self.selected_id().context("Select an entity")?;
                 let change = match head {
@@ -673,6 +679,8 @@ impl Editor {
                 };
                 self.apply_and_select(scene, change, Some(id))?;
                 if head == "export" {
+                    self.studio.state.timeline = None;
+                    self.studio.state.prefab = None;
                     self.focus_dock(Focus::Assets);
                     let g = &mut self.studio.state.gallery;
                     g.filter(Filter::Prefabs);
@@ -738,6 +746,7 @@ impl Editor {
             }
             "place" | "prefab" | "mesh" | "sound" | "rig" | "formation" => {
                 self.studio.state.timeline = None;
+                self.studio.state.prefab = None;
                 let g = &mut self.studio.state.gallery;
                 g.query.clear();
                 g.filter(match head {
@@ -872,6 +881,7 @@ impl Editor {
             "tree" => Action::Focus(Focus::Tree),
             "assets" => {
                 self.studio.state.timeline = None;
+                self.studio.state.prefab = None;
                 Action::Focus(Focus::Assets)
             }
             "patrol" if arg.is_empty() => Action::Patrol(patrol::Control::Open),
@@ -1096,6 +1106,9 @@ impl Editor {
             if let Some(action) = self.timeline_key(key, mods, by, repeat) {
                 return self.perform(scene, live, action).map(Some);
             }
+        }
+        if let Some(op) = self.prefab_key(key, mods, chord == Some(KeyG), count, repeat) {
+            return self.perform(scene, live, op).map(Some);
         }
         if let Some(tab) = menu::Tab::shortcut(key, mods) {
             if !repeat {
@@ -1821,6 +1834,8 @@ impl Editor {
                 if state.input.is_none() && !panel.dragging() {
                     panel.scroll(lines);
                 }
+            } else if let Some(panel) = &mut state.prefab {
+                panel.scroll(lines);
             } else {
                 state.gallery.scroll(lines.signum());
             }

@@ -77,6 +77,7 @@ enum Row {
 pub(super) struct Inspector {
     owner: Option<Id>,
     pub(super) overrides: bool,
+    pub(super) linked: bool,
     revision: Option<u64>,
     layer: usize,
     collapsed: HashSet<String>,
@@ -209,10 +210,12 @@ impl Inspector {
         self.values.clear();
         self.rows.clear();
         self.overrides = false;
+        self.linked = false;
         let Some(row) = id.and_then(|id| scene.row_of(id)) else {
             return;
         };
         let rec = &scene.stage().entities()[row];
+        self.linked = rec.from.is_some() || scene.stage().template_member(row).is_some();
         let target = Target::Entity(rec.id.clone());
         self.single(Property::Name, "Name", rec.name.clone());
         self.single(
@@ -705,8 +708,17 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     };
     ui.icon(icon, 30., 74., 24., ACCENT);
     ui.label(55., 64., w - 110., Bold, 18., name, WHITE);
-    let source = if let Some(from) = &rec.from {
-        format!("{from}  /  prefab")
+    let source = if state.inspector.linked {
+        let outer = stage
+            .template_member(row)
+            .and_then(|m| stage.entity(&m.instance.0))
+            .unwrap_or(rec);
+        let name = outer.from.as_deref().unwrap_or("prefab");
+        if w >= 306. && !state.inspector.overrides {
+            format!("overrides / {name}")
+        } else {
+            "overrides".into()
+        }
     } else {
         stage
             .defined_in(row)
@@ -715,6 +727,31 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned()
+    };
+    let (x, color) = if state.inspector.linked {
+        let limit = if state.inspector.overrides {
+            w - 180.
+        } else {
+            w - 108.
+        };
+        let hot = ui.target(
+            51.,
+            76.,
+            limit,
+            22.,
+            Action::Prefab(super::prefab::Control::Open),
+        );
+        let color = if hot {
+            WHITE
+        } else if state.prefab.is_some() {
+            ACCENT
+        } else {
+            BLUE
+        };
+        ui.icon(Icon::Link, 62., 87., 15., color);
+        (76., color)
+    } else {
+        (55., MUTED)
     };
     if state.inspector.overrides {
         let hot = ui.target(w - 124., 77., 74., 21., Action::Revert);
@@ -727,9 +764,9 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
             ":revert",
             if hot { WHITE } else { GOLD },
         );
-        ui.label(55., 87., w - 184., Mono, 13., &source, MUTED);
+        ui.label(x, 87., w - 129. - x, Mono, 13., &source, color);
     } else {
-        ui.label(55., 87., w - 108., Mono, 13., &source, MUTED);
+        ui.label(x, 87., w - 53. - x, Mono, 13., &source, color);
     }
     let enabled = !rec.off;
     let hot = ui.target(w - 48., 55., 38., 40., Action::Enabled);

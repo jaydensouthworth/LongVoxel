@@ -290,6 +290,7 @@ impl Editor {
             self.focus_dock(Focus::Inspector);
             let state = &mut self.studio.state;
             state.timeline = None;
+            state.prefab = None;
             state.route = Some(route);
             return Ok(Request::Handled);
         }

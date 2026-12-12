@@ -477,9 +477,14 @@ impl Editor {
                 m.prompt("Edit material...", "m", "editmat ");
                 m.action("Import asset...", "i", A::Import);
                 m.prompt("Export prefab...", "", "export ").enabled = selected;
+                m.command("Prefab overrides", "", "overrides").enabled = s.inspector.linked;
+                m.prompt("Fork prefab...", "", "fork ").enabled = s.inspector.linked;
             }
             Tab::Selection => {
                 m.action("Frame", "f", A::Frame);
+                if s.inspector.linked {
+                    m.command("Prefab overrides", "", "overrides");
+                }
                 if s.inspector.has_camera() {
                     m.command("Pilot camera", "v", "pilot");
                     m.command("Align to viewport", "^Sh-F", "align");
@@ -667,7 +672,9 @@ impl Editor {
                 (Tab::Field, state.layout.inspector)
             }
             Focus::Assets => (
-                if state.gallery.get().is_some() {
+                if state.prefab.is_some() {
+                    Tab::Selection
+                } else if state.gallery.get().is_some() {
                     Tab::Asset
                 } else {
                     Tab::Assets

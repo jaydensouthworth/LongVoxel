@@ -239,6 +239,36 @@ preserve world poses. To reuse a branch, select its root and run
 `:export archway`. Find the new prefab in Assets. `:reset` clears overrides
 and `:unpack` makes ordinary entities from a linked instance.
 
+## Comparing prefab overrides
+
+Click **overrides** under a linked entity's name in the inspector. The
+same panel opens with `:overrides` or **Assets → Prefab overrides**. It
+uses the lower dock so you can inspect a child or change its properties
+while watching the comparison. Each row shows the member, property,
+inherited value and value in the active scene layer. Select a different
+instance to compare it, or an ordinary entity to return to Assets.
+
+| In the comparison | Action |
+| --- | --- |
+| `j` / `k`, `gg`, `G`, counts, wheel | Navigate changes |
+| Click a row, `Enter` or `l` | Select the member in the hierarchy and inspector |
+| Click the root name or `h` | Select the owning instance |
+| **revert** or `Delete` | Remove just this field change, component addition or component removal |
+| **fork** or `v` | Name a linked variant, switch this instance to it and reveal the new prefab in Assets |
+| **share** or `a` | Promote the instance's member changes to the scene's prefab definition |
+| **reset all** | Remove this layer's member overrides across the instance |
+| **unpack** | Convert the instance to ordinary entities, retaining their IDs |
+| `u` / `Ctrl+R` | Undo / redo |
+| `Esc` | Return to Assets |
+
+Try `:select first` and `:overrides` in Waystation. The entrance lamp
+has a local name and intensity. `:fork welcome` keeps those choices in
+a variant that follows the gate. `:share` applies changes to instances
+and named variants that use this definition. Local changes on other
+instances still win. These operations create new files, leave original
+source files intact and each take a single undo. Save with `Ctrl+S` to
+keep the new registration. See [named variants and shared changes](entity-templates.md#named-variants-and-shared-changes).
+
 ## Editing layered scenes
 
 **File → Scene layers** and `:layers` list the scene files from strongest

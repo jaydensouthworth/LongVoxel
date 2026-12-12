@@ -21,6 +21,7 @@ mod menu;
 mod motions;
 mod patrol;
 mod place;
+mod prefab;
 mod region;
 mod source;
 mod thumbnail;
@@ -90,6 +91,7 @@ enum Action {
     Region(RegionOp),
     Material(material::Control),
     Placement(place::Control),
+    Prefab(prefab::Control),
     Patrol(patrol::Control),
     Timeline(timeline::Control),
     Property(controls::Control),
@@ -169,6 +171,7 @@ struct State {
     audition: voxel_audio::Audition,
     listening: Option<String>,
     timeline: Option<timeline::Panel>,
+    prefab: Option<prefab::Panel>,
     route: Option<patrol::Route>,
     files: Option<files::Picker>,
     menu: Option<menu::Menu>,
@@ -214,12 +217,17 @@ impl State {
         let l = self.layout;
         let s = l.scale as f32;
         self.tree.update(scene, selected, l.tree.h as f32 / s);
+        if let Some(panel) = self.prefab.as_mut().filter(|_| self.playing.is_none()) {
+            if !panel.update(scene, selected, l.assets.h as f32 / s) {
+                self.prefab = None;
+            }
+        }
         if let Some(input) = self.input.as_ref().filter(|p| p.prompt == Prompt::Command) {
             self.line
                 .update(scene, selected, input, l.assets.h as f32 / s);
         } else if let Some(panel) = self.timeline.as_mut().filter(|_| self.playing.is_none()) {
             panel.layout(l.assets.h as f32 / s);
-        } else {
+        } else if self.prefab.is_none() || self.playing.is_some() {
             self.gallery
                 .update(scene, l.assets.w as f32 / s, l.assets.h as f32 / s);
         }
@@ -341,6 +349,7 @@ impl Editor {
         let state = &mut self.studio.state;
         state.focus = Focus::Assets;
         state.timeline = None;
+        state.prefab = None;
         state.gallery.reveal(name);
         state.dirty = true;
     }
@@ -638,6 +647,10 @@ impl Editor {
                         state.timeline.as_ref().filter(|_| state.playing.is_none())
                     {
                         panel.draw(ui, state);
+                    } else if let Some(panel) =
+                        state.prefab.as_ref().filter(|_| state.playing.is_none())
+                    {
+                        panel.draw(ui, state, scene);
                     } else {
                         gallery::draw(ui, state, scene, selected)
                     }

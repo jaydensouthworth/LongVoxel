@@ -2182,3 +2182,80 @@ fn select_voxel_corners_rotate_cut_paste_export_and_cancel_on_a_stale_read() -> 
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+#[test]
+fn override_dock_follows_members_and_one_undo_covers_each_prefab_operation() -> Result<()> {
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let dir = std::env::temp_dir().join(format!("lv-prefab-dock-{}", voxel_scene::IdText::mint()));
+    let reg = Registry::core();
+    p.package(
+        &dir,
+        &reg,
+        &PackageOptions {
+            scenes: ["waystation".into()].into(),
+            ..Default::default()
+        },
+    )?;
+    let file = Project::find(&dir)?.scene("waystation");
+    let open = || Scene::read(&file, &reg, &Default::default());
+    let mut s = open()?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    ex(&mut e, &mut s, "select first")?;
+    ex(&mut e, &mut s, "overrides")?;
+    let first = s.id("first").unwrap();
+    let light = s.id("first/lamp/light").unwrap();
+    keys(&mut e, &mut s, &[Digit2, KeyJ, Enter])?;
+    assert_eq!(e.selected_id(), Some(light));
+    assert!(e.studio.state.focus == Focus::Assets);
+    keys(&mut e, &mut s, &[Delete])?;
+    assert_eq!(s.template_diff(light)?.changes.len(), 1);
+    assert_eq!(
+        s.typed::<voxel_scene::effects::Light>(light)
+            .unwrap()
+            .intensity,
+        13.
+    );
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(s.template_diff(light)?.changes.len(), 2);
+    assert!(s.stack().dirty().is_empty());
+    keys(&mut e, &mut s, &[KeyV])?;
+    enter(&mut e, &mut s, "welcome")?;
+    assert!(e.studio.state.prefab.is_none());
+    assert_eq!(
+        e.studio.state.gallery.get(),
+        Some(&(gallery::Filter::Prefabs, "welcome".to_owned()))
+    );
+    assert_eq!(s.template_diff(first)?.template, "welcome");
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(s.template_diff(first)?.template, "gate");
+    send(&mut e, &mut s, KeyR, None, Mods::CONTROL)?;
+    assert_eq!(s.template_diff(first)?.template, "welcome");
+    ex(&mut e, &mut s, "select third/lamp/glass")?;
+    ex(&mut e, &mut s, "rename Amber")?;
+    ex(&mut e, &mut s, "overrides")?;
+    keys(&mut e, &mut s, &[KeyA])?;
+    assert_eq!(s.stage().entity("first/lamp/glass").unwrap().name, "Amber");
+    assert!(s.template_diff(s.id("third").unwrap())?.changes.is_empty());
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_ne!(s.stage().entity("first/lamp/glass").unwrap().name, "Amber");
+    assert_eq!(s.stage().entity("third/lamp/glass").unwrap().name, "Amber");
+    ex(&mut e, &mut s, "redo")?;
+    s.save()?;
+    let copy = open()?;
+    assert_eq!(copy.stage().entities(), s.stage().entities());
+    ex(&mut e, &mut s, "select sun")?;
+    e.studio.state.update(&s, e.selected_id());
+    assert!(e.studio.state.prefab.is_none());
+    assert!(s.id("third/lamp/glass").is_some());
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}

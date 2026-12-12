@@ -70,6 +70,13 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("place ", "Place a model or linked prefab", ""),
     ("prefab ", "Place a linked prefab", ""),
     ("export ", "Save this branch as a new prefab", ""),
+    ("overrides", "Inspect and revert prefab changes", ""),
+    ("fork ", "Create and switch to a linked prefab variant", ""),
+    (
+        "share",
+        "Apply overrides to this prefab in the current layer",
+        "",
+    ),
     ("reset", "Revert linked member or instance overrides", ""),
     (
         "unpack",
