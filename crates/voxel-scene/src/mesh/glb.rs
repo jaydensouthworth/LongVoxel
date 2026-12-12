@@ -390,6 +390,7 @@ fn animations(doc: &Document, blob: &[u8], asset: &mut Asset) -> Result<()> {
         let mut clip = Clip {
             seconds: 0.,
             channels: vec![],
+            events: Default::default(),
         };
         let mut seen = BTreeSet::new();
         for ch in animation.channels() {

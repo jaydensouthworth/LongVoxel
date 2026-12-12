@@ -52,6 +52,68 @@ Run `cargo test --release -p voxel-scene --test mesh measure_crowd_blending -- -
 to repeat. The Vulkan check also interrupts a blend at both signed
 2,000 km sites. The palette and visible pose stay unchanged at that instant.
 
+## Animation events
+
+Give a clip named markers for game code to read on its fixed clock.
+Markers run independently of the camera, renderer and pose sampling.
+[Walker](../assets/scenes/walker/walker.scene.ron) puts them directly in
+its `march` clip. [Courier](../assets/scenes/courier/courier.scene.ron)
+uses the `mesh` definition to attach markers to the GLB's named clips.
+
+```ron
+"mesh": {"fox": (file: "courier.glb", markers: {
+    "stride": [(t: 0.30, name: "foot.left"), (t: 0.90, name: "foot.right")],
+})},
+```
+
+Use nonempty names and times in increasing order, including either
+endpoint. Equal times retain their authored order. Loading rejects unknown
+GLB clip names, nonfinite times and times beyond a clip's duration.
+
+```rust
+use voxel_scene::animation::Events;
+
+let mut events = Events::new(4096);
+game.advance(elapsed, |_, tick, _| {
+    for event in events.for_tick(tick, Some(&walkers), Some(&couriers))? {
+        if event.name.starts_with("foot.") && !event.reverse {
+            contacts.push((event.actor, event.at_s));
+        }
+    }
+    Ok(())
+})?;
+```
+
+Pass `None` for an unused actor type. The result borrows reusable storage.
+It merges both sets by game time, then stable entity ID and actor type.
+Each crossing includes its clip, marker name, game and clip time,
+direction and signed cycle number. Collect once per fixed update.
+Rendering the same pose again cannot cause another sound or interaction.
+
+Use `between(from_s, to_s, voxels, meshes)` to query any interval. It
+excludes the departure instant and includes the arrival instant in either
+direction. A marker at zero fires upon reaching zero or wrapping. If a
+loop names both endpoints, both fire at the seam in playback order.
+Held poses, disabled actors and the GLB rest pose produce no events.
+Query up to a switch before calling `crossfade`. Only the new clip
+contributes events after a switch, even during an interrupted blend.
+
+The argument to `Events::new` limits crossings per query. A long seek
+that exceeds the budget returns an error with no partial result.
+Split that interval to replay all crossings, or seek the game clock
+without collecting if the player is skipping ahead.
+
+Two release runs on the Ryzen 7 9800X3D queried 1,024 couriers over
+3,000 fixed ticks after 300 warm-up ticks. Collecting and ordering
+contacts took 21.5–26.1 µs p99 with staggered strides and 46.5–46.8 µs
+p99 with all feet landing together. These figures exclude posing,
+rendering and audio.
+
+```sh
+cargo test -p voxel-scene --test animation_events
+cargo test --release -p voxel-scene --test animation_events measure_crowd_contacts -- --ignored --nocapture
+```
+
 ## Moving object frame cost
 
 The renderer sorts compact distance keys and keeps the nearest 4,096

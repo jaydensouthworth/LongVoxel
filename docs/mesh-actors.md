@@ -4,6 +4,8 @@ Run `voxel --view --scene courier` to see a GLB character in a voxel
 world. Tab pauses the current pose. Click a visible face to select the
 character, use Ctrl+D to copy it, move it with the arrow keys, then use
 Ctrl+Z to undo. The actor and its copy refer to the same asset.
+The stride clip carries two [footstep markers](voxel-animation.md#animation-events)
+that game code can query on the fixed clock.
 
 For a reproducible frame run the following command.
 

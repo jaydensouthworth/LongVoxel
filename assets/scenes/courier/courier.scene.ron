@@ -4,7 +4,9 @@
         "world": {"main": (voxel_m: 0.0625, depth: 5, block: 16, place_seed: 1)},
         "material": {"floor": (id: 1, look: Hard(albedo: (0.18, 0.23, 0.21)))},
         "layer": {"floor": (is: Generator(kind: "core:flat", with: (top_m: 8.0, surface: "floor")))},
-        "mesh": {"fox": (file: "courier.glb")},
+        "mesh": {"fox": (file: "courier.glb", markers: {
+            "stride": [(t: 0.30, name: "foot.left"), (t: 0.90, name: "foot.right")],
+        })},
     },
     entities: [
         (id: "sun", parts: {"Sun": (azimuth_deg: 340.0, elevation_deg: 39.0)}),

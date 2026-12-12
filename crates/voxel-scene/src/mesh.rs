@@ -3,6 +3,7 @@
 mod glb;
 mod pick;
 mod pose;
+use crate::animation::{events, ActorKind, Marker};
 use crate::{Cost, Id, Part, RefTo, Registry, Scene, Stage, WorldTransform};
 use anyhow::{ensure, Context, Result};
 use glam::{Affine3A, Vec3};
@@ -21,6 +22,9 @@ use voxel_engine::mesh::Geometry;
 #[serde(deny_unknown_fields)]
 pub struct Mesh {
     pub file: PathBuf,
+    /// Game-specific timing on named clips without modifying the GLB.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub markers: BTreeMap<String, Vec<Marker>>,
 }
 impl Part for Mesh {
     const NAME: &'static str = "mesh";
@@ -65,6 +69,10 @@ pub(crate) fn register(reg: &mut Registry) {
 }
 
 pub(crate) fn source_path(stage: &Stage, name: &str) -> Result<PathBuf> {
+    Ok(source(stage, name)?.0)
+}
+
+fn source(stage: &Stage, name: &str) -> Result<(PathBuf, Mesh)> {
     let mesh = stage
         .defs
         .get(Mesh::NAME)
@@ -78,10 +86,11 @@ pub(crate) fn source_path(stage: &Stage, name: &str) -> Result<PathBuf> {
     let layer = stage
         .def_field_written_in(Mesh::NAME, name, "file")
         .context("mesh has no source layer")?;
-    Ok(layer
+    let path = layer
         .parent()
         .context("mesh layer has no parent")?
-        .join(mesh.file))
+        .join(&mesh.file);
+    Ok((path, mesh))
 }
 
 const MAX_BYTES: usize = 128 << 20;
@@ -143,6 +152,7 @@ pub struct Actor {
     pub looping: bool,
     pub enabled: bool,
     mesh: usize,
+    started_s: Option<f64>,
     fade: Option<Box<crate::animation::playback::Fade<Local>>>,
 }
 
@@ -160,10 +170,16 @@ impl Scene {
         let mut out = Meshes::default();
         for (id, actor) in instances(self)? {
             if !out.names.contains_key(&actor.mesh) {
-                let path = source_path(self.stage(), &actor.mesh)?;
-                let asset = Asset::from_glb(&read_source(&path)?).with_context(|| {
+                let (path, def) = source(self.stage(), &actor.mesh)?;
+                let mut asset = Asset::from_glb(&read_source(&path)?).with_context(|| {
                     format!("loading mesh {:?} from {}", actor.mesh, path.display())
                 })?;
+                for (name, markers) in def.markers {
+                    let clip = asset.clips.get_mut(&name).with_context(|| {
+                        format!("markers on unknown clip {name:?} in mesh {:?}", actor.mesh)
+                    })?;
+                    clip.events = events::Track::compile(&name, clip.seconds, markers)?;
+                }
                 out.names.insert(actor.mesh.clone(), out.assets.len());
                 out.assets.push(asset);
             }
@@ -233,8 +249,34 @@ impl Meshes {
             phase_s: a.phase_s,
             looping: a.looping,
             enabled: true,
+            started_s: None,
             fade: None,
         })
+    }
+
+    pub(crate) fn gather_events(&self, interval: &mut events::Interval<'_>) -> Result<()> {
+        for a in self
+            .actors
+            .iter()
+            .filter(|a| a.enabled && !a.clip.is_empty())
+        {
+            let clip = self.assets[a.mesh]
+                .clips
+                .get(&a.clip)
+                .with_context(|| format!("unknown mesh clip {:?}", a.clip))?;
+            clip.events.gather(
+                interval,
+                events::Player {
+                    id: a.id,
+                    kind: ActorKind::Mesh,
+                    phase_s: a.phase_s,
+                    speed: a.speed,
+                    looping: a.looping,
+                    started_s: a.started_s,
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// Update instances without opening unchanged GLB files. Return false

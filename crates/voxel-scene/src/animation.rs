@@ -1,7 +1,9 @@
 //! Rigid voxel parts animated about authored attachment points.
+pub(crate) mod events;
 pub(crate) mod playback;
 use crate::{kinds::Rot, Id, Part, Registry, Scene, WorldTransform};
 use anyhow::{ensure, Context, Result};
+pub use events::{ActorKind, Event, Events, Marker};
 use glam::{DQuat, DVec3};
 pub use playback::Playback;
 use playback::{Fade, Source};
@@ -42,6 +44,8 @@ pub struct Clip {
     pub seconds: f64,
     #[serde(default)]
     pub looping: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub markers: Vec<Marker>,
     pub tracks: BTreeMap<String, Vec<Key>>,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -101,6 +105,7 @@ struct Compiled {
 struct CompiledClip {
     duration: f64,
     looping: bool,
+    events: events::Track,
     tracks: Vec<Vec<(f64, DVec3, DQuat)>>,
 }
 pub struct Actor {
@@ -114,6 +119,7 @@ pub struct Actor {
     pub grounded: bool,
     pub enabled: bool,
     rig: usize,
+    started_s: Option<f64>,
     fade: Option<Box<Fade<Local>>>,
 }
 struct Model {
@@ -335,11 +341,13 @@ impl Scene {
                             tracks[idx].push((k.t, k.offset.into(), rotation(k.rot)?));
                         }
                     }
+                    let events = events::Track::compile(&name, c.seconds, c.markers)?;
                     clips.insert(
                         name,
                         CompiledClip {
                             duration: c.seconds,
                             looping: c.looping,
+                            events,
                             tracks,
                         },
                     );
@@ -484,6 +492,7 @@ impl Animations {
             enabled: (root.scale - 1.).abs() < 1e-6,
             rig,
             looping: None,
+            started_s: None,
             fade: None,
         })
     }
@@ -538,7 +547,30 @@ impl Animations {
         a.phase_s = next.phase_s;
         a.speed = next.speed;
         a.looping = next.looping;
+        a.started_s = Some(start_s);
         a.fade = fade;
+        Ok(())
+    }
+
+    fn gather_events(&self, interval: &mut events::Interval<'_>) -> Result<()> {
+        for a in self.actors.iter().filter(|a| a.enabled) {
+            let clip = self
+                .rigs
+                .get(a.rig)
+                .and_then(|rig| rig.clips.get(&a.clip))
+                .with_context(|| format!("unknown voxel clip {:?}", a.clip))?;
+            clip.events.gather(
+                interval,
+                events::Player {
+                    id: a.id,
+                    kind: ActorKind::Voxel,
+                    phase_s: a.phase_s,
+                    speed: a.speed,
+                    looping: a.looping.unwrap_or(clip.looping),
+                    started_s: a.started_s,
+                },
+            )?;
+        }
         Ok(())
     }
 

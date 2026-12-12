@@ -61,6 +61,7 @@ impl Local {
 pub(super) struct Clip {
     pub seconds: f64,
     pub channels: Vec<Channel>,
+    pub events: crate::animation::events::Track,
 }
 pub(super) struct Channel {
     pub node: usize,
@@ -315,6 +316,7 @@ impl Meshes {
         a.phase_s = next.phase_s;
         a.speed = next.speed;
         a.looping = next.looping.unwrap_or(true);
+        a.started_s = Some(start_s);
         a.fade = fade;
         Ok(())
     }

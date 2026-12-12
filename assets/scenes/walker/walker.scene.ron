@@ -41,7 +41,10 @@
                 (name: "leg-right", model: "leg", parent: Some("torso"), at: (0, 0, 0.14), pivot: Some((2, 5, 2))),
                 (name: "shin-right", model: "shin", parent: Some("leg-right"), at: (0, -0.3125, 0), pivot: Some((1.5, 4, 1.5))),
                 (name: "boot-right", model: "shoe", parent: Some("shin-right"), at: (0, -0.25, 0), pivot: Some((2, 2, 2))),
-            ], clips: {"march": (seconds: 2.0, looping: true, tracks: {
+            ], clips: {"march": (seconds: 2.0, looping: true, markers: [
+                (t: 0.25, name: "foot.left"), (t: 0.75, name: "foot.right"),
+                (t: 1.25, name: "foot.left"), (t: 1.75, name: "foot.right"),
+            ], tracks: {
                 "torso": [ (t: 0.0, offset: (-0.24, 0, 0)), (t: 0.5, offset: (0, 0, 0.04)), (t: 1.0, offset: (0.24, 0, 0)), (t: 1.5, offset: (0, 0, -0.04)) ],
                 "leg-left": [ (t: 0.0, rot: YawPitch(0, 34)), (t: 0.5, rot: YawPitch(0, -34)), (t: 1.0, rot: YawPitch(0, 34)), (t: 1.5, rot: YawPitch(0, -34)) ],
                 "leg-right": [ (t: 0.0, rot: YawPitch(0, -34)), (t: 0.5, rot: YawPitch(0, 34)), (t: 1.0, rot: YawPitch(0, -34)), (t: 1.5, rot: YawPitch(0, 34)) ],
