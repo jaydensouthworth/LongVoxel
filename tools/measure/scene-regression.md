@@ -114,3 +114,27 @@ a fresh build. The release matched all 34 shader modules.
 | Flight | 0.0470 | 0.0439% |
 | Yard | 0.2327 | 0.0093% |
 | Yard with bodies | 0.1907 | 0.0078% |
+
+## Repeat after mesh reflections, reversed depth and sun visibility fixes
+
+Build `27bf053` completed all nine sections with 580 passing tests and
+65 opt-in tests skipped. The comparison with `df66c12` matched every
+line except the test counts, including the tree hashes and streaming
+checks. Both the lighting cache fingerprint and single-tree sun
+visibility changed intentionally. Use this run as the new lighting
+reference. The differences below exceed the previous repeat noise.
+
+| View | Mean maximum channel difference, out of 255 | Pixels beyond 8 |
+| --- | ---: | ---: |
+| Alpine, effects off | 0.0443 | 0.0569% |
+| Alpine, all effects | 0.0289 | 0.0241% |
+| Flight | 0.1243 | 0.2441% |
+| Yard | 0.6272 | 0.7193% |
+| Yard with bodies | 0.5631 | 0.7041% |
+
+In a separate control on `fcaeb2a`, changing only the sun range changed
+0.6807% of the yard-with-bodies pixels beyond 8. The stone sphere on
+the right now casts a shadow on the grass and shades its underside.
+With that fix held constant, changing the cache key changed 0.1468%
+beyond 8. The two sets overlap. See the parallel rows test in
+`local_lights` for a deterministic check of both fixes.

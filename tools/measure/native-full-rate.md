@@ -466,3 +466,25 @@ Fixed eighth again passed overall and missed during the hardest stretch.
 Two pairs of 12-second quarter flights rechecked the driver's idle gap.
 With `LV_GAP_MS=0` the 1% lows were 204.63 and 207.16 FPS. The normal gap
 gave 222.75 and 219.55 FPS. The gap remains enabled for heavy frames.
+
+### After separating the lighting cache keys
+
+Build `27bf053` ran the same four private 40-second Alpine flights at
+2560×1440 on the RTX 2080 SUPER. It kept effects, streaming, simulation,
+the full starting trees and the ordinary presentation gap. The release
+matched all 41 shader modules. Every viewer exited with code 0 before
+Gamescope returned 139 on shutdown.
+
+| Rate | Frames | Avg FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst four seconds p99 ms | Over 4 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eighth | 17,336 | 433.37 | 3.111 | 3.7608 | 265.90 | 4.008 | 0.288% |
+| Quarter | 13,214 | 330.33 | 3.679 | 4.5264 | 220.93 | 4.787 | 5.017% |
+| Adaptive | 21,311 | 532.74 | 2.381 | 3.0885 | 323.78 | 3.625 | 0.094% |
+| Full | 6,472 | 161.76 | 8.022 | 8.5976 | 116.31 | 9.277 | 99.954% |
+
+Adaptive held a 280 FPS target and chose sixteenth on 93% of frames,
+eighth on the rest. Eighth cleared 250 FPS over the flight and its
+worst four seconds missed by 0.008 ms. Quarter and full still need
+0.526 and 4.598 ms off their wall p99 to reach the target. The
+differences from the preceding runs are small enough to warrant
+repeats before attributing any improvement to the lookup change.

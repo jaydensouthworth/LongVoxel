@@ -117,3 +117,10 @@ interpolation. The following test measures the new independent voices.
 ```sh
 cargo test --release -p voxel-audio --test voices measure_native_blocks -- --ignored --nocapture
 ```
+
+A packaged `footsteps` player also ran against a local PulseAudio test
+sink. During warm-up and a six-second foreground run, the worker opened
+15 bursts of stereo output. Starts were 597–601 ms apart for the
+authored 600 ms interval, and all 15 had signal on both channels.
+This exercises the viewer, animation clock and device API up to the
+write calls. Playback latency on physical hardware remains unmeasured.
