@@ -503,13 +503,39 @@ impl BodyRenderer {
         Ok(())
     }
 
+    /// Replace the two model tables as a unit while the queue is idle.
+    /// No existing model is lost if the new prefab buffer cannot be allocated.
+    pub fn set_world_models(&mut self, gpu: &mut Gpu, table: Option<&crate::world::PrefabTable>, models: &[([u32; 3], &[u8])]) -> Result<()> {
+        self.validate_models(models)?;
+        if let Some(table) = table {
+            self.set_prefabs(gpu, table)?;
+        } else if !self.bounds.prefabs.is_empty() {
+            self.set_prefabs(gpu, &crate::world::PrefabTable {
+                block: 1, dims: Vec::new(), blocks: Vec::new(), nodes: 0..0, mats: 0..0,
+            })?;
+        }
+        self.write_models(models);
+        Ok(())
+    }
+
     pub fn set_models(&mut self, models: &[([u32; 3], &[u8])]) -> Result<()> {
+        self.validate_models(models)?;
+        self.write_models(models);
+        Ok(())
+    }
+
+    fn validate_models(&self, models: &[([u32; 3], &[u8])]) -> Result<()> {
         // Reject the whole table before touching a currently drawn model.
         check_model_sizes(models.iter().map(|m| m.0), 0)?;
         for (i, (dims, mats)) in models.iter().enumerate() {
             anyhow::ensure!(mats.len() == model_volume(*dims)?, "body model {i}: {} voxels for {dims:?}", mats.len());
         }
-        let out = self.models.mapped_slice_mut().context("body models not mapped")?;
+        self.models.mapped_slice().context("body models not mapped")?;
+        Ok(())
+    }
+
+    fn write_models(&mut self, models: &[([u32; 3], &[u8])]) {
+        let out = self.models.mapped_slice_mut().expect("validated model mapping");
         let mut word = MODEL_HEAD;
         for (i, (dims, mats)) in models.iter().enumerate() {
             let head = [word as u32, dims[0], dims[1], dims[2]];
@@ -523,7 +549,6 @@ impl BodyRenderer {
         self.bounds.models = models.iter().map(|(dims, _)| *dims).collect();
         self.model_count = models.len();
         self.dyn_base = word;
-        Ok(())
     }
 
     /// How many models can be made at run time, beside those given.

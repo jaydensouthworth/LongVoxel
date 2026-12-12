@@ -8,6 +8,7 @@ voxel --assets
 voxel --assets --scene waystation --uses template lantern
 voxel --assets --file assets/scenes/yard-mesh/models/buttress.mtl
 voxel --assets --uses material oak
+voxel --assets --scene arcade --uses model arch
 ```
 
 The first command lists the inputs for each scene under the project's
@@ -17,6 +18,9 @@ its OBJ import to the placed buttress. The fourth follows material names
 in LVM headers, built-in shapes, flat terrain and registered references.
 Give `--file` a project-relative or absolute path. A layer can add or
 remove arbitrary definitions, so the lookup marks the whole scene.
+The Arcade example shows a generated row layer and a freely placed
+entrance using the same imported model. [Replacing the arch](editor.md#rows-of-models)
+updates both in one undo step.
 
 ## In a tool
 

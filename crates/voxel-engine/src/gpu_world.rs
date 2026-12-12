@@ -8,6 +8,9 @@ use anyhow::{Context as _, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 
+mod upload;
+pub use upload::WorldUpload;
+
 /// Bytes of staged writes one frame can carry.
 pub const UPLOAD_SEGMENT: u64 = 8 << 20;
 
@@ -41,7 +44,13 @@ impl Drop for Pending<'_> {
 impl GpuWorld {
     /// Create the buffers at the given capacities and upload `world`.
     pub fn new(gpu: &mut Gpu, world: &World, node_cap: u32, mat_cap: u32) -> Result<Self> {
+        Self::allocate(gpu, world, node_cap, mat_cap, true)
+    }
+
+    fn allocate(gpu: &mut Gpu, world: &World, node_cap: u32, mat_cap: u32, immediate: bool) -> Result<Self> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
+        #[cfg(test)]
+        let usage = usage | vk::BufferUsageFlags::TRANSFER_SRC; // verify byte-for-byte readback
         let node_cap = node_cap.max(u32::try_from(world.nodes.len()).context("world exceeds the node index range")?).max(1);
         let material_bytes = world.materials_packed.len() as u64 * 4;
         let mat_cap = u32::try_from(u64::from(mat_cap.max(4)).max(material_bytes).div_ceil(4) * 4)
@@ -62,8 +71,12 @@ impl GpuWorld {
                 ("normals", bytemuck::cast_slice(&world.normals_packed)),
             ];
             for (buffer, (name, data)) in pending.buffers.iter().zip(payloads) {
-                pending.gpu.upload_to_buffer(buffer, 0, data)
-                    .with_context(|| format!("uploading {} bytes of world {name}", data.len()))?;
+                if immediate {
+                    pending.gpu.upload_to_buffer(buffer, 0, data)
+                        .with_context(|| format!("uploading {} bytes of world {name}", data.len()))?;
+                } else {
+                    anyhow::ensure!(data.len() as u64 <= buffer.size, "world {name} exceed upload capacity");
+                }
             }
             let buffer = pending.gpu.create_buffer("world-staging", staging,
                 vk::BufferUsageFlags::TRANSFER_SRC, MemoryLocation::CpuToGpu)?;
@@ -74,7 +87,7 @@ impl GpuWorld {
         })?;
         let [nodes, mats, normals, staging] = buffers.try_into().unwrap_or_else(|_| unreachable!());
         log::debug!(
-            "GPU world buffers: {} node records, {} material bytes, {} normal bytes uploaded; {} node slots, {} material bytes reserved",
+            "GPU world buffers: {} node records, {} material bytes, {} normal bytes; {} node slots, {} material bytes reserved",
             world.nodes.len(), material_bytes, world.normals_packed.len() * 4, node_cap, mat_cap
         );
         let material_pairs = world.material_pairs || crate::world::material_pairs_enabled();

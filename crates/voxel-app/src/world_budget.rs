@@ -10,6 +10,10 @@ pub struct Budget {
 }
 
 impl Budget {
+    /// The old world and renderer are still resident. Only a margin for
+    /// allocation granularity, uploads and other GPU users remains to reserve.
+    pub fn replacement(free: u64) -> Self { Self { free, renderer: 192 << 20 } }
+
     pub fn new(free: u64, width: u32, height: u32) -> Self {
         // Light cache (256 MiB), requests (24 MiB), sheet atlas (32 MiB),
         // queues, and body/particle buffers are present even at low resolution.

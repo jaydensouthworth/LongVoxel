@@ -39,10 +39,6 @@ impl Import {
             scene.model_file(name)?.is_some(),
             "generated models have no source file"
         );
-        ensure!(
-            scene.model_rule_layers(name)?.is_empty(),
-            "procedural placements need a world rebuild"
-        );
         if let Some(link) = scene.model_source(name)? {
             ui.path = link
                 .source
@@ -99,7 +95,7 @@ impl Import {
         Ok(())
     }
 
-    pub(super) fn panel(&self, scale: f64, notice: Option<&str>) -> Panel {
+    pub(super) fn panel(&self, scale: f64, notice: Option<&str>, rebuilding: bool) -> Panel {
         let size = [WIDTH, 180].map(|x| (x as f64 * scale).ceil() as u32);
         let mut p = Panel {
             rgba: [25, 31, 37, 255u8].repeat((size[0] * size[1]) as usize),
@@ -111,7 +107,14 @@ impl Import {
             |name| format!("Replace  {}", name.chars().take(16).collect::<String>()),
         );
         p.text(15., 8., 17., &title, [239, 244, 242]);
-        p.text(270., 8., 13., "Esc  Back", ACCENT);
+        let busy = rebuilding || self.worker.is_some();
+        p.text(
+            270.,
+            8.,
+            13.,
+            if busy { "Esc  Cancel" } else { "Esc  Back" },
+            ACCENT,
+        );
         p.text(
             15.,
             36.,
@@ -155,7 +158,9 @@ impl Import {
             15.,
             113.,
             15.,
-            if self.worker.is_some() {
+            if rebuilding {
+                "Preparing replacement…"
+            } else if self.worker.is_some() {
                 "Converting model…"
             } else if self.replace.is_some() {
                 "Enter   Reimport in place"
@@ -267,29 +272,20 @@ impl Editor {
         let replaced = ui.replace.is_some();
         let outcome = result.and_then(|prepared| {
             if let Some((name, grid)) = prepared.replacement() {
-                ensure!(
-                    scene.model_rule_layers(name)?.is_empty(),
-                    "procedural placements need a world rebuild"
-                );
                 if let Some(live) = live {
                     live.check_model_replacement(name, grid.size)?;
+                }
+                if !scene.model_rule_layers(name)?.is_empty() {
+                    self.rebuild_import(scene.plan_world_import(prepared)?)?;
+                    return Ok(false);
                 }
             }
             let asset = scene.commit_model_import(prepared)?;
             let changed = asset.undo.is_some();
+            self.show_model_revision(&asset);
             if let Some(change) = asset.undo {
                 self.remember_edit(change);
             }
-            let palette = self.palette.as_mut().expect("the active import palette");
-            if !palette.names.contains(&asset.name) {
-                palette.names.push(asset.name.clone());
-            }
-            palette.offset = palette.names.iter().position(|n| n == &asset.name).unwrap();
-            palette.members.clear();
-            palette.revision = Some(asset.path.clone());
-            palette.chosen = Some((asset.name.clone(), asset.grid));
-            palette.import = None;
-            palette.clear_query();
             let action = if !changed {
                 "Unchanged"
             } else if replaced {
@@ -305,6 +301,24 @@ impl Editor {
             log::warn!("import failed: {e:#}");
             anyhow::anyhow!("{}", e.root_cause())
         }))
+    }
+
+    pub(in crate::viewer::editor) fn show_model_revision(
+        &mut self,
+        asset: &voxel_scene::import::ImportedModel,
+    ) {
+        let Some(palette) = self.palette.as_mut() else {
+            return;
+        };
+        if !palette.names.contains(&asset.name) {
+            palette.names.push(asset.name.clone());
+        }
+        palette.offset = palette.names.iter().position(|n| n == &asset.name).unwrap();
+        palette.members.clear();
+        palette.revision = Some(asset.path.clone());
+        palette.chosen = Some((asset.name.clone(), asset.grid));
+        palette.import = None;
+        palette.clear_query();
     }
 }
 
@@ -323,6 +337,97 @@ mod tests {
             ensure!(Instant::now() < deadline, "timed out loading model");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn procedural_revision_keeps_history_until_install_and_survives_cancellation() -> Result<()> {
+        use voxel_scene::package::PackageOptions;
+        let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+        let dir = std::env::temp_dir().join(format!(
+            "lv-arcade-{}-{}",
+            std::process::id(),
+            voxel_scene::IdText::mint()
+        ));
+        let reg = Registry::core();
+        project.package(
+            &dir,
+            &reg,
+            &PackageOptions {
+                scenes: ["arcade".into()].into(),
+                sources: true,
+                ..Default::default()
+            },
+        )?;
+        let file = Project::find(&dir)?.scene("arcade");
+        let mut scene = Scene::read(&file, &reg, &Overrides::default())?;
+        let before = scene.model_file("arch")?.unwrap();
+        let id = scene.id("entrance");
+        let key = scene.cache_key("near", 0.01);
+        let recipe = before.with_extension("import.ron");
+        let data = std::fs::read_to_string(&recipe)?;
+        std::fs::write(&recipe, data.replace(r#"1: "stone""#, r#"1: "tile""#))?;
+        let mut e = Editor::default();
+        e.toggle(true);
+        let plain = ModifiersState::empty();
+        e.key(&mut scene, KeyCode::KeyA, plain)?;
+        e.key(&mut scene, KeyCode::KeyR, plain)?;
+        let submit = |e: &mut Editor, scene: &mut Scene| -> Result<_> {
+            e.import_key(scene, KeyCode::Enter, None, plain).unwrap()?;
+            assert!(!finish(e, scene)?);
+            assert!(e.rebuilding());
+            e.take_rebuild().unwrap().run()
+        };
+        let cancelled = submit(&mut e, &mut scene)?;
+        let output = cancelled.scene().model_file("arch")?.unwrap();
+        assert_ne!(output, before);
+        e.cancel_rebuild("Cancelled".into());
+        drop(cancelled);
+        assert!(!output.exists());
+        assert_eq!(scene.model_file("arch")?.unwrap(), before);
+        let staged = submit(&mut e, &mut scene)?;
+        let position = [2_000_001., 12., -2_000_001.];
+        let original_anchor = staged.scene().anchor();
+        let built = staged.scene().build_voxels_at(position, 0.012)?;
+        assert_eq!(staged.scene().anchor(), original_anchor);
+        assert!(
+            built.trees.len() == 2
+                && built
+                    .trees
+                    .iter()
+                    .all(|t| t.corner[0] > 0 && t.corner[2] < 0)
+        );
+        assert!(built.deferred.is_empty());
+        let (inverse, model) = staged.install(&mut scene)?;
+        e.finish_rebuild(&scene, inverse, model);
+        let active = scene.model_file("arch")?.unwrap();
+        assert_ne!(active, before);
+        assert_ne!(scene.cache_key("near", 0.01), key);
+        let action = |e: &mut Editor, scene: &mut Scene, key| -> Result<_> {
+            assert!(!e.key(scene, key, ModifiersState::CONTROL)?);
+            e.take_rebuild().unwrap().run()
+        };
+        let retry = action(&mut e, &mut scene, KeyCode::KeyZ)?;
+        let err = retry.install_with(&mut scene, || anyhow::bail!("device out of memory"));
+        assert!(err.is_err());
+        e.cancel_rebuild("Failed".into());
+        assert_eq!(scene.model_file("arch")?.unwrap(), active);
+        for (cmd, path) in [(KeyCode::KeyZ, &before), (KeyCode::KeyY, &active)] {
+            let staged = action(&mut e, &mut scene, cmd)?;
+            let (inverse, model) = staged.install(&mut scene)?;
+            e.finish_rebuild(&scene, inverse, model);
+            assert_eq!(&scene.model_file("arch")?.unwrap(), path);
+            assert_eq!(e.palette.as_ref().unwrap().revision.as_ref(), Some(path));
+        }
+        assert_eq!(scene.id("entrance"), id);
+        scene.save()?;
+        assert_eq!(
+            Scene::read(&file, &reg, &Overrides::default())?
+                .model_file("arch")?
+                .unwrap(),
+            active
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]

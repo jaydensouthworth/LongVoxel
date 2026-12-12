@@ -532,7 +532,7 @@ impl Editor {
             } else if let Some(browser) = &self.browser {
                 browser.panel(scale, self.notice.as_deref())
             } else if let Some(palette) = &self.palette {
-                palette.panel(scale, self.notice.as_deref())
+                palette.panel(scale, self.notice.as_deref(), self.rebuilding())
             } else {
                 Panel::draw(
                     self.selected.as_ref(),

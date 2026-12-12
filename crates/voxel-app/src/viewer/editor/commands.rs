@@ -142,17 +142,72 @@ struct Entry {
     change: Change,
     selection: Option<SelectionChange>,
     pose: Option<voxel_scene::change::TransformHistory>,
+    rebuild: bool,
 }
+
+#[derive(Clone, Copy)]
+enum Operation { Import, Undo, Redo }
 
 #[derive(Default)]
 pub(super) struct History {
     undo: Vec<Entry>,
     redo: Vec<Entry>,
+    pending: Option<(Operation, Option<voxel_scene::RebuildPlan>)>,
 }
 
 impl Editor {
+    pub(super) fn rebuild_import(&mut self, plan: voxel_scene::RebuildPlan) -> Result<()> {
+        self.rebuild(Operation::Import, plan)
+    }
+
+    fn rebuild(&mut self, op: Operation, plan: voxel_scene::RebuildPlan) -> Result<()> {
+        ensure!(self.history.pending.is_none(), "world rebuild already in progress");
+        self.history.pending = Some((op, Some(plan)));
+        self.status(Some("Rebuilding world   Esc cancel".into()));
+        Ok(())
+    }
+
+    pub fn rebuilding(&self) -> bool { self.history.pending.is_some() }
+
+    pub fn take_rebuild(&mut self) -> Option<voxel_scene::RebuildPlan> {
+        self.history.pending.as_mut()?.1.take()
+    }
+
+    pub fn cancel_rebuild(&mut self, message: String) {
+        self.history.pending = None;
+        self.status(Some(message));
+    }
+
+    /// Advance history only when both the replacement scene and the GPU
+    /// buffers are ready. Failure or cancellation leaves both stacks alone.
+    pub fn finish_rebuild(&mut self, scene: &Scene, change: Change, model: Option<voxel_scene::import::ImportedModel>) {
+        let (op, _) = self.history.pending.take().expect("active world request");
+        let entry = Entry { change, selection: None, pose: None, rebuild: true };
+        match op {
+            Operation::Import => self.remember_inverse(entry),
+            Operation::Undo => {
+                self.history.undo.pop();
+                self.history.redo.push(entry);
+            }
+            Operation::Redo => {
+                self.history.redo.pop();
+                self.history.undo.push(entry);
+            }
+        }
+        self.invalidate_handles();
+        self.picture = None;
+        if let Some(model) = model {
+            self.show_model_revision(&model);
+            self.status(Some(format!("Reimported {}", model.name)));
+        } else if let Err(error) = self.refresh_asset_layers(scene) {
+            self.status(Some(error.to_string()));
+        } else {
+            self.status(Some("World rebuilt".into()));
+        }
+    }
+
     pub(super) fn remember_edit(&mut self, change: Change) {
-        self.remember_inverse(Entry { change, selection: None, pose: None });
+        self.remember_inverse(Entry { change, selection: None, pose: None, rebuild: false });
     }
 
     pub(super) fn apply_edit(&mut self, scene: &mut Scene, change: Change) -> Result<()> {
@@ -161,7 +216,7 @@ impl Editor {
 
     fn apply_entry(&mut self, scene: &mut Scene, change: Change, selection: Option<SelectionChange>) -> Result<()> {
         let inverse = scene.apply(change)?;
-        self.remember_inverse(Entry { change: inverse, selection, pose: None });
+        self.remember_inverse(Entry { change: inverse, selection, pose: None, rebuild: false });
         Ok(())
     }
 
@@ -222,6 +277,11 @@ impl Editor {
                 let Some(next) = pending.last() else {
                     return Ok(false);
                 };
+                if next.rebuild {
+                    let plan = scene.plan_world_change(next.change.clone())?;
+                    self.rebuild(if command == Command::Undo { Operation::Undo } else { Operation::Redo }, plan)?;
+                    return Ok(false);
+                }
                 let (inverse, pose) = match &next.pose {
                     Some(pose) => {
                         let (change, reverse) = pose.apply(scene, next.change.clone())?;
@@ -232,7 +292,7 @@ impl Editor {
                 let selection = next.selection;
                 pending.pop();
                 if let Some(previous) = other.last_mut() { previous.pose = None; }
-                other.push(Entry { change: inverse, selection, pose });
+                other.push(Entry { change: inverse, selection, pose, rebuild: false });
                 if let Some(focus) = selection {
                     self.restore_selection(scene, if command == Command::Undo { focus.before } else { focus.after })?;
                 }
@@ -258,7 +318,7 @@ impl Editor {
         let preview = self.drag_preview.as_ref().context("no displayed pose")?;
         let inverse = preview.before.commit_field(scene, field)?;
         let pose = self.drag_preview.take().unwrap().before.into_history();
-        self.remember_inverse(Entry { change: inverse, selection: None, pose: Some(pose) });
+        self.remember_inverse(Entry { change: inverse, selection: None, pose: Some(pose), rebuild: false });
         self.refresh(scene, None)
     }
 

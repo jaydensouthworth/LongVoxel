@@ -8,6 +8,7 @@ mod graphics;
 use voxel_scene::graphics::TraceRate;
 mod input;
 mod latency;
+mod rebuild;
 use latency::LatencySample;
 mod tour;
 use input::{control_labels, restored_press, Control, GameplayInput};
@@ -43,6 +44,9 @@ pub struct ViewerConfig {
     /// The near world's prefabs: a body can be one of them (a tree
     /// come down).
     pub prefabs: Option<std::sync::Arc<voxel_engine::world::PrefabTable>>,
+    pub generation_angle: f64,
+    pub follow: bool,
+    pub exact_stream: bool,
     pub width: u32,
     pub height: u32,
     pub lod_bias: f32,
@@ -214,6 +218,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         scene,
         gpu: Some(gpu),
         world: Some(world),
+        rebuild: None,
         live: Some(live),
         window: None,
         surface_loader: None,
@@ -304,6 +309,7 @@ struct App {
     scene: voxel_scene::Scene,
     gpu: Option<Gpu>,
     world: Option<GpuWorld>,
+    rebuild: Option<Box<rebuild::Pending>>,
     /// The streamer, and the scene's simulation if it runs one; with
     /// them, what each frame does between the camera and the renderer
     /// (`Live::frame`). (None: the viewer is closing.)
@@ -896,6 +902,7 @@ impl App {
         }
         if self.editor.active {
             if let Some(result) = self.editor.poll_import(&mut self.scene, self.live.as_ref()) { self.finish_editor_change(result); }
+            self.poll_rebuild();
         }
         let timed = self.cfg.bench_secs > 0.0 || self.cfg.exit_after_s > 0.0;
         if self.needs_recreate {
@@ -1259,6 +1266,7 @@ impl App {
                 .as_mut()
                 .unwrap()
                 .record_packets(d, cb, slot, &stream_writes)?;
+            if let Some(replacement) = &mut self.rebuild { replacement.record(d, cb, slot)?; }
             // (where the trees' windows stand goes with the bytes, and
             // so does the renderer's hearing that the world it traces
             // has been edited: this is where a packet is applied)
@@ -1923,6 +1931,7 @@ impl App {
             }
         }
         if let Some(gpu) = &mut self.gpu {
+            if let Some(task) = self.rebuild.take() { task.destroy(gpu); }
             self.editor.destroy(gpu);
             if let Some((_, hud)) = self.hud.take() { hud.destroy(gpu); }
         }
@@ -2030,6 +2039,27 @@ impl App {
 
     fn handle_window_event(&mut self, el: &ActiveEventLoop, event: WindowEvent) {
         if self.editor.has_cancelled_drag_preview() { self.sync_drag_preview(); }
+        if self.editor.rebuilding() {
+            match &event {
+                WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                    if event.physical_key == PhysicalKey::Code(KeyCode::Escape) {
+                        self.cancel_rebuild("World rebuild cancelled".into());
+                    }
+                    return;
+                }
+                WindowEvent::MouseInput { button: winit::event::MouseButton::Left, state: ElementState::Pressed, .. } => {
+                    if let (Some(renderer), Some(swap)) = (&self.renderer, &self.swap) {
+                        let shown = shown_area(renderer.width, renderer.height, swap.surface.extent);
+                        if self.editor.rebuild_cancel_hit(shown) {
+                            self.cancel_rebuild("World rebuild cancelled".into());
+                        }
+                    }
+                    return;
+                }
+                WindowEvent::DroppedFile(_) | WindowEvent::MouseInput { .. } | WindowEvent::MouseWheel { .. } => return,
+                _ => {}
+            }
+        }
         match event {
             WindowEvent::DroppedFile(path) if self.editor.active => {
                 if let Err(e) = self.editor.import_dropped(&self.scene, &path) { self.editor.status(Some(e.to_string())); }

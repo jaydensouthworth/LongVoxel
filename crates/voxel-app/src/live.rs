@@ -39,6 +39,9 @@ use voxel_sim::physics::PhysStats;
 use voxel_sim::runner::{SimHandle, SnapshotOut};
 use voxel_sim::shape::VoxelShape;
 
+mod preview;
+pub(crate) use preview::Preview;
+
 /// What draws the world, as far as a frame here has to do with it: it is
 /// asked what its rays met too coarse and where the frame is seen from,
 /// and told where the content of the voxels has changed. (The window's
@@ -78,6 +81,7 @@ impl Picture for HeadlessRenderer {
 }
 
 /// What whoever makes the frames says of the streamer and of its picture.
+#[derive(Clone, Copy)]
 pub struct Options {
     /// Keep the detail centred on the camera. (Off, `--no-stream`: the
     /// tree stays as it was built, but for what is changed in it - that
@@ -296,7 +300,7 @@ impl Live {
                     },
                     1.0 / sim.dt()
                 );
-                let handle = SimHandle::spawn(sim);
+                let handle = if self.editing { SimHandle::spawn_paused(sim) } else { SimHandle::spawn(sim) };
                 handle.send(move |world| scene_sim::set_sky(world, sun, wind));
                 Stepped::Apart(handle)
             }
@@ -340,6 +344,8 @@ impl Live {
     pub fn streamer(&self) -> &Streamer {
         &self.streamer
     }
+
+    pub fn options(&self) -> Options { self.options }
 
     /// Is there a simulation?
     pub fn simulated(&self) -> bool {

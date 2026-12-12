@@ -133,8 +133,8 @@ impl Palette {
         self.preview.map(|p| p.bounds)
     }
 
-    pub(super) fn panel(&self, scale: f64, notice: Option<&str>) -> Panel {
-        if let Some(ui) = &self.import { return ui.panel(scale, notice); }
+    pub(super) fn panel(&self, scale: f64, notice: Option<&str>, rebuilding: bool) -> Panel {
+        if let Some(ui) = &self.import { return ui.panel(scale, notice, rebuilding); }
         let height = if self.layers.is_empty() {
             115
         } else if self.chosen.is_some() {
@@ -399,6 +399,15 @@ impl Editor {
         };
         p.queried = Some(key);
         Ok(())
+    }
+
+    pub fn rebuild_cancel_hit(&self, shown: vk::Rect2D) -> bool {
+        let (Some(cursor), Some(picture)) = (self.cursor, self.picture.as_ref()) else { return false };
+        let panel = picture.rect(area(shown));
+        self.palette.as_ref().is_some_and(|p| p.import.is_some())
+            && panel.holds(cursor)
+            && (cursor[0] - f64::from(panel.x)) / picture.scale >= 247.
+            && (cursor[1] - f64::from(panel.y)) / picture.scale < 30.
     }
 
     /// Returns Some when the palette has consumed the click. A successful placement is one history item.

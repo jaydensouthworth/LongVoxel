@@ -186,9 +186,24 @@ The model keeps its name. Placed entities keep their IDs, transforms and parents
 
 The `model.source.ron` beside each generated model lists the source, fallback and file fingerprints. It tracks the recipe, geometry and referenced OBJ material libraries. Paths within a project move with it. Links to external files are absolute. Only authoring tools read this metadata. The runtime can load the generated LVM without source art. A failed conversion, cancellation or stale result leaves the active revision in place.
 
-The viewer supports manual placements and animated rigs. Generated model sets have no file to replace. A model used in a procedural placement rule requires a world rebuild, so the viewer declines that replacement. The scene API exposes the affected layers through `Scene::model_rule_layers` and reports the rebuild through `Cost::World`.
+If a placement rule uses the model, reimport, undo and redo also rebuild the procedural world around the camera. Keep the original preview on screen while the worker builds both trees. Press **Esc** to cancel. The viewer uploads up to 1 MiB each frame and changes the active world and history together. It needs enough spare device memory to hold the replacement alongside the original. A rejected or cancelled rebuild leaves the current scene and undo history intact.
+
+The replacement keeps unsaved terrain edits, the camera, animation time and the pose and velocity of intact authored rigid bodies. Contact and sleep state start fresh against the new terrain. Other transient simulation state, including anonymous bodies, starts over. Stop a running game session before replacing a world. Generated model sets have no source file to replace.
 
 Tools can call `Scene::model_source`, `Scene::models_using_source` and `Scene::model_users` to inspect dependencies. The last query covers composed placements, procedural rules, rigs and actors, including disabled entities. Call `Scene::plan_model_import` or `Scene::plan_model_reimport` on the scene thread, `ModelImport::run` on a worker and `Scene::commit_model_import` on the scene thread. Keep the returned inverse for undo. Source scanning is explicit and does no per-frame work.
+
+When `Scene::model_rule_layers` reports a dependency, use `Scene::plan_world_import` with the prepared import. Run `RebuildPlan::run` and `StagedScene::scene().build_voxels_at` on a worker. Prepare the new readers against that staged scene. Call `StagedScene::install_with` at the handoff, then replace the old readers and keep the inverse. Apply that inverse through `Scene::plan_world_change`. This path retains the original terrain stores. Changing the store layout is a separate operation.
+
+### Rows of models
+
+Run `voxel --edit --scene arcade` to try a gallery of 77 arches and one rotated entrance using the same imported model. In a copy of the project, change the palette mapping in `assets/scenes/yard-import/models/arch.import.ron` from `stone` to `tile`. Press **A**, **R**, then **Enter**. The columns and entrance should change together. Try undo and redo, then save and reopen.
+
+```ron
+"gallery": (is: Placed(models: ["arch"], by: Rule(kind: "core:array",
+    with: (origin: (416, 128, 416), count: (11, 7), spacing: (16, 32))))),
+```
+
+`origin` gives the low corner in signed world voxels. Counts and positive spacing run along X and Z. Multiple models cycle along X from the beginning of each row. Arrays own one rule and share their models. Individual copies have no entity ID. Use manual placements or linked templates for independently editable objects. The far tree includes the rows in layer order and approximates coverage for dense cells. Visibility still depends on angular size, terrain and tree coverage.
 
 ## Sculpt authored voxels
 
