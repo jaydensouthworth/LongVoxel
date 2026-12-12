@@ -125,6 +125,9 @@ pub struct Kind {
     /// `field_cost` says otherwise for that field.
     pub cost: Cost,
     pub field_cost: &'static [(&'static str, Cost)],
+    /// Optional inspector hints. They do not participate in scene
+    /// persistence, component validation or the gameplay hot path.
+    pub controls: &'static [(&'static str, crate::FieldHint)],
     /// The most of them a scene may have in use: one sun. (More is an
     /// error when the scene is composed. The sizes of the engine's
     /// tables - two clouds, thirty-two effects - are not this: a scene
@@ -415,6 +418,7 @@ impl Registry {
         crate::mesh::register(&mut reg);
         reg.def::<crate::Template>().cost = Cost::Reupload;
         crate::mirror::register(&mut reg);
+        crate::inspection::register(&mut reg);
         reg
     }
 
@@ -441,6 +445,7 @@ impl Registry {
             home,
             cost: Cost::Nothing,
             field_cost: &[],
+            controls: &[],
             most: None,
             migrate: None,
             refs: None,

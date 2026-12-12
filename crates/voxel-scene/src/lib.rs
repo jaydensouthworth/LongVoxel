@@ -49,6 +49,8 @@ pub use recipe::{GeneratorParameters, SceneRecipe};
 pub mod graphics;
 pub mod game;
 pub mod input;
+mod inspection;
+pub use inspection::FieldHint;
 pub mod animation;
 pub mod crowd;
 pub mod mesh;
