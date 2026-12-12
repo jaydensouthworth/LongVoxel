@@ -241,3 +241,58 @@ FPS at the 1% low (3.9181 ms, worst four seconds 4.2773 ms), slope at
 half reached 216.84 (4.6117 ms), and lighting at eighth reached 287.26
 (3.4812 ms). More stable detail under load and faster full-rate traversal
 remain open goals.
+
+## Live orders on the ridge
+
+Use the same native 2560×1440 fullscreen path with `--scene ridgeline64
+--view --fullscreen --full-start --bench 40 --bench-orders`. Append the
+options for one row. Use the same cache preparation as above.
+
+| Run | Additional arguments |
+| --- | --- |
+| Wide | `--bench-speed 0.4` |
+| Slope | `--view-pos 45250,1765,11960 --bench-speed 8 --bench-agl 21 --pitch -20` |
+| Lighting | `--view-pos 45088,1850,12184 --bench-speed 8 --bench-agl 60 --pitch -12 --bench-sun --bench-lamp` |
+| Full | `--bench-speed 2.75 --no-cb` |
+
+After the three-second warmup, drag-select over the moving units at
+0.6 s, aim a rally at the centre of the terrain view at 1.1 s, translate
+all ranks 8 m east and 5 m along Z at 3 s, and divert the first company
+another 75 m by 33 m at 10 s. Halt it at 17 s, return it at 18 s, return
+all units at 23 s and clear the selection at 29 s. The benchmark uses
+the regular input queue, interpolated snapshot, voxel ray, worker, unit
+illumination, selection highlighting and overlay. The low view brings
+the detailed rigs into range. The high view exercises the distant poses
+and forest traversal together. The number of walkers stays at 65,536.
+
+At `b95c879` the 40-second results on the RTX 2080 SUPER were
+
+| View | Rate | Submitted | Peak detailed | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide | Auto | 65,536 | 0 | 14,564 | 364.07 | 2.487 | 2.8811 | 347.09 | 2.9822 | 0.439% |
+| Slope | Auto | 6,885–46,676 | 2,154 | 14,485 | 362.10 | 2.639 | 3.0654 | 326.22 | 3.2118 | 0.414% |
+| Lighting | Auto | 39,273–65,536 | 0 | 14,010 | 350.22 | 2.759 | 3.2520 | 307.50 | 3.2907 | 0.464% |
+| Full | Full | 65,308–65,536 | 0 | 8,379 | 209.45 | 4.553 | 4.9782 | 200.88 | 5.4059 | 99.988% |
+
+Quarter/eighth/sixteenth shares were 99.0/1.0/0, 72.4/27.6/0 and
+0/27.2/72.8 percent. All three adaptive runs displayed the requested
+simulation tick on every measured frame. Full reused the prior pose
+on six frames with a peak lag of one tick. All four runs finished with
+zero pending routes and zero seeks. The full quality target remains open.
+
+Time to route is a different measurement. The wide selection contained
+18,898 units. Its first 128 assignments arrived 18 ms after issue on
+the simulation thread. The subsequent army-wide translation superseded
+3,794 outstanding routes. The first replacement batch took 16.2 ms.
+All 65,536 translations and returns succeeded in each run. At the
+eight-batch cap in this revision an army-wide order took about 1.08 s
+to finish assigning. The lighting run's initial pointer rally could
+not place 380 of 10,943 selected units near their reserved offsets.
+They retained the old route. Destinations depend on camera timing and
+selection, terrain and the bounds of the local walk map.
+
+For an independent traversal check run `cargo test -p voxel-app --test
+forest forest_player_orders -- --ignored --nocapture`. This verifies
+distinct destinations, clearance, terrain support and speed during
+an order, a diversion and a return while routing proceeds. It does
+not measure presentation or require a GPU.
