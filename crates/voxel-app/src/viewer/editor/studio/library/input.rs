@@ -37,6 +37,11 @@ impl Editor {
             return None;
         }
         let panel = &state.library;
+        if let Some(order) = panel.sort_menu {
+            if let Some(action) = order.key(key, mods) {
+                return Some(action);
+            }
+        }
         if let Some(chooser) = &panel.chooser {
             return chooser.key(key, mods, first, count, repeat);
         }
@@ -88,6 +93,13 @@ impl Editor {
             KeyU if mods.shift_key() => References,
             KeyR if mods.shift_key() => Refresh,
             KeyO if plain => Locate,
+            KeyS if mods == Mods::SHIFT => {
+                if panel.sorting() {
+                    Control::SortMenu(None)
+                } else {
+                    Control::SortMenu(Some(panel.view.order))
+                }
+            }
             KeyS if plain => Reveal,
             Space if plain => Pin,
             Enter | NumpadEnter if plain => {
@@ -123,6 +135,7 @@ impl Editor {
             state.timeline = None;
             state.detail = Some(Detail::Library);
             state.library.chooser = None;
+            state.library.sort_menu = None;
             if op == Search {
                 state.library.navigate(Scope::All, true);
                 self.prompt(Prompt::Project, "")?;
@@ -133,8 +146,11 @@ impl Editor {
         self.status(None);
         let state = &mut self.studio.state;
         let panel = &mut state.library;
+        panel.sort_menu = None;
         match op {
             Open | Search => {}
+            SortMenu(order) => panel.sort_menu = order,
+            Sort(order) => panel.order_by(order),
             Local => {
                 state.detail = None;
             }

@@ -1,5 +1,5 @@
 use super::super::{draw::*, icons::Icon, scroll::Pane, Action, Focus, Prompt, State};
-use super::{BatchOp, Control, Entry, Item, Library, Scope};
+use super::{BatchOp, Control, Entry, Item, Library, Order, Scope};
 
 const TOP: f32 = 46.;
 
@@ -26,6 +26,25 @@ pub(super) fn button(
         text,
         if hot { WHITE } else { color },
     );
+}
+
+fn file_size(bytes: u64) -> String {
+    match bytes {
+        0..=1023 => format!("{bytes} B"),
+        1024..=1048575 => format!("{:.1} KiB", bytes as f64 / 1024.),
+        1048576..=1073741823 => format!("{:.1} MiB", bytes as f64 / 1048576.),
+        _ => format!("{:.1} GiB", bytes as f64 / 1073741824.),
+    }
+}
+
+fn age(t: std::time::SystemTime) -> String {
+    let seconds = t.elapsed().unwrap_or_default().as_secs();
+    match seconds {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", seconds / 60),
+        3600..=86399 => format!("{} h ago", seconds / 3600),
+        _ => format!("{} d ago", seconds / 86400),
+    }
 }
 
 fn action(item: &Entry) -> &'static str {
@@ -92,6 +111,52 @@ impl Library {
         let focused = state.focus == Focus::Assets;
         ui.target(0., 0., w, ui.h, Action::Focus(Focus::Assets));
         ui.bar(focused);
+        if let Some(order) = self.sort_menu {
+            let margin = if w > 630. { 105. } else { 6. };
+            if margin > 6. {
+                ui.label(14., 20., 90., Mono, 15., "sort by", ACCENT);
+            }
+            let width = ((w - margin - 55.) / 7.).min(112.);
+            for (i, option) in Order::LIST.iter().enumerate() {
+                let color = if *option == self.view.order {
+                    ACCENT
+                } else {
+                    TEXT
+                };
+                button(
+                    ui,
+                    margin + i as f32 * width,
+                    20.,
+                    width - 2.,
+                    option.label(),
+                    Control::Sort(*option),
+                    color,
+                    *option == order,
+                );
+            }
+            button(
+                ui,
+                w - 53.,
+                20.,
+                45.,
+                "Esc",
+                Control::SortMenu(None),
+                MUTED,
+                false,
+            );
+        } else {
+            self.header(ui, focused, state);
+        }
+        if self.side_width > 0. {
+            self.draw_side(ui, focused);
+        }
+        self.draw_rows(ui, focused && !self.view.left);
+        if self.details_width > 0. {
+            self.details(ui);
+        }
+    }
+    fn header(&self, ui: &mut Ui, focused: bool, state: &State) {
+        let w = ui.w;
         ui.pane(focused, "^4", Icon::Folder, "project", 127.);
         let mut x = 126.;
         if w > 384. {
@@ -133,6 +198,29 @@ impl Library {
             end -= width;
             button(ui, end, 20., width, &caption, Control::Review, ACCENT, true);
             end -= 5.;
+        }
+        if end - x > 223. {
+            let caption = if self.view.order == Order::Match {
+                "sort S".into()
+            } else {
+                format!("{} S", self.view.order.label())
+            };
+            let width = ui.width(Mono, 15., &caption) + 20.;
+            end -= width;
+            button(
+                ui,
+                end,
+                20.,
+                width - 2.,
+                &caption,
+                Control::SortMenu(Some(self.view.order)),
+                if self.view.order == Order::Match {
+                    MUTED
+                } else {
+                    BLUE
+                },
+                false,
+            );
         }
         if end - x > 258. {
             end -= 91.;
@@ -216,13 +304,6 @@ impl Library {
                 Prompt::Project,
                 state,
             );
-        }
-        if self.side_width > 0. {
-            self.draw_side(ui, focused);
-        }
-        self.draw_rows(ui, focused && !self.view.left);
-        if self.details_width > 0. {
-            self.details(ui);
         }
     }
 
@@ -450,9 +531,20 @@ impl Library {
                 ui.label(class, cy, 88., Mono, 14., &entry.kind, tint);
             }
             if path_w > 0. {
-                let parent = &self.index.folders[entry.folder].path;
-                let folder = ui.compact(parent, path_w - 8., 14., true);
-                ui.label(path, cy, path_w - 8., Mono, 14., &folder, MUTED);
+                let value = match self.view.order {
+                    Order::Size => entry.size.map_or_else(|| "-".into(), file_size),
+                    Order::Latest => entry.modified.map_or_else(|| "-".into(), age),
+                    Order::Uses => format!("{} direct", entry.uses),
+                    _ => ui
+                        .compact(
+                            &self.index.folders[entry.folder].path,
+                            path_w - 8.,
+                            14.,
+                            true,
+                        )
+                        .into_owned(),
+                };
+                ui.label(path, cy, path_w - 8., Mono, 14., &value, MUTED);
             }
             button(
                 ui,
@@ -510,13 +602,7 @@ impl Library {
             format!("{} / {} / {} direct", entry.kind, owner, entry.uses)
         } else {
             let bytes = entry.size.unwrap_or_default();
-            let size = if bytes >= 1 << 20 {
-                format!("{:.1} MiB", bytes as f64 / 1048576.)
-            } else if bytes >= 1024 {
-                format!("{:.1} KiB", bytes as f64 / 1024.)
-            } else {
-                format!("{bytes} B")
-            };
+            let size = file_size(bytes);
             let label = if entry.current {
                 "in scene"
             } else if entry.linked {

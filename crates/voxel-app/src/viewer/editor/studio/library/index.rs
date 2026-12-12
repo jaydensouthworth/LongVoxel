@@ -6,7 +6,7 @@ use super::super::{
     icons::Icon,
     project,
 };
-use super::{Bookmarks, Id};
+use super::{order::SortIndex, Bookmarks, Id};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -89,6 +89,7 @@ pub(super) struct Entry {
     pub linked: bool,
     pub uses: usize,
     pub size: Option<u64>,
+    pub modified: Option<std::time::SystemTime>,
     pub folder: usize,
 }
 
@@ -165,6 +166,15 @@ impl Entry {
             Item::File => "file",
         };
         result.push_str(state);
+        if matches!(
+            &self.item,
+            Item::Definition {
+                filter: Some(_),
+                ..
+            }
+        ) {
+            result.push_str(if self.uses == 0 { " unused" } else { " used" });
+        }
         if self.current {
             result.push_str(" current");
         }
@@ -215,6 +225,7 @@ impl Drop for Entries {
 pub(super) struct Index {
     pub rows: Arc<Entries>,
     pub remap: Vec<usize>,
+    pub sort: SortIndex,
     pub catalog: Catalog,
     pub folders: Vec<Folder>,
     pub preferences: Option<PathBuf>,
@@ -299,9 +310,9 @@ impl Index {
         }
         let mut definitions = HashMap::new();
         let mut rows = Vec::new();
-        for (owner, scan) in sources.scenes {
+        for (owner, mut scan) in sources.scenes {
             let current = owner == active;
-            for (path, links) in scan.files {
+            for (path, links) in std::mem::take(&mut scan.files) {
                 if links
                     .iter()
                     .all(|u| u.role.directory() || u.role == FileRole::ImportMetadata)
@@ -316,12 +327,12 @@ impl Index {
                     .iter()
                     .any(|u| matches!(u.role, FileRole::SceneLayer | FileRole::Template));
             }
-            for (asset, definition) in scan.definitions {
-                let Some(source) = definition.defined_in else {
+            for (asset, definition) in &scan.definitions {
+                let Some(source) = &definition.defined_in else {
                     continue;
                 };
                 let key = (source.clone(), asset.kind.clone(), asset.name.clone());
-                let uses = definition.entities.len();
+                let uses = scan.direct_use_count(asset);
                 if let Some(&row) = definitions.get(&key) {
                     let existing: &mut Entry = &mut rows[row];
                     if current {
@@ -334,7 +345,7 @@ impl Index {
                     continue;
                 }
                 definitions.insert(key, rows.len());
-                let path = short(&root, &source);
+                let path = short(&root, source);
                 let filter = filter(&asset.kind);
                 let kind = if asset.kind == "template" {
                     "prefab".into()
@@ -342,11 +353,11 @@ impl Index {
                     asset.kind.clone()
                 };
                 rows.push(Entry {
-                    name: asset.name,
+                    name: asset.name.clone(),
                     path,
-                    file: source,
+                    file: source.clone(),
                     item: Item::Definition {
-                        kind: asset.kind,
+                        kind: asset.kind.clone(),
                         owner: owner.clone(),
                         filter,
                     },
@@ -356,6 +367,7 @@ impl Index {
                     linked: true,
                     uses,
                     size: None,
+                    modified: None,
                     folder: 0,
                 });
             }
@@ -450,7 +462,9 @@ impl Index {
                 .to_string_lossy()
                 .into_owned();
             let path = short(&root, &file);
-            let size = file.metadata().ok().map(|m| m.len());
+            let meta = file.metadata().ok();
+            let size = meta.as_ref().map(|m| m.len());
+            let modified = meta.and_then(|m| m.modified().ok());
             rows.push(Entry {
                 name,
                 path,
@@ -462,6 +476,7 @@ impl Index {
                 linked: info.linked,
                 uses: info.uses,
                 size,
+                modified,
                 folder: 0,
             });
         }
@@ -525,6 +540,7 @@ impl Index {
             self.catalog
                 .push(Key::new(&row.name, &row.path), row.aliases(), row.states());
         }
+        self.sort = SortIndex::new(&rows);
         self.rows = Arc::new(Entries(rows));
     }
 

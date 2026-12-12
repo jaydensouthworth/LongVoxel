@@ -104,6 +104,7 @@ impl Editor {
                 Input::new(p, self.studio.state.library.initial_name(op)?, true),
             ),
             Prompt::Project => {
+                self.studio.state.library.sort_menu = None;
                 let panel = &self.studio.state.library;
                 let mut input = Input::new(p, panel.query().to_owned(), true);
                 input.asset_position = Some(panel.position());
@@ -700,6 +701,12 @@ impl Editor {
             .split_once(char::is_whitespace)
             .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
         let action = match head {
+            "sort" => {
+                let order = library::Order::parse(arg)
+                    .context("Use sort match, name, type, folder, size, latest or uses")?;
+                self.library_control(scene, library::Control::Open)?;
+                return self.library_control(scene, library::Control::Sort(order));
+            }
             "collections" => {
                 self.library_control(scene, library::Control::Open)?;
                 let response =

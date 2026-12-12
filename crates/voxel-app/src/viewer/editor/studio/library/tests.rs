@@ -87,7 +87,11 @@ fn find_unlinked_file_pin_locate_import_then_place_and_open_another_document() -
         std::thread::yield_now();
     }
     keys(e, s, &[Escape])?;
-    ex(e, s, "project t:model is:definition arch_18")?;
+    ex(
+        e,
+        s,
+        "project t:model is:definition is:unused uses:0 arch_18",
+    )?;
     finish(e, s)?;
     assert_eq!(e.studio.state.library.result.len(), 1);
     keys(e, s, &[Enter])?;
@@ -96,6 +100,9 @@ fn find_unlinked_file_pin_locate_import_then_place_and_open_another_document() -
     assert_eq!(e.asset_click(s, None, &camera, view)?, Some(true));
     let id = e.selected_id().context("Placement not selected")?;
     assert_eq!(s.typed::<Placed>(id).unwrap().model, "arch_18");
+    ex(e, s, "project t:model is:used uses:>=1 arch_18")?;
+    finish(e, s)?;
+    assert_eq!(e.studio.state.library.result.len(), 1);
     ex(e, s, "project t:scene elsewhere")?;
     finish(e, s)?;
     keys(e, s, &[Enter])?;
@@ -488,5 +495,66 @@ fn write_failure_restores_the_last_durable_collection_and_unreadable_data_is_pre
     assert!(p.save_name(NameOp::New, "Blocked").is_err());
     assert_eq!(std::fs::read_to_string(&path)?, "unreadable");
     std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn sorting_preserves_cursor_search_metadata_and_folder_boundaries() -> Result<()> {
+    use std::fs;
+    let (root, mut scene, mut editor, _, cam) = starter("core:empty")?;
+    let (e, s) = (&mut editor, &mut scene);
+    for (name, size) in [
+        ("A/a.vox", 1024),
+        ("A/a old/z.vox", 4096),
+        ("A/a old/p.vox", 1024),
+        ("A2/k.vox", 1023),
+        ("A/other.glb", 4096),
+    ] {
+        let path = root.join("assets").join(name);
+        fs::create_dir_all(path.parent().unwrap())?;
+        let file = fs::File::create(path)?;
+        file.set_len(size)?;
+        let age = if name.ends_with("z.vox") { 12 } else { 169 };
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(3600 * age))?;
+    }
+    ex(e, s, "project ext:vox")?;
+    finish(e, s)?;
+    e.paint_docks(s, &cam);
+    keys(e, s, &[KeyO])?;
+    assert_eq!(
+        e.studio.state.library.view.scope,
+        Scope::Folder("assets/A".into())
+    );
+    assert_eq!(e.studio.state.library.result.len(), 4);
+    keys(e, s, &[Slash])?;
+    enter(e, s, "ext:vox size:>=1KiB")?;
+    assert_eq!(e.studio.state.library.result.len(), 3);
+    send(e, s, KeyS, None, Mods::SHIFT)?;
+    e.paint_docks(s, &cam);
+    keys(e, s, &[End, KeyH, KeyH, Enter])?;
+    let p = &e.studio.state.library;
+    assert_eq!(p.view.order, Order::Size);
+    assert_eq!(p.selected().unwrap().name, "a.vox");
+    assert_eq!(p.index.rows[p.result[0]].name, "z.vox");
+    keys(e, s, &[Home, KeyB, KeyS])?;
+    enter(e, s, "Large props")?;
+    keys(e, s, &[Escape])?;
+    ex(e, s, "sort folder")?;
+    let p = &e.studio.state.library;
+    assert_eq!(p.selected().unwrap().name, "z.vox");
+    ex(e, s, "project is:source age:<1d size:>1.5KiB -ext:glb")?;
+    assert_eq!(e.studio.state.library.result.len(), 1);
+    assert_eq!(e.studio.state.library.selected().unwrap().name, "z.vox");
+    e.studio.state.library = Library::default();
+    ex(e, s, "collections props")?;
+    finish(e, s)?;
+    keys(e, s, &[Enter])?;
+    let p = &e.studio.state.library;
+    assert_eq!(p.view.order, Order::Size);
+    assert_eq!(p.result.len(), 3);
+    assert_eq!(p.selected().unwrap().name, "z.vox");
+    assert_eq!(p.view.scope, Scope::Folder("assets/A".into()));
+    assert!(!s.has_unsaved_changes());
+    fs::remove_dir_all(root)?;
     Ok(())
 }

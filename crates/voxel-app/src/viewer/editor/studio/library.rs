@@ -4,18 +4,17 @@ mod batch;
 mod index;
 mod input;
 mod marks;
+mod order;
 mod sets;
 mod storage;
 #[cfg(test)]
 mod tests;
 mod view;
-use super::{
-    asset_search::{Query, Results},
-    Detail, State,
-};
+use super::{asset_search::Results, Detail, State};
 use anyhow::{Context, Result};
 pub(super) use batch::BatchOp;
 use index::{Entry, Index, Item, Worker};
+pub(super) use order::Order;
 use serde::{Deserialize, Serialize};
 pub(super) use sets::{NameOp, SetOp};
 use std::collections::{BTreeSet, HashSet};
@@ -69,6 +68,7 @@ pub(super) enum Scope {
 #[derive(Clone, Default)]
 struct Location {
     scope: Scope,
+    order: Order,
     query: String,
     selected: usize,
     offset: usize,
@@ -103,6 +103,8 @@ pub(super) enum Control {
     References,
     Pin,
     Refresh,
+    SortMenu(Option<Order>),
+    Sort(Order),
     Copy,
     Locate,
     Warnings,
@@ -121,6 +123,8 @@ pub(super) struct Library {
     after: Vec<Location>,
     result: Vec<usize>,
     ranks: Results,
+    pub(super) sort_menu: Option<Order>,
+    sort_mask: marks::Marks,
     pins: HashSet<usize>,
     marks: marks::Marks,
     anchor: Option<usize>,
@@ -346,7 +350,22 @@ impl Library {
 
     fn filter(&mut self) {
         self.anchor = None;
-        let query = Query::parse(&self.view.query);
+        let (query, bounds) = order::Bound::query(&self.view.query);
+        let now = std::time::SystemTime::now();
+        let folders = if let Scope::Folder(path) = &self.view.scope {
+            self.index
+                .folders
+                .iter()
+                .map(|f| {
+                    &f.path == path
+                        || f.path
+                            .strip_prefix(path)
+                            .is_some_and(|p| p.starts_with('/'))
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
         let rank = self.index.catalog.prepare(&query);
         let match_one = |i: usize| {
             match &self.view.scope {
@@ -354,17 +373,14 @@ impl Library {
                 Scope::Imported if !Self::was_imported(&self.imported, &self.index.rows[i]) => {
                     return None
                 }
-                Scope::Folder(path)
-                    if !self.index.rows[i]
-                        .path
-                        .strip_prefix(path)
-                        .is_some_and(|p| p.starts_with('/')) =>
-                {
-                    return None
-                }
+                Scope::Folder(_) if !folders[self.index.sort.folder(i)] => return None,
                 _ => {}
             }
-            rank(i).map(|rank| (i, rank))
+            let score = rank(i)?;
+            if !bounds.iter().all(|b| b.matches(&self.index.rows[i], now)) {
+                return None;
+            }
+            Some((i, score))
         };
         if let Scope::Collection(name) = &self.view.scope {
             let rows = self
@@ -388,6 +404,9 @@ impl Library {
                 (0..self.index.rows.len()).filter_map(match_one),
             );
         }
+        self.index
+            .sort
+            .apply(self.view.order, &mut self.result, &mut self.sort_mask);
     }
 
     pub(super) fn search(&mut self, value: &str) {
@@ -409,6 +428,11 @@ impl Library {
 
     fn navigate(&mut self, scope: Scope, keep_query: bool) {
         let mut next = Location {
+            order: if scope == Scope::Recent {
+                Order::Match
+            } else {
+                self.view.order
+            },
             scope,
             ..Location::default()
         };
@@ -418,7 +442,10 @@ impl Library {
         self.go(next);
     }
     fn go(&mut self, next: Location) {
-        if self.view.scope != next.scope || self.view.query != next.query {
+        if self.view.scope != next.scope
+            || self.view.query != next.query
+            || self.view.order != next.order
+        {
             if self.before.len() >= 80 {
                 self.before.remove(0);
             }

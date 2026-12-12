@@ -17,6 +17,7 @@ pub(super) enum Saved {
     Search {
         folder: Option<String>,
         query: String,
+        order: super::Order,
     },
 }
 
@@ -30,6 +31,8 @@ enum Record {
     Search {
         folder: Option<String>,
         query: String,
+        #[serde(default)]
+        order: super::Order,
     },
 }
 
@@ -45,7 +48,15 @@ impl Saved {
 impl Record {
     fn resolve(self, index: &Index) -> Saved {
         match self {
-            Self::Search { folder, query } => Saved::Search { folder, query },
+            Self::Search {
+                folder,
+                query,
+                order,
+            } => Saved::Search {
+                folder,
+                query,
+                order,
+            },
             Self::Items { ids } => {
                 let mut resolved = Vec::with_capacity(ids.len());
                 let mut missing = Vec::new();
@@ -160,7 +171,12 @@ impl Index {
                                     .chain(missing.iter().cloned())
                                     .collect(),
                             },
-                            Saved::Search { folder, query } => Record::Search {
+                            Saved::Search {
+                                folder,
+                                query,
+                                order,
+                            } => Record::Search {
+                                order: *order,
                                 folder: folder.clone(),
                                 query: query.clone(),
                             },

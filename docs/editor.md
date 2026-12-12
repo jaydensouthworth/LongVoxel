@@ -333,6 +333,31 @@ after external changes. Use `:audit` for the dependency report.
 Marks survive folder navigation, new searches and refresh. The **marked**
 collection shows the whole selection. **Esc** clears the marks.
 
+### Sorting and filtering
+
+Press **Shift+S** or click **sort**, use **h/l** to move and **Enter** to
+apply. **Esc** cancels the choice. You can also click an order or type
+`:sort size`. Match ranks by search relevance. Name, type and folder sort
+alphabetically. Size, latest and uses put the biggest files, most recently
+modified files or most referenced items first. Ties keep name order.
+Selecting a sort keeps the cursor on the same item. **Home** jumps to the
+first result.
+
+| Example | Result |
+| --- | --- |
+| `ext:glb size:>1MiB age:<7d` | Mesh files over one MiB modified in the last week |
+| `is:source -ext:wav size:>=50KB` | Non-WAV source files at least 50,000 bytes long |
+| `is:used t:model uses:>=2` | Model definitions referenced by at least two entities or definitions |
+| `is:unused t:sound` | Sound definitions with no direct references in the indexed scenes |
+
+Sizes without a unit use bytes. Age uses seconds, **m**, **h**, **d** or
+**w** and applies to files. Use **Shift+R** to refresh. Usage counts
+include authored references from inactive entities and other definitions,
+including rigs and prefabs. A shared definition sums direct uses across
+scenes. File counts track links in the index. A script can still look up
+an asset by name, and a broken scene may be missing from the scan.
+Review dependencies before removing content.
+
 ### Collections and saved searches
 
 Press **b** in Project or enter `:collections` to see the saved list. Type
@@ -348,7 +373,7 @@ cancels a pending removal, clears the filter or returns to Project.
   they return.
 - For a list that updates as the project changes, select a folder or
   search all items, then press **b** followed by **s**. Opening this
-  search runs its query on the current index. For example, save
+  search runs its query on the current index with the saved sort order. For example, save
   `is:unlinked ext:glb` to see which meshes still need importing.
 - Use **r** to rename a saved entry or **Delete** then **Enter** to
   remove it. The editor keeps these lists in the project's local cache.

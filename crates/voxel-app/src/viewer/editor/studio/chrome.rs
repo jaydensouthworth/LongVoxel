@@ -262,8 +262,14 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
             if paused { GOLD } else { ACCENT },
         );
         if w > 514. {
-            let hint=if paused {"click entity to inspect"} else if state.play_captured {"Esc  release game"} else {"click to capture game"};
-            ui.label(w-238.,20.,228.,Mono,14.,hint,MUTED);
+            let hint = if paused {
+                "click entity to inspect"
+            } else if state.play_captured {
+                "Esc  release game"
+            } else {
+                "click to capture game"
+            };
+            ui.label(w - 238., 20., 228., Mono, 14., hint, MUTED);
         }
         ui.box_at(0., ui.h - 2., w, 2., if paused { GOLD } else { ACCENT });
         return;
@@ -437,7 +443,10 @@ pub(super) fn status(
             if paused { "PAUSED" } else { "PLAY" },
             BASE,
         );
-        if let Some(panel) = state.monitor().filter(|_| !state.play_captured && state.focus==Focus::Assets) {
+        if let Some(panel) = state
+            .monitor()
+            .filter(|_| !state.play_captured && state.focus == Focus::Assets)
+        {
             ui.label(
                 99.,
                 y,
@@ -449,18 +458,18 @@ pub(super) fn status(
             );
             return;
         }
-        let hint=if state.play_captured {
+        let hint = if state.play_captured {
             "Game input captured    Esc  Release    F6  Pause    F5  Stop and restore scene"
-        } else if state.focus==Focus::Tree {
+        } else if state.focus == Focus::Tree {
             "/  Find entity    j k  Browse    h l  Fold    Enter  Inspect    F6  Pause / resume    F5  Stop"
-        } else if state.focus==Focus::Inspector {
+        } else if state.focus == Focus::Inspector {
             "/  Filter    j k  Field    y  Copy    ^1  Hierarchy    F6  Pause / resume    F5  Stop"
         } else if paused {
             "Click to inspect    ^1  Hierarchy    ^3  Inspector    F7  Step    F6  Resume    F5  Stop"
         } else {
             "Click game to capture    ^1  Hierarchy    ^3  Inspector    F6  Pause    F5  Stop and restore scene"
         };
-        ui.label(99.,y,w-112.,Mono,14.,notice.unwrap_or(hint), TEXT);
+        ui.label(99., y, w - 112., Mono, 14., notice.unwrap_or(hint), TEXT);
         return;
     }
     if state.editing(Prompt::Command) {
@@ -647,7 +656,9 @@ pub(super) fn status(
             "j k  Scene   Space  Include   Enter  Entry   a  All   o  Output   p  Player   s  Sources   v  Verify   ^Enter  Build"
         }
     } else if state.library_open() && state.focus == Focus::Assets {
-        if state.library.choosing() {
+        if state.library.sorting() {
+            "h l  Choose order   Enter  Apply   Esc  Cancel"
+        } else if state.library.choosing() {
             "/  Filter   j k  Move   Enter  Open   n  New set   s  Save search   r  Rename   Esc  Back"
         } else if state.library.reviewing() {
             "j k  File   h l  Fallback   x  Exclude   Enter  Import   Esc  Back / cancel"
@@ -656,9 +667,9 @@ pub(super) fn status(
         } else if state.library.marked() {
             "v  Mark   V  Range   ^A  All results   b  Collections   i  Import new   Esc  Clear marks"
         } else if w > 1390. {
-            "h l  Pane   j k  Move   /  Find   Enter  Open   v  Mark   ^A  All   Space  Pin   [ ]  History   U  Uses   P  Assets"
+            "h l  Pane   j k  Move   /  Find   Enter  Open   v  Mark   S  Sort   Space  Pin   [ ]  History   U  Uses   P  Assets"
         } else {
-            "h l  Pane   j k  Move   /  Find   Enter  Open   v  Mark   Space  Pin   P  Assets"
+            "h l  Pane   j k  Move   /  Find   Enter  Open   v  Mark   S  Sort   P  Assets"
         }
     } else if state.references().is_some() && state.focus == Focus::Assets {
         if state.editing(Prompt::References) {

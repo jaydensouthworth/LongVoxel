@@ -245,6 +245,7 @@ impl Library {
             }
             NameOp::Save => Saved::Search {
                 folder: self.search_scope()?,
+                order: self.view.order,
                 query: self.query().into(),
             },
             NameOp::Rename => self
@@ -321,7 +322,12 @@ impl Library {
                 let saved = &self.index.saved[&name];
                 if op == Open {
                     let location = match saved {
-                        Saved::Search { folder, query } => Location {
+                        Saved::Search {
+                            folder,
+                            query,
+                            order,
+                        } => Location {
+                            order: *order,
                             scope: folder.clone().map_or(Scope::All, Scope::Folder),
                             query: query.clone(),
                             ..Location::default()
@@ -537,7 +543,7 @@ impl Library {
                     };
                     ("set", if lost > 0 { GOLD } else { BLUE }, text)
                 }
-                Saved::Search { folder, query } => (
+                Saved::Search { folder, query, .. } => (
                     "search",
                     PURPLE,
                     format!("{}  {query}", folder.as_deref().unwrap_or("./")),

@@ -44,6 +44,9 @@ fn shipped_scenes_find_clips_actors_voice_files_and_source_geometry() -> Result<
         );
     }
     let index = read("walker")?;
+    let jacket = Asset::new("model", "jacket");
+    assert!(index.definitions[&jacket].entities.is_empty());
+    assert!(index.direct_use_count(&jacket) > 0);
     let users = index.affected_by("model", "jacket");
     assert!(users.definitions.contains(&Asset::new("rig", "worker")));
     assert!(users.entities.contains(&IdText("worker".into())));
@@ -112,6 +115,8 @@ fn scan_moved_project_preserves_shared_users_and_reports_individual_failures() -
     );
     assert_eq!(affected["town"].entities, [IdText("object".into())].into());
     let town = &assets.scenes["town"];
+    assert_eq!(town.direct_use_count(&Asset::new("sound", "bell")), 1);
+    assert_eq!(town.direct_use_count(&Asset::new("sound", "music")), 0);
     let missing: Vec<_> = town.missing().collect();
     assert_eq!(missing.len(), 1);
     assert_eq!(missing[0].1.role, FileRole::Sound);

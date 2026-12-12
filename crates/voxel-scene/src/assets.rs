@@ -127,6 +127,14 @@ impl AssetIndex {
         Self::collect(&stack, &stage, reg, scan)
     }
 
+    /// Count direct references from entities and other definitions, without
+    /// traversing the graph. The same rig that uses a model on two bones
+    /// contributes one reference. This is not a reachability or deletion test.
+    pub fn direct_use_count(&self, asset: &Asset) -> usize {
+        self.definitions.get(asset).map_or(0, |d| d.entities.len())
+            + self.dependants.get(asset).map_or(0, BTreeSet::len)
+    }
+
     /// All uses of a particular input. This includes the containing directory
     /// for a place or edited region file.
     pub fn uses_file(&self, path: &Path) -> BTreeSet<&FileUse> {

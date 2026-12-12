@@ -41,6 +41,12 @@ pub(super) struct Query {
 
 impl Query {
     pub fn parse(input: &str) -> Self {
+        Self::parse_with(input, |_, _| false)
+    }
+
+    /// The Project browser can claim metadata comparisons while retaining
+    /// the gallery's quoting, escaping, negation and namespace behavior.
+    pub fn parse_with(input: &str, mut claim: impl FnMut(&str, bool) -> bool) -> Self {
         let mut query = Self::default();
         let mut quoted = false;
         let mut token = String::new();
@@ -48,22 +54,25 @@ impl Query {
             match c {
                 '"' => quoted = !quoted,
                 c if c.is_whitespace() && !quoted => {
-                    query.push(&token);
+                    query.push(&token, &mut claim);
                     token.clear();
                 }
                 _ => token.push(c),
             }
         }
-        query.push(&token);
+        query.push(&token, &mut claim);
         query
     }
 
-    fn push(&mut self, word: &str) {
+    fn push(&mut self, word: &str, claim: &mut impl FnMut(&str, bool) -> bool) {
         let lower = word.to_lowercase();
         let (word, exclude) = match lower.strip_prefix('-') {
             Some(text) if !text.is_empty() => (text, true),
             _ => (&lower[..], false),
         };
+        if claim(word, exclude) {
+            return;
+        }
         let (field, text) = match word.split_once(':') {
             Some(("t" | "type", value)) => (Field::Kind, value),
             Some(("n" | "name", value)) => (Field::Name, value),
