@@ -3,6 +3,8 @@ use crate::{kinds::Transform, Change, Fields, Id, IdText, Part, Scene, Target, W
 use anyhow::{ensure, Context, Result};
 
 mod linked;
+mod selection;
+pub use selection::SelectionTransform;
 mod templates;
 use std::collections::HashMap;
 
@@ -88,9 +90,32 @@ impl Scene {
         if unadjusted.scale == world.scale {
             next.scale = original.scale;
         }
+        let mut changes = vec![change];
+        self.append_transform(&mut changes, row, &next)?;
+        Ok(Change::Group(changes))
+    }
+
+    fn append_transform(
+        &self,
+        changes: &mut Vec<Change>,
+        row: usize,
+        next: &Transform,
+    ) -> Result<()> {
+        let layer = self.stack.target();
+        let origin = self.stage.defining_row(row).0;
+        let record = &self.stage.entities[row];
+        ensure!(layer >= origin, "a stronger layer defines {}", record.id);
+        let first = if layer == origin && self.stage.template_member(row).is_none() {
+            layer
+        } else {
+            layer + 1
+        };
+        let mut above = self.stack.layers()[first..]
+            .iter()
+            .filter_map(|l| l.over.entities.get(&record.id.0));
         let kind = Transform::NAME;
         let target = Target::Entity(record.id.clone());
-        let mut changes = vec![change];
+        let local = self.typed::<Transform>(self.stage.id(row));
         let live = self
             .stack
             .live
@@ -98,26 +123,32 @@ impl Scene {
             .entities
             .get(&record.id.0)
             .and_then(|o| o.parts.get(kind));
+        // Serialize just the changed fields. A typical translation does
+        // not need a RON round trip for the rotation or scale.
         let whole = local.is_none() || live.is_some();
-        let mut fields = Fields::of(&next)?;
-        if !whole {
-            if next.at == original.at {
-                fields.remove("at");
+        let fields = if let Some(original) = local.as_deref().filter(|_| !whole) {
+            use crate::file::authored_field;
+            let mut fields = Fields::default();
+            if next.at != original.at {
+                fields.set("at", authored_field(&next.at)?);
             }
-            if next.rot == original.rot {
-                fields.remove("rot");
+            if next.rot != original.rot {
+                fields.set("rot", authored_field(&next.rot)?);
             }
-            if next.scale == original.scale {
-                fields.remove("scale");
+            if next.scale != original.scale {
+                fields.set("scale", authored_field(&next.scale)?);
             }
-        }
+            fields
+        } else {
+            Fields::of(next)?
+        };
         ensure!(
             !self.stack.overrides_pose(&self.stage, row, &fields)
-                && !above().any(|o| o.without.iter().any(|k| k == kind)
+                && !above.any(|o| o.without.iter().any(|k| k == kind)
                     || o.parts
                         .get(kind)
                         .is_some_and(|p| p.0.iter().any(|(f, _)| fields.get(f).is_some()))),
-            "a stronger override controls the local transform needed to keep {} in place",
+            "a stronger override controls the local transform of {}",
             record.id
         );
         if whole {
@@ -136,7 +167,7 @@ impl Scene {
                 });
             }
         }
-        Ok(Change::Group(changes))
+        Ok(())
     }
 
     // Parent before child, independent of source-file row order or scene depth.
@@ -160,23 +191,30 @@ impl Scene {
     /// A sibling copy of the composed branch in the active authoring layer.
     /// The returned ID selects the new root once the transaction succeeds.
     pub fn duplicate_branch(&self, root: Id) -> Result<(Change, Id)> {
-        let rows = self.branch_rows(root)?;
+        let (change, copies) = self.duplicate_selection(&[root])?;
+        Ok((change, copies[0]))
+    }
+
+    fn duplicate_rows(&self, rows: Vec<usize>, roots: &[usize]) -> Result<(Change, Vec<Id>)> {
         let entities = self.stage.entities();
         if rows.iter().any(|&row| entities[row].from.is_some()) {
-            return self.duplicate_instances(rows);
+            return self.duplicate_instances(rows, roots);
         }
         let ids: HashMap<_, _> = rows
             .iter()
             .map(|&row| (entities[row].id.clone(), IdText::mint()))
             .collect();
-        let new_root = ids[&entities[rows[0]].id].id()?;
+        let copies = roots
+            .iter()
+            .map(|&row| ids[&entities[row].id].id())
+            .collect::<Result<Vec<_>>>()?;
         let mut changes = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (at, row) in rows.into_iter().enumerate() {
             let mut copy = entities[row].clone();
             if copy.name.is_empty() {
                 copy.name.clone_from(&copy.id.0);
             }
-            if self.stage.id(row) == root {
+            if at < roots.len() {
                 copy.name.push_str(" copy");
             }
             copy.id = ids[&copy.id].clone();
@@ -186,7 +224,7 @@ impl Scene {
             remap_parts(&mut copy, self.registry(), &ids)?;
             changes.push(Change::Add(copy));
         }
-        Ok((Change::Group(changes), new_root))
+        Ok((Change::Group(changes), copies))
     }
 
     /// Remove a locally authored branch. An inherited row needs its parent

@@ -9,6 +9,8 @@ use voxel_ecs::ecs::{Entity, World};
 use voxel_ecs::id::Parent;
 
 mod batch;
+mod motion;
+mod poses;
 mod reparent;
 use batch::{Batch, Insert};
 
@@ -75,6 +77,9 @@ impl Scene {
             return Ok(Some(result));
         }
         if let Some(result) = self.apply_parent(change, layer)? {
+            return Ok(Some(result));
+        }
+        if let Some(result) = self.apply_pose_group(change, layer)? {
             return Ok(Some(result));
         }
         let Some(batch) = batch::collect(change, &self.stack.layers()[layer]) else {

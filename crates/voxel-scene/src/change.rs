@@ -45,7 +45,7 @@ use std::collections::{BTreeSet, HashMap};
 mod component;
 pub use component::{TransformHistory, TransformPreview};
 mod entities;
-pub use entities::ReparentMode;
+pub use entities::{ReparentMode, SelectionTransform};
 mod structural;
 use voxel_ecs::id::Id;
 
@@ -247,6 +247,7 @@ impl Scene {
     /// why. (Nothing is written to a file until [`Scene::save`].)
     pub fn apply(&mut self, change: Change) -> Result<Change> {
         match change {
+            Change::Group(ref items) if items.is_empty() => return Ok(change),
             Change::Voxels { .. } | Change::RestoreVoxels(_) => return self.apply_brush(change),
             Change::Group(items) if items.iter().any(Change::has_brush) => return self.apply_brush_group(items),
             _ => {}

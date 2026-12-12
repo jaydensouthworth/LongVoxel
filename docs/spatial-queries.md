@@ -87,3 +87,69 @@ initial bulk build. The second ran while compiling the workspace.
 | Marquee | 51.26–59.06 | 79.84–80.99 |
 | One move | 0.19–0.27 | 0.53–0.88 |
 | 256 moves | 42.80–61.49 | 56.16–103.74 |
+
+## Editing a selection
+
+Keep a list of IDs in the order you want the roots selected.
+`scene.selection_roots(&ids)?` removes repeats and entities already
+covered by a selected ancestor. A stale ID rejects the command. Apply
+the prepared change before making another edit to the scene.
+
+```rust
+use glam::{DQuat, DVec3};
+use voxel_scene::SelectionTransform;
+
+let delta = SelectionTransform {
+    pivot: DVec3::new(200_000., 30., -200_000.),
+    translation: DVec3::new(0., 1., 0.),
+    rotation: DQuat::from_rotation_y(0.25),
+    scale: 1.25,
+};
+let undo = scene.apply(scene.transform_selection(&selected, delta)?)?;
+let redo = scene.apply(undo)?;
+```
+
+Scale is positive and uniform. Rotation uses a double-precision quaternion
+and positions stay in absolute metres through the conversion back to each
+parent's coordinates. Stored orientations and scales have the precision of
+the scene format. Translation alone leaves inherited angle and scale fields
+untouched. The entire group, including a failed last member, is one edit.
+
+`scene.duplicate_selection(&selected)?` returns a change and the future IDs
+of the copied roots. Apply the change to publish them. References between
+copies follow the copies. References outside the group still point to the
+original targets. Use `scene.delete_selection(&selected)?` to remove local
+branches or disable inherited ones. A nested template remains linked when
+copied. The same commands handle a single ID.
+
+Transforms on independent branches of placed assets and lights prepare
+all positions, replacement models and light values before publishing the
+group. Unrelated scene rows keep their ECS handles. Complex dependencies,
+including a manually written group with explicit local changes at both
+parent and child, go through full scene composition.
+
+### Authored group cost
+
+The following test moves a selection among 100,000 one-metre posts
+with the spatial index active. The two release runs on a Ryzen 7 9800X3D
+measured 512 edits and undos per size after one initial edit. The first
+run overlapped a build. Each selection spans the population and shifts by
+12.5 cm along X and between 1 and 1.4375 m along Y. The measurement
+includes planning the change, file rows in memory, inverse, placements,
+ECS and spatial bounds. GPU uploads and disk writes are separate.
+
+```sh
+LV_STAGE_GROUP=1,32,128,256,512 LV_DRAG_STEPS=512 \
+  cargo test --release -p voxel-scene --test large_stage -- --ignored --nocapture
+```
+
+| Posts | Edit median ms | Edit p99 ms | Undo p99 ms |
+| ---: | ---: | ---: | ---: |
+| 1 | 0.013 | 0.019–0.022 | 0.016–0.022 |
+| 32 | 0.128–0.129 | 0.162–0.225 | 0.109–0.145 |
+| 128 | 0.560–0.573 | 0.752–0.776 | 0.554–0.572 |
+| 256 | 1.276–1.293 | 1.493–1.846 | 1.011–1.510 |
+| 512 | 2.483–2.499 | 2.760–2.878 | 1.920–1.929 |
+
+The initial build of the spatial index from the actual scene took 39–56
+ms, including extraction of the registered and placement bounds.

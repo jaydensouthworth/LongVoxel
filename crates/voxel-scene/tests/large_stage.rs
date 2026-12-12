@@ -74,6 +74,16 @@ fn edit_and_undo_one_of_many_authored_entities() -> Result<()> {
     let mut scene = Scene::of(stack, &reg, &over)?;
     scene.voxels()?;
     eprintln!("rows={n} open-and-place {:?}", start.elapsed());
+    if let Ok(value) = std::env::var("LV_STAGE_GROUP") {
+        let start = Instant::now();
+        let indexed = scene.spatial()?.len();
+        eprintln!("indexed {indexed} in {:?}", start.elapsed());
+        for size in value.split(',') {
+            measure_group(&mut scene, n, size.parse()?, samples)?;
+        }
+        std::fs::remove_file(file)?;
+        return Ok(());
+    }
     if let Ok(value) = std::env::var("LV_REBUILD_PLANS") {
         let trials = value.parse::<usize>()?;
         assert!(trials > 0);
@@ -91,8 +101,12 @@ fn edit_and_undo_one_of_many_authored_entities() -> Result<()> {
             drop(plan);
         }
         timings.sort_unstable();
-        eprintln!("rows={n} rebuild-plans={trials} median={:?} p99={:?} max={:?}",
-            timings[trials/2], timings[trials*99/100], timings[trials-1]);
+        eprintln!(
+            "rows={n} rebuild-plans={trials} median={:?} p99={:?} max={:?}",
+            timings[trials / 2],
+            timings[trials * 99 / 100],
+            timings[trials - 1]
+        );
     }
     let id = format!("post.{:06}", n - 1);
     let start = Instant::now();
@@ -177,5 +191,53 @@ fn edit_and_undo_one_of_many_authored_entities() -> Result<()> {
         }
     }
     std::fs::remove_file(file)?;
+    Ok(())
+}
+
+fn measure_group(scene: &mut Scene, n: usize, group: usize, samples: usize) -> Result<()> {
+    use glam::DVec3;
+    use voxel_scene::SelectionTransform;
+    assert!((1..=n).contains(&group));
+    let ids: Vec<_> = (0..group)
+        .map(|i| scene.id(&format!("post.{:06}", i * n / group)).unwrap())
+        .collect();
+    let mut times = Vec::with_capacity(samples);
+    let mut history = Vec::with_capacity(samples);
+    let base = scene.placed_bounds(ids[0])?;
+    for i in 0..=samples {
+        let delta = SelectionTransform {
+            translation: DVec3::new(0.125, 1. + (i % 8) as f64 / 16., 0.),
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let undo = scene.apply(scene.transform_selection(&ids, delta)?)?;
+        let duration = start.elapsed();
+        assert_eq!(
+            scene.placed_bounds(ids[0])?,
+            scene.spatial()?.bounds(ids[0])
+        );
+        assert_ne!(scene.spatial()?.bounds(ids[0]), base);
+        scene.take_placement_boxes();
+        let start = Instant::now();
+        scene.apply(undo)?;
+        let elapsed = start.elapsed();
+        assert_eq!(scene.spatial()?.bounds(ids[0]), base);
+        scene.take_placement_boxes();
+        if i == 0 {
+            eprintln!("group={group} cold {duration:?} undo {elapsed:?}");
+        } else {
+            times.push(duration);
+            history.push(elapsed);
+        }
+    }
+    for (name, mut values) in [("edit", times), ("undo", history)] {
+        values.sort_unstable();
+        eprintln!(
+            "group={group} {name} median {:?} p99 {:?} worst {:?}",
+            values[samples / 2],
+            values[samples * 99 / 100],
+            values.last().unwrap()
+        );
+    }
     Ok(())
 }

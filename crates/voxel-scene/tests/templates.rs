@@ -979,3 +979,50 @@ fn capture_and_unpack_preserve_new_game_component_versions() -> Result<()> {
     assert_eq!(open()?.typed::<Door>(lock).unwrap().key, "crypt");
     Ok(())
 }
+
+#[test]
+fn a_group_copy_remaps_cross_instance_references_and_survives_reopening() -> Result<()> {
+    use voxel_scene::SelectionTransform;
+    let f = Fixture::new("copy-group")?;
+    let text = SCENE.replace(
+        "entities: [",
+        r#"entities: [
+        (id:"link", off:true, parts:{"Joint":(a:"first/lamp/glass", b:Some("second/west"),
+            kind:Spring(length:1., stiffness:1., damping:2.))}),"#,
+    );
+    fs::write(f.0.join("scene.ron"), text)?;
+    let mut s = f.open()?;
+    let ids = ["link", "second", "first", "first/lamp/base"].map(|n| s.id(n).unwrap());
+    let (copy, roots) = s.duplicate_selection(&ids)?;
+    assert_eq!(roots.len(), 3);
+    s.apply(copy)?;
+    let link = s.id_text(roots[0]).unwrap().0.clone();
+    let west = format!("{}/west", s.id_text(roots[1]).unwrap());
+    let glass = format!("{}/lamp/glass", s.id_text(roots[2]).unwrap());
+    let check = |s: &Scene| -> Result<()> {
+        let joint = s.stage().part::<Joint>(s.stage().entity(&link).unwrap())?.unwrap();
+        assert_eq!(joint.a.0, glass);
+        assert_eq!(joint.b.unwrap().0, west);
+        assert!(s.id(&glass).is_some() && s.id(&west).is_some());
+        Ok(())
+    };
+    check(&s)?;
+    let before = s.placed_bounds(s.id(&glass).unwrap())?;
+    let move_copies = s.transform_selection(&roots[1..], SelectionTransform {
+        translation: glam::DVec3::new(1.75, 0., -12.25),
+        ..Default::default()
+    })?;
+    let undo = s.apply(move_copies)?;
+    let after = s.placed_bounds(s.id(&glass).unwrap())?;
+    assert_ne!(before, after);
+    s.save()?;
+    let loaded = f.open()?;
+    check(&loaded)?;
+    assert_eq!(loaded.placed_bounds(loaded.id(&glass).unwrap())?, after);
+    s.apply(undo)?;
+    s.save()?;
+    let loaded = f.open()?;
+    check(&loaded)?;
+    assert_eq!(loaded.placed_bounds(loaded.id(&glass).unwrap())?, before);
+    Ok(())
+}

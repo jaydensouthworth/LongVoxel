@@ -63,7 +63,7 @@ pub use hand::{ModelPoseJob, PlacedHit, PreparedModelPose};
 pub mod world;
 pub mod write;
 
-pub use change::{Change, ReparentMode, Restore, Target};
+pub use change::{Change, ReparentMode, Restore, SelectionTransform, Target};
 pub use file::{Fields, IdText, Layer, LayerRef, Over, OverRec, Record, Role, Table};
 // (text kept as written: what registered code is handed its parameters as)
 pub use ron::value::RawValue;

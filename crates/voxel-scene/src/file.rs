@@ -387,7 +387,7 @@ impl Fields {
             // type, which asks for the enum where there is one, and
             // there the bare word is the variant: written bare, as a
             // person would write it.)
-            *value = raw(&crate::text::canon_with(value.get_ron(), |word| if word == "r#None" { "None" } else { word }))?;
+            *value = authored_value(value.get_ron())?;
         }
         Ok(fields)
     }
@@ -457,6 +457,15 @@ impl Fields {
             self.set(name, value.clone());
         }
     }
+}
+
+/// Keep individually written fields identical to those in a whole part.
+fn authored_value(text: &str) -> Result<Box<RawValue>> {
+    raw(&crate::text::canon_with(text, |word| if word == "r#None" { "None" } else { word }))
+}
+
+pub(crate) fn authored_field<T: Serialize>(value: &T) -> Result<Box<RawValue>> {
+    authored_value(&ron::to_string(value)?)
 }
 
 /// A value as the RON its type writes.

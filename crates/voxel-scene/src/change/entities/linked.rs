@@ -5,9 +5,12 @@ use crate::{OverRec, Record, Table};
 use std::collections::HashSet;
 
 impl Scene {
-    pub(super) fn duplicate_instances(&self, mut rows: Vec<usize>) -> Result<(Change, Id)> {
+    pub(super) fn duplicate_instances(
+        &self,
+        mut rows: Vec<usize>,
+        roots: &[usize],
+    ) -> Result<(Change, Vec<Id>)> {
         let entities = self.stage.entities();
-        let root = &entities[rows[0]].id;
         let instances: HashSet<_> = rows
             .iter()
             .filter_map(|&i| entities[i].from.as_ref().map(|_| entities[i].id.0.as_str()))
@@ -140,7 +143,7 @@ impl Scene {
         }
 
         let mut changes = Vec::new();
-        for i in rows {
+        for (at, i) in rows.into_iter().enumerate() {
             if owner(i).is_some() {
                 continue;
             }
@@ -149,7 +152,7 @@ impl Scene {
             if record.name.is_empty() {
                 record.name.clone_from(&original.id.0);
             }
-            if &original.id == root {
+            if at < roots.len() {
                 record.name.push_str(" copy");
             }
             record.id = ids[&original.id].clone();
@@ -162,6 +165,10 @@ impl Scene {
                 None => Change::Add(record),
             });
         }
-        Ok((Change::Group(changes), ids[root].id()?))
+        let copies = roots
+            .iter()
+            .map(|&row| ids[&entities[row].id].id())
+            .collect::<Result<Vec<_>>>()?;
+        Ok((Change::Group(changes), copies))
     }
 }
