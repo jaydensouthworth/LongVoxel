@@ -67,7 +67,7 @@ pub(crate) fn register(reg: &mut Registry) {
     part.bounds = Some(|_, t| crate::Bounds::about(t.at, 0.15, 0.15, 0.15));
 }
 
-fn actor_above(stage: &Stage, mut row: usize) -> Result<usize> {
+pub(crate) fn actor_above(stage: &Stage, mut row: usize) -> Result<usize> {
     loop {
         let record = &stage.entities()[row];
         if record.parts.get(crate::animation::Animated::NAME).is_some()

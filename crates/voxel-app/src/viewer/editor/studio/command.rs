@@ -224,8 +224,37 @@ impl Line {
             }
             "add" => {
                 if let Some(r) = record {
+                    if let Some((name, query)) = arg.split_once(char::is_whitespace) {
+                        let kind = scene
+                            .registry()
+                            .part_kinds()
+                            .find(|k| k.name.eq_ignore_ascii_case(name));
+                        if let Some((kind, asset)) = kind.and_then(|k| k.from_asset.map(|a| (k, a)))
+                        {
+                            let term = query.trim().to_ascii_lowercase();
+                            for (name, _) in scene
+                                .defs(asset.kind)
+                                .filter(|(n, _)| {
+                                    term.is_empty() || n.to_ascii_lowercase().contains(&term)
+                                })
+                                .take(128)
+                            {
+                                let value = if name.starts_with(['(', '"']) || name.trim() != name {
+                                    ron::to_string(name).unwrap_or_else(|_| name.to_owned())
+                                } else {
+                                    name.to_owned()
+                                };
+                                add(&format!("{} {value}", kind.name), asset.kind, true);
+                            }
+                            return;
+                        }
+                    }
                     for kind in scene.registry().part_kinds() {
                         if r.parts.get(kind.name).is_none() && matches(kind.name) {
+                            if let Some(asset) = kind.from_asset {
+                                add(kind.name, &format!("Choose {}   →", asset.kind), true);
+                                continue;
+                            }
                             let mut info = kind.fields().join("  ");
                             let default = kind.blank().is_some();
                             if !default {

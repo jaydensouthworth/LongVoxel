@@ -387,7 +387,9 @@ impl Editor {
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
             Action::Material(op) => return self.material_control(scene, op),
-            Action::Property(op) => return self.control(scene, op),
+            Action::Property(op) => {
+                return self.control_with(scene, live.map(|l| &l.animation.meshes), op)
+            }
             Action::Grid => self.set_grid("")?,
             Action::World => self.show_world(scene),
             Action::CloseWorld => {
@@ -752,10 +754,44 @@ impl Editor {
                         );
                         let fields = if !adding {
                             None
-                        } else if data.is_empty() {
-                            Some(scene.registry().part_kind(kind).and_then(|k|k.blank()).with_context(|| format!("{kind} needs fields. Supply a RON struct after its name"))?)
                         } else {
-                            Some(ron::from_str::<Fields>(data)?)
+                            let part = scene
+                                .registry()
+                                .part_kind(kind)
+                                .context("Unknown component")?;
+                            let data = data.trim();
+                            if data.starts_with('(') {
+                                Some(ron::from_str::<Fields>(data)?)
+                            } else if let Some(asset) = part.from_asset {
+                                if data.is_empty() {
+                                    ensure!(
+                                        scene.defs(asset.kind).next().is_some(),
+                                        "No {} assets in this scene",
+                                        asset.kind
+                                    );
+                                    self.prompt(Prompt::Command, &format!("add {kind} "))?;
+                                    return Ok(Request::Handled);
+                                }
+                                let name = if data.starts_with('"') {
+                                    ron::from_str::<String>(data)?
+                                } else {
+                                    data.to_owned()
+                                };
+                                ensure!(
+                                    scene.defs(asset.kind).any(|(n, _)| n == name),
+                                    "Unknown {} {name}",
+                                    asset.kind
+                                );
+                                Some((asset.build)(scene, id, &name)?)
+                            } else if data.is_empty() {
+                                Some(part.blank().with_context(|| {
+                                    format!(
+                                        "{kind} needs fields. Supply a RON struct after its name"
+                                    )
+                                })?)
+                            } else {
+                                Some(ron::from_str::<Fields>(data)?)
+                            }
                         };
                         Change::SetPart {
                             target: Target::Entity(rec.id.clone()),
@@ -884,7 +920,7 @@ impl Editor {
             return Ok(Some(self.edit_input(scene, live, key, text, mods)?));
         }
         if self.studio.state.control.is_some() || self.studio.state.scrub.is_some() {
-            return self.control_key(scene, key, mods).map(Some);
+            return self.control_key(scene, key, text, mods).map(Some);
         }
         if self
             .studio
@@ -1332,6 +1368,8 @@ impl Editor {
         let state = &mut self.studio.state;
         let line = if let Some(input) = state.input.as_mut() {
             &mut input.line
+        } else if let Some(filter) = state.control.as_mut().and_then(|panel| panel.filter_line()) {
+            filter
         } else if let Some(files) = state.files.as_mut().filter(|f| !f.confirming()) {
             &mut files.input.line
         } else if let Some(import) = self
@@ -1404,6 +1442,7 @@ impl Editor {
                 if matches!(
                     op,
                     controls::Control::Hue(_)
+                        | controls::Control::Filter
                         | controls::Control::Select(_)
                         | controls::Control::Clear
                         | controls::Control::Accept

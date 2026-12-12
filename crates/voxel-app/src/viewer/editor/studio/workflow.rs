@@ -940,7 +940,10 @@ fn component_choices_retain_custom_marker_values_and_restore_saved_identity() ->
     keys(&mut e, &mut s, &[End, KeyK, KeyK, Enter, Enter])?;
     assert_eq!(playback(&s), original);
     assert!(!s.has_unsaved_changes());
-    keys(&mut e, &mut s, &[Enter, KeyJ, KeyJ, Enter])?;
+    // The menu includes actual events from the animated ancestor.
+    keys(&mut e, &mut s, &[Enter, End, Enter])?;
+    assert_eq!(playback(&s), Playback::OnMarker("foot.right".into()));
+    keys(&mut e, &mut s, &[KeyU, Enter, Home, KeyJ, Enter])?;
     assert_eq!(playback(&s), Playback::Loop);
     keys(&mut e, &mut s, &[KeyU, KeyK, Enter, End, Enter])?;
     assert_eq!(playback(&s), original);
@@ -1574,5 +1577,91 @@ fn file_mesh_on_the_ground_and_an_event_emitter_survive_history_and_reload() -> 
     assert!(reopened.audio().iter().any(|x| x.cue.is_some()));
     assert_eq!(reopened.typed::<MeshActor>(id).unwrap().clip, "stride");
     std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn component_builder_presents_scene_assets_and_clip_dropdown_without_writing_raw_fields(
+) -> Result<()> {
+    use voxel_scene::mesh::MeshActor;
+    let (mut e, mut s, cam) = actor_dock("courier", "courier")?;
+    keys(&mut e, &mut s, &[F8])?;
+    ex(&mut e, &mut s, "new empty CourierTwo")?;
+    let id = e.selected_id().unwrap();
+    ex(&mut e, &mut s, "add MeshActor")?;
+    assert_eq!(
+        e.studio.state.input.as_ref().unwrap().line.text,
+        "add MeshActor "
+    );
+    e.paint_docks(&s, &cam);
+    keys(&mut e, &mut s, &[Tab, Enter])?;
+    let actor = |scene: &Scene| scene.typed::<MeshActor>(id).map(|v| v.clone());
+    assert_eq!(actor(&s).unwrap().clip, "");
+    e.paint_docks(&s, &cam);
+    let field = (0..64)
+        .find(|i| {
+            e.studio
+                .state
+                .inspector
+                .get(*i)
+                .is_some_and(|v| v.label == "clip")
+        })
+        .unwrap();
+    let meshes = s.meshes()?;
+    e.control_with(&mut s, Some(&meshes), controls::Control::Open(field))?;
+    keys(&mut e, &mut s, &[Slash])?;
+    send(&mut e, &mut s, KeyI, Some("impossible"), Mods::empty())?;
+    keys(&mut e, &mut s, &[ArrowDown, PageDown, ArrowUp])?;
+    e.paint_docks(&s, &cam);
+    assert!(keys(&mut e, &mut s, &[Enter]).is_err());
+    assert!(e.studio.state.control.is_some());
+    assert_eq!(actor(&s).unwrap().clip, "");
+    send(&mut e, &mut s, KeyA, None, Mods::CONTROL)?;
+    send(&mut e, &mut s, KeyT, Some("TRA vel"), Mods::empty())?;
+    keys(&mut e, &mut s, &[Enter])?;
+    assert_eq!(actor(&s).unwrap().clip, "travel");
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(actor(&s).unwrap().clip, "");
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!(actor(&s).is_none());
+    send(&mut e, &mut s, KeyR, None, Mods::CONTROL)?;
+    assert!(actor(&s).is_some());
+    Ok(())
+}
+
+#[test]
+fn author_a_formation_from_an_existing_rig_edit_two_axis_controls_and_undo() -> Result<()> {
+    use voxel_scene::crowd::Formation;
+    let (mut e, mut s, cam) = actor_dock("walker", "worker")?;
+    keys(&mut e, &mut s, &[F8])?;
+    ex(&mut e, &mut s, "new empty Caravan")?;
+    let id = e.selected_id().unwrap();
+    ex(&mut e, &mut s, "add Formation worker")?;
+    e.paint_docks(&s, &cam);
+    let field = |e: &Editor, label: &str| {
+        (0..64)
+            .find(|i| {
+                e.studio
+                    .state
+                    .inspector
+                    .get(*i)
+                    .is_some_and(|v| v.label == label)
+            })
+            .unwrap()
+    };
+    let first = field(&e, "size.X");
+    assert_eq!(field(&e, "size.Z"), first + 1);
+    e.control(&mut s, controls::Control::Adjust(first, 3))?;
+    assert_eq!(s.typed::<Formation>(id).unwrap().size, [7, 4]);
+    assert_eq!(s.crowd()?.len(), 28);
+    e.paint_docks(&s, &cam);
+    let spacing = field(&e, "spacing_m.Z");
+    e.control(&mut s, controls::Control::Adjust(spacing, 2))?;
+    assert_eq!(s.typed::<Formation>(id).unwrap().spacing_m, [1.8, 1.75]);
+    keys(&mut e, &mut s, &[KeyU, KeyU])?;
+    assert_eq!(s.typed::<Formation>(id).unwrap().size, [4, 4]);
+    assert_eq!(s.typed::<Formation>(id).unwrap().spacing_m, [1.8, 1.5]);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!(s.typed::<Formation>(id).is_none());
     Ok(())
 }

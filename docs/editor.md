@@ -30,6 +30,15 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 
 ## Inspector controls
 
+**Add component** offers the assets available in the scene when a
+component needs one. **Tab** completes the name. For example, use
+`:new empty Survey` and `:add Formation worker` in `walker` to create
+a group of sixteen units. Set its size and spacing per axis. Try
+`:add Animated worker` for a single voxel character, or
+`:add MeshActor fox` in `courier` for a skinned mesh. The clip picker
+lists animations from that rig or mesh. Audio playback choices include
+events on the nearest animated ancestor.
+
 Click a number to type or drag it left and right to adjust it. Release
 commits one edit. **Esc** cancels. The arrow keys step a selected number.
 Hold **Shift** for ten steps. **Backspace** resets the field to its
@@ -37,8 +46,11 @@ registered default, or removes the override on the active layer. A reset
 on a position or rotation axis applies to the entire vector.
 
 **Enter** on a checkbox toggles it. On an asset name or other choice,
-use **j k** to choose, then **Enter** to apply. **i** always opens the
-text value, including custom bindings such as `OnMarker("foot.left")`.
+use **j k** to choose, then **Enter** to apply. **/** or **Ctrl+F** filters
+by words. Navigate while typing with the arrow keys or **Ctrl+N/P**.
+**Tab** switches between the filter and the results. **Esc** clears
+the filter, then cancels. From the list **i** opens the text value,
+including custom bindings such as `OnMarker("foot.left")`.
 Click a color or use **Enter** to open the picker. **h l** adjust
 saturation, **j k** brightness and **Shift** with a direction changes hue.
 For a bright light the picker keeps the original HDR multiplier.
@@ -47,7 +59,11 @@ A game can set `Kind::controls` on its registered components. Each pair
 names a field and a `voxel_scene::FieldHint`. Use `Definition("sound")`
 for a named sound, `Choices` for RON literals, `Number` for a unit,
 step and drag limits, and `Color` or `OptionalColor` for linear RGB.
-The component reader still validates saved values.
+Use `Vector` for two to four named axes and `Options` for choices based
+on the selected entity. Set `Kind::from_asset` to a `ComponentAsset`
+with the definition kind and a function that builds initial component
+fields from the chosen asset. The component reader still validates saved
+values.
 
 ## Animation timeline
 

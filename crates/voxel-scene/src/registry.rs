@@ -131,6 +131,9 @@ pub struct Kind {
     /// Optional inspector hints. They do not participate in scene
     /// persistence, component validation or the gameplay hot path.
     pub controls: &'static [(&'static str, crate::FieldHint)],
+    /// When attaching a component needs an existing asset, ask for its
+    /// definition name and construct the initial fields in one edit.
+    pub from_asset: Option<crate::ComponentAsset>,
     /// The most of them a scene may have in use: one sun. (More is an
     /// error when the scene is composed. The sizes of the engine's
     /// tables - two clouds, thirty-two effects - are not this: a scene
@@ -449,6 +452,7 @@ impl Registry {
             cost: Cost::Nothing,
             field_cost: &[],
             controls: &[],
+            from_asset: None,
             most: None,
             migrate: None,
             refs: None,

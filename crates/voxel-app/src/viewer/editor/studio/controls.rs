@@ -18,6 +18,7 @@ pub(super) enum Control {
     Adjust(usize, i16),
     Drag(usize),
     Select(usize),
+    Filter,
     Hue(Axis),
     Clear,
     Accept,
@@ -40,7 +41,13 @@ impl Value {
         if self.flag().is_some()
             || matches!(
                 self.hint,
-                Some(Hint::Choices(_) | Hint::Definition(_) | Hint::Color | Hint::OptionalColor)
+                Some(
+                    Hint::Choices(_)
+                        | Hint::Options(_)
+                        | Hint::Definition(_)
+                        | Hint::Color
+                        | Hint::OptionalColor
+                )
             )
         {
             Action::Property(Control::Open(index))
@@ -112,12 +119,185 @@ impl Scrub {
     }
 }
 
+struct Choices {
+    values: Vec<String>,
+    visible: Vec<usize>,
+    selected: usize,
+    page: usize,
+    filter: super::EditLine,
+    editing: bool,
+}
+
+impl Choices {
+    fn new(values: Vec<String>, selected: usize) -> Self {
+        Self {
+            visible: (0..values.len()).collect(),
+            values,
+            selected,
+            page: 1,
+            filter: Default::default(),
+            editing: false,
+        }
+    }
+    fn label(&self, i: usize) -> &str {
+        match self.values[i].as_str() {
+            "\"\"" => "<rest pose>",
+            s => s.trim_matches('"'),
+        }
+    }
+
+    fn refresh(&mut self) {
+        let keep = self.visible.get(self.selected).copied();
+        let query = self.filter.text.trim().to_lowercase();
+        let words: Vec<_> = query.split_whitespace().collect();
+        self.visible.clear();
+        for i in 0..self.values.len() {
+            if !words.is_empty() {
+                let label = self.label(i).to_lowercase();
+                if !words.iter().all(|word| label.contains(word)) {
+                    continue;
+                }
+            }
+            self.visible.push(i);
+        }
+        self.selected = keep
+            .and_then(|id| self.visible.iter().position(|&i| i == id))
+            .unwrap_or_default();
+    }
+
+    fn step(&mut self, n: isize) {
+        self.selected = self
+            .selected
+            .saturating_add_signed(n)
+            .min(self.visible.len().saturating_sub(1));
+    }
+
+    fn key(&mut self, key: KeyCode, text: Option<&str>, mods: Mods) -> Result<Option<Control>> {
+        use KeyCode::*;
+        let ctrl = mods.control_key();
+        match key {
+            Escape if self.editing || !self.filter.text.is_empty() => {
+                self.editing = false;
+                self.filter = Default::default();
+                self.refresh();
+            }
+            Escape => return Ok(Some(Control::Cancel)),
+            KeyF if ctrl => {
+                self.filter.select_all();
+                self.editing = true;
+            }
+            ArrowDown => self.step(1),
+            ArrowUp => self.step(-1),
+            KeyN if ctrl => self.step(1),
+            KeyP if ctrl => self.step(-1),
+            PageUp => self.step(-(self.page as isize)),
+            PageDown => self.step(self.page as isize),
+            Enter | NumpadEnter => return Ok(Some(Control::Accept)),
+            Tab => self.editing = !self.editing,
+            _ if self.editing => {
+                let before = self.filter.text.clone();
+                self.filter.edit(key, text, mods)?;
+                if self.filter.text != before {
+                    self.refresh();
+                }
+            }
+            Slash => self.editing = true,
+            KeyJ => self.step(1),
+            KeyK => self.step(-1),
+            Home => self.step(isize::MIN),
+            End => self.step(isize::MAX),
+            Space => return Ok(Some(Control::Accept)),
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn draw(&self, ui: &mut Ui, y: f32) {
+        let w = ui.w;
+        let n = self.visible.len();
+        let first = self
+            .selected
+            .saturating_sub(self.page / 2)
+            .min(n.saturating_sub(self.page));
+        ui.label(
+            23.,
+            y + 19.,
+            w - 150.,
+            Mono,
+            14.,
+            &format!(
+                "{} / {}   j k",
+                if n == 0 { 0 } else { self.selected + 1 },
+                n
+            ),
+            ACCENT,
+        );
+        let hot = ui.target(
+            16.,
+            y + 35.,
+            w - 32.,
+            26.,
+            Action::Property(Control::Filter),
+        );
+        ui.box_at(16., y + 35., w - 32., 26., if hot { HOVER } else { BASE });
+        ui.label(
+            22.,
+            y + 48.,
+            18.,
+            Mono,
+            15.,
+            "/",
+            if self.editing { ACCENT } else { MUTED },
+        );
+        if self.editing {
+            ui.input_text(39., y + 48., w - 66., &self.filter, 15.);
+        } else {
+            let label = if self.filter.text.is_empty() {
+                "filter"
+            } else {
+                &self.filter.text
+            };
+            ui.label(
+                39.,
+                y + 48.,
+                w - 66.,
+                Mono,
+                15.,
+                label,
+                if hot { WHITE } else { MUTED },
+            );
+        }
+        if n == 0 {
+            ui.label(23., y + 81., w - 46., Mono, 14., "No matches", MUTED);
+        }
+        for (j, &i) in self.visible.iter().enumerate().skip(first).take(self.page) {
+            let top = y + 67. + (j - first) as f32 * 28.;
+            let hot = ui.target(16., top, w - 32., 28., Action::Property(Control::Select(i)));
+            let active = j == self.selected;
+            if hot || active {
+                ui.box_at(16., top, w - 32., 28., if active { ACTIVE } else { HOVER });
+            }
+            if active {
+                ui.label(21., top + 14., 18., Mono, 14., ">", ACCENT);
+            }
+            ui.label(
+                39.,
+                top + 14.,
+                w - 68.,
+                Mono,
+                15.,
+                self.label(i),
+                if active { ACCENT } else { TEXT },
+            );
+        }
+        if n > self.page {
+            ui.scroll(y + 67., self.page as f32 * 28., first, n, self.page);
+        }
+    }
+}
+
 enum Body {
-    Choices {
-        values: Vec<String>,
-        selected: usize,
-        page: usize,
-    },
+    Choices(Choices),
     Tint {
         picker: Picker,
         rgb: [f32; 3],
@@ -135,7 +315,13 @@ pub(super) struct Panel {
 }
 
 impl Panel {
-    fn new(index: usize, ins: &Inspector, scene: &Scene, height: f32) -> Result<Self> {
+    fn new(
+        index: usize,
+        ins: &Inspector,
+        scene: &Scene,
+        meshes: Option<&voxel_scene::mesh::Meshes>,
+        height: f32,
+    ) -> Result<Self> {
         let value = ins.get(index).context("Select a field")?;
         let body = match value.hint {
             Some(Hint::Color | Hint::OptionalColor) => {
@@ -157,6 +343,11 @@ impl Panel {
                         .defs(kind)
                         .map(|(s, _)| ron::to_string(s))
                         .collect::<std::result::Result<Vec<_>, _>>()?,
+                    Some(Hint::Options(build)) => build(voxel_scene::Inspection {
+                        scene,
+                        entity: ins.edit_target().context("Select an object")?.0,
+                        meshes,
+                    })?,
                     Some(Hint::Choices(list)) => list.iter().map(|v| v.to_string()).collect(),
                     _ => anyhow::bail!("Use i to edit this field"),
                 };
@@ -173,11 +364,7 @@ impl Panel {
                         values.insert(0, value.text.clone());
                         0
                     });
-                Body::Choices {
-                    values,
-                    selected,
-                    page: 1,
-                }
+                Body::Choices(Choices::new(values, selected))
             }
         };
         let mut p = Self {
@@ -194,14 +381,17 @@ impl Panel {
             Body::Tint { .. } => {
                 "h j k l  color   Shift  hue   Enter  apply   i  type   Esc  cancel"
             }
-            Body::Choices { .. } => "j k  choose   Enter  apply   i  type   Esc  cancel",
+            Body::Choices(ref c) if c.editing => {
+                "Ctrl N / P  choose   Tab  list   Enter  apply   Esc  clear"
+            }
+            Body::Choices(_) => "j k  choose   /  filter   Enter  apply   i  type   Esc  cancel",
         }
     }
     pub fn layout(&mut self, ins: &Inspector, h: f32) {
-        if let Body::Choices { page, values, .. } = &mut self.body {
-            *page = (((h - 140.) / 28.).floor() as usize)
+        if let Body::Choices(c) = &mut self.body {
+            c.page = (((h - 168.) / 28.).floor() as usize)
                 .clamp(1, 8)
-                .min(values.len());
+                .min(c.values.len());
         }
         let y = ins.top(self.index).unwrap_or(98.);
         let height = self.height();
@@ -213,7 +403,7 @@ impl Panel {
     }
     fn height(&self) -> f32 {
         match &self.body {
-            Body::Choices { page, .. } => *page as f32 * 28. + 52.,
+            Body::Choices(c) => c.page as f32 * 28. + 80.,
             Body::Tint { .. } => 227.,
         }
     }
@@ -252,18 +442,19 @@ impl Panel {
         }
     }
     pub fn step(&mut self, n: isize) {
-        if let Body::Choices {
-            selected, values, ..
-        } = &mut self.body
-        {
-            *selected = selected.saturating_add_signed(n).min(values.len() - 1);
+        if let Body::Choices(c) = &mut self.body {
+            c.step(n);
+        }
+    }
+    pub fn filter_line(&mut self) -> Option<&mut super::EditLine> {
+        match &mut self.body {
+            Body::Choices(c) if c.editing => Some(&mut c.filter),
+            _ => None,
         }
     }
     fn text(&self) -> Result<String> {
         Ok(match &self.body {
-            Body::Choices {
-                selected, values, ..
-            } => values[*selected].clone(),
+            Body::Choices(c) => c.values[*c.visible.get(c.selected).context("No matches")?].clone(),
             Body::Tint {
                 rgb,
                 optional: true,
@@ -302,44 +493,7 @@ impl Panel {
             if hot { WHITE } else { MUTED },
         );
         match &self.body {
-            Body::Choices {
-                selected,
-                values,
-                page,
-            } => {
-                let first = selected.saturating_sub(*page / 2).min(values.len() - *page);
-                ui.label(
-                    23.,
-                    y + 19.,
-                    w - 150.,
-                    Mono,
-                    14.,
-                    &format!("{} / {}   j k", selected + 1, values.len()),
-                    ACCENT,
-                );
-                for (j, s) in values.iter().enumerate().skip(first).take(*page) {
-                    let top = y + 39. + (j - first) as f32 * 28.;
-                    let hot =
-                        ui.target(16., top, w - 32., 28., Action::Property(Control::Select(j)));
-                    let active = j == *selected;
-                    if hot || active {
-                        ui.box_at(16., top, w - 32., 28., if active { ACTIVE } else { HOVER });
-                    }
-                    if active {
-                        ui.label(21., top + 14., 18., Mono, 14., ">", ACCENT);
-                    }
-                    ui.label(
-                        39.,
-                        top + 14.,
-                        w - 68.,
-                        Mono,
-                        15.,
-                        s.trim_matches('"'),
-                        if active { ACCENT } else { TEXT },
-                    );
-                }
-                ui.scroll(y + 39., *page as f32 * 28., first, values.len(), *page);
-            }
+            Body::Choices(c) => c.draw(ui, y),
             Body::Tint {
                 rgb,
                 picker,
@@ -453,6 +607,15 @@ impl Editor {
         }
     }
     pub(super) fn control(&mut self, scene: &mut Scene, control: Control) -> Result<Request> {
+        self.control_with(scene, None, control)
+    }
+
+    pub(super) fn control_with(
+        &mut self,
+        scene: &mut Scene,
+        meshes: Option<&voxel_scene::mesh::Meshes>,
+        control: Control,
+    ) -> Result<Request> {
         use Control::*;
         self.focus_dock(Focus::Inspector);
         self.status(None);
@@ -496,6 +659,7 @@ impl Editor {
                             i,
                             ins,
                             scene,
+                            meshes,
                             s.layout.inspector.h as f32 / s.layout.scale as f32,
                         )?);
                     }
@@ -504,6 +668,17 @@ impl Editor {
             Cancel => {
                 self.studio.state.control = None;
                 self.studio.state.scrub = None;
+            }
+            Filter => {
+                let panel = self
+                    .studio
+                    .state
+                    .control
+                    .as_mut()
+                    .context("Missing picker")?;
+                if let Body::Choices(c) = &mut panel.body {
+                    c.editing = true;
+                }
             }
             Hue(axis) => {
                 let s = &mut self.studio.state;
@@ -521,14 +696,12 @@ impl Editor {
                     .take()
                     .context("Missing control")?;
                 match (control, &mut panel.body) {
-                    (
-                        Select(i),
-                        Body::Choices {
-                            values, selected, ..
-                        },
-                    ) => {
-                        ensure!(i < values.len(), "Invalid selection");
-                        *selected = i;
+                    (Select(i), Body::Choices(c)) => {
+                        c.selected = c
+                            .visible
+                            .iter()
+                            .position(|&j| j == i)
+                            .context("Invalid selection")?;
                     }
                     (
                         Clear,
@@ -540,8 +713,9 @@ impl Editor {
                     ) => *present = false,
                     _ => {}
                 }
-                let text = panel.text()?;
-                let result = self.commit_property(scene, panel.index, panel.owner, &text);
+                let result = panel
+                    .text()
+                    .and_then(|text| self.commit_property(scene, panel.index, panel.owner, &text));
                 if result.is_err() {
                     self.studio.state.control = Some(panel);
                 }
@@ -555,57 +729,51 @@ impl Editor {
         &mut self,
         scene: &mut Scene,
         key: KeyCode,
+        text: Option<&str>,
         mods: Mods,
     ) -> Result<Request> {
         use KeyCode::*;
         let s = &mut self.studio.state;
         s.dirty = true;
-        let op = match key {
-            Escape => Control::Cancel,
-            _ if s.scrub.is_some() => return Ok(Request::Handled),
-            KeyI => Control::Type(s.control.as_ref().unwrap().index),
-            Enter | NumpadEnter | Space => Control::Accept,
-            Backspace | Delete
-                if s.control
-                    .as_ref()
-                    .is_some_and(|c| matches!(c.body, Body::Tint { optional: true, .. })) =>
-            {
-                Control::Clear
-            }
-            _ => {
-                let c = s.control.as_mut().unwrap();
-                match &mut c.body {
-                    Body::Choices { .. } => c.step(match key {
-                        KeyJ | ArrowDown => 1,
-                        KeyK | ArrowUp => -1,
-                        Home => isize::MIN,
-                        End => isize::MAX,
-                        PageUp => -7,
-                        PageDown => 7,
-                        _ => 0,
-                    }),
-                    Body::Tint {
-                        picker,
-                        rgb,
-                        intensity,
-                        present,
-                        ..
-                    } => {
-                        let (dx, dy) = match key {
-                            KeyJ | ArrowDown => (0, 1),
-                            KeyK | ArrowUp => (0, -1),
-                            KeyH | ArrowLeft => (-1, 0),
-                            KeyL | ArrowRight => (1, 0),
-                            _ => return Ok(Request::Handled),
-                        };
-                        *rgb = picker
-                            .nudge(dx, dy, mods.shift_key())
-                            .map(|c| c * *intensity);
-                        *present = true;
-                    }
+        let Some(panel) = s.control.as_mut() else {
+            return if key == Escape {
+                self.control(scene, Control::Cancel)
+            } else {
+                Ok(Request::Handled)
+            };
+        };
+        let op = match &mut panel.body {
+            Body::Choices(c) if key == KeyI && !c.editing => Control::Type(panel.index),
+            Body::Choices(c) => match c.key(key, text, mods)? {
+                Some(op) => op,
+                None => return Ok(Request::Handled),
+            },
+            Body::Tint {
+                picker,
+                rgb,
+                intensity,
+                present,
+                optional,
+            } => match key {
+                Escape => Control::Cancel,
+                KeyI => Control::Type(panel.index),
+                Enter | NumpadEnter | Space => Control::Accept,
+                Backspace | Delete if *optional => Control::Clear,
+                _ => {
+                    let (dx, dy) = match key {
+                        KeyJ | ArrowDown => (0, 1),
+                        KeyK | ArrowUp => (0, -1),
+                        KeyH | ArrowLeft => (-1, 0),
+                        KeyL | ArrowRight => (1, 0),
+                        _ => return Ok(Request::Handled),
+                    };
+                    *rgb = picker
+                        .nudge(dx, dy, mods.shift_key())
+                        .map(|c| c * *intensity);
+                    *present = true;
+                    return Ok(Request::Handled);
                 }
-                return Ok(Request::Handled);
-            }
+            },
         };
         self.control(scene, op)
     }

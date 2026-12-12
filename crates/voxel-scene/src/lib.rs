@@ -50,7 +50,7 @@ pub mod graphics;
 pub mod game;
 pub mod input;
 mod inspection;
-pub use inspection::FieldHint;
+pub use inspection::{ComponentAsset, FieldHint, Inspection};
 pub mod animation;
 pub mod crowd;
 pub mod mesh;

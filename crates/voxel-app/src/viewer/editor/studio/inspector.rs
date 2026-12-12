@@ -23,6 +23,7 @@ enum Property {
     Turn(usize),
     Scale,
     Field(String, String),
+    Element(String, String, usize),
 }
 
 #[derive(Clone)]
@@ -35,12 +36,12 @@ pub(super) struct Value {
 }
 impl Value {
     pub(super) fn is_component_field(&self) -> bool {
-        matches!(self.property, Property::Field(..))
+        matches!(self.property, Property::Field(..) | Property::Element(..))
     }
 }
 enum Row {
     Section(String),
-    Triple(usize, &'static str),
+    Axes(usize, String, &'static [&'static str]),
     Single(usize),
 }
 
@@ -94,6 +95,26 @@ fn decimal(v: f64) -> String {
         return "0".into();
     }
     v.to_string()
+}
+
+// Components are serialized as a RON tuple or a list. Preserve all
+// untouched numbers literally, including high precision or exponent notation.
+fn components(text: &str) -> Option<Vec<&str>> {
+    let body = text
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| text.strip_prefix('[').and_then(|s| s.strip_suffix(']')))?;
+    let values: Vec<_> = body
+        .trim_end()
+        .trim_end_matches(',')
+        .split(',')
+        .map(str::trim)
+        .collect();
+    ((2..=4).contains(&values.len())
+        && values
+            .iter()
+            .all(|v| v.parse::<f64>().is_ok_and(f64::is_finite)))
+    .then_some(values)
 }
 
 impl Inspector {
@@ -173,12 +194,14 @@ impl Inspector {
                 for (i, key) in ["X", "Y", "Z"].iter().enumerate() {
                     self.add(Property::Axis(i), key, decimal(pose.at[i]));
                 }
-                self.rows.push(Row::Triple(start, "Position"));
+                self.rows
+                    .push(Row::Axes(start, "Position".into(), &["X", "Y", "Z"]));
                 let turn = angles(pose.rot);
                 for (i, key) in ["Yaw", "Pitch", "Roll"].iter().enumerate() {
                     self.add(Property::Turn(i), key, turn[i].to_string());
                 }
-                self.rows.push(Row::Triple(start + 3, "Rotation"));
+                self.rows
+                    .push(Row::Axes(start + 3, "Rotation".into(), &["Y", "P", "R"]));
                 self.single(Property::Scale, "Scale", pose.scale.to_string());
             }
         }
@@ -188,15 +211,45 @@ impl Inspector {
             }
             if let Some(fields) = scene.get(&target, kind) {
                 for (key, v) in &fields.0 {
+                    let hint = scene
+                        .registry()
+                        .part_kind(kind)
+                        .and_then(|k| k.control(key));
+                    if let Some(FieldHint::Vector {
+                        axes,
+                        unit,
+                        step,
+                        min,
+                        max,
+                    }) = hint
+                    {
+                        if let Some(values) =
+                            components(v.get_ron()).filter(|v| v.len() == axes.len())
+                        {
+                            let start = self.values.len();
+                            for (axis, n) in values.into_iter().enumerate() {
+                                self.add(
+                                    Property::Element(kind.clone(), key.clone(), axis),
+                                    &format!("{key}.{}", axes[axis]),
+                                    n.into(),
+                                );
+                                self.values.last_mut().unwrap().hint = Some(FieldHint::Number {
+                                    unit,
+                                    step,
+                                    min,
+                                    max,
+                                });
+                            }
+                            self.rows.push(Row::Axes(start, key.clone(), axes));
+                            continue;
+                        }
+                    }
                     self.single(
                         Property::Field(kind.clone(), key.clone()),
                         key,
                         v.get_ron().to_owned(),
                     );
-                    self.values.last_mut().unwrap().hint = scene
-                        .registry()
-                        .part_kind(kind)
-                        .and_then(|k| k.control(key));
+                    self.values.last_mut().unwrap().hint = hint;
                 }
             }
         }
@@ -220,7 +273,7 @@ impl Inspector {
             Property::Axis(_) => ("Transform", "at"),
             Property::Turn(_) => ("Transform", "rot"),
             Property::Scale => ("Transform", "scale"),
-            Property::Field(k, f) => (k.as_str(), f.as_str()),
+            Property::Field(k, f) | Property::Element(k, f, _) => (k.as_str(), f.as_str()),
             _ => anyhow::bail!("Choose a component field"),
         };
         let layer = &scene.stack().layers()[self.layer];
@@ -356,6 +409,27 @@ impl Inspector {
                 ensure!(s > 0. && s.is_finite(), "Scale must be positive");
                 set("Transform", "scale", raw_of(&s)?)
             }
+            Property::Element(kind, key, axis) => {
+                let original = scene.get(&target, kind).context("Missing component")?;
+                let original = original.get(key).context("Missing vector")?.get_ron();
+                let mut parts = components(original).context("Expected a numeric tuple")?;
+                let n = value.parse::<f64>().context("Enter a number")?;
+                ensure!(n.is_finite(), "Enter a finite number");
+                if let Some(FieldHint::Number { min, max, .. }) = prop.hint {
+                    ensure!((min..=max).contains(&n), "Outside numeric range");
+                }
+                *parts.get_mut(*axis).context("Vector length changed")? = value;
+                let tuple = parts.join(", ");
+                set(
+                    kind,
+                    key,
+                    raw(&if original.starts_with('[') {
+                        format!("[{tuple}]")
+                    } else {
+                        format!("({tuple})")
+                    })?,
+                )
+            }
             Property::Field(kind, key) => {
                 if matches!(prop.hint, Some(FieldHint::Color | FieldHint::OptionalColor))
                     && value.starts_with('#')
@@ -459,7 +533,7 @@ fn value(
             return;
         }
         let right = match v.hint {
-            Some(FieldHint::Choices(_) | FieldHint::Definition(_)) => {
+            Some(FieldHint::Choices(_) | FieldHint::Definition(_) | FieldHint::Options(_)) => {
                 ui.icon(Icon::Down, x + w - 13., y + 12., 13., MUTED);
                 25.
             }
@@ -487,7 +561,7 @@ fn value(
             return;
         }
         let shown = match &v.property {
-            Property::Axis(_) | Property::Turn(_) | Property::Scale => {
+            Property::Axis(_) | Property::Turn(_) | Property::Scale | Property::Element(..) => {
                 let cell = ui.width(Mono, 15., "0");
                 let n = (available / cell).floor() as usize;
                 rounded = v.text.parse::<f64>().ok().map(|v| compact_number(v, n));
@@ -495,7 +569,14 @@ fn value(
             }
             Property::Name if v.text.is_empty() => "<entity id>",
             Property::Parent if v.text.is_empty() => "<root>",
-            _ if matches!(v.hint, Some(FieldHint::Definition(_))) => v.text.trim_matches('"'),
+            _ if matches!(v.hint, Some(FieldHint::Options(_))) && v.text == "\"\"" => "<rest pose>",
+            _ if matches!(
+                v.hint,
+                Some(FieldHint::Definition(_) | FieldHint::Options(_))
+            ) =>
+            {
+                v.text.trim_matches('"')
+            }
             _ => &v.text,
         };
         ui.label(
@@ -649,16 +730,16 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
                     );
                 }
             }
-            Row::Triple(first, title) => {
+            Row::Axes(first, title, axes) => {
                 ui.label(15., y + 12., side - 16., Mono, 15., title, MUTED);
-                let width = (w - side - 11.) / 3.;
-                for axis in 0..3 {
-                    let prefix = if *title == "Position" {
-                        ["X", "Y", "Z"]
-                    } else {
-                        ["Y", "P", "R"]
+                let width = (w - side - 11.) / axes.len() as f32;
+                for (axis, name) in axes.iter().enumerate() {
+                    let tint = match *name {
+                        "X" => RED,
+                        "Y" if axes[0] == "X" => ACCENT,
+                        "Z" => BLUE,
+                        _ => [RED, ACCENT, BLUE, GOLD][axis],
                     };
-                    let tint = [RED, ACCENT, BLUE][axis];
                     value(
                         ui,
                         state,
@@ -666,7 +747,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
                         side + axis as f32 * width,
                         y,
                         width - 4.,
-                        Some((tint, prefix[axis])),
+                        Some((tint, name)),
                     );
                 }
             }
