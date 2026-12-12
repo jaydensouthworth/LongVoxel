@@ -1,13 +1,15 @@
 //! The world's GPU buffers, with room to grow, and the uploader that keeps
 //! them in step with the streamer.
 
-use crate::gpu::{Buffer, Gpu};
+use crate::gpu::{Buffer, Buffers, Gpu};
 use crate::stream::Packet;
 use crate::world::World;
 use anyhow::{Context as _, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 
+mod jobs;
+pub(crate) use jobs::Jobs;
 mod upload;
 pub use upload::WorldUpload;
 
@@ -29,7 +31,7 @@ pub struct GpuWorld {
 
 // Ownership transfers to GpuWorld only after all allocations and uploads succeed.
 struct Pending<'a> {
-    gpu: &'a mut Gpu,
+    gpu: &'a Buffers,
     buffers: Vec<Buffer>,
 }
 
@@ -44,10 +46,22 @@ impl Drop for Pending<'_> {
 impl GpuWorld {
     /// Create the buffers at the given capacities and upload `world`.
     pub fn new(gpu: &mut Gpu, world: &World, node_cap: u32, mat_cap: u32) -> Result<Self> {
-        Self::allocate(gpu, world, node_cap, mat_cap, true)
+        let target = Self::allocate(gpu.buffers(), world, node_cap, mat_cap)
+            .with_context(|| format!("creating GPU world, available device-local memory: {}", gpu.device_memory_left()))?;
+        let buffers = [&target.nodes, &target.mats, &target.normals];
+        let result = ["nodes", "materials", "normals"].into_iter().zip(buffers)
+            .zip(upload::data(world)).try_for_each(|((name, buf), data)| {
+                gpu.upload_to_buffer(buf, 0, data)
+                    .with_context(|| format!("uploading {} bytes of world {name}", data.len()))
+            });
+        if let Err(error) = result {
+            target.destroy(gpu);
+            return Err(error);
+        }
+        Ok(target)
     }
 
-    fn allocate(gpu: &mut Gpu, world: &World, node_cap: u32, mat_cap: u32, immediate: bool) -> Result<Self> {
+    fn allocate(gpu: &Buffers, world: &World, node_cap: u32, mat_cap: u32) -> Result<Self> {
         let usage = vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST;
         #[cfg(test)]
         let usage = usage | vk::BufferUsageFlags::TRANSFER_SRC; // verify byte-for-byte readback
@@ -62,28 +76,16 @@ impl GpuWorld {
         let buffers = (|| -> Result<_> {
             let mut pending = Pending { gpu, buffers: Vec::with_capacity(4) };
             for (name, bytes) in [("nodes", nodes), ("materials", materials), ("normals", normals)] {
-                let buffer = pending.gpu.create_buffer(name, bytes, usage, MemoryLocation::GpuOnly)?;
+                let buffer = pending.gpu.create_buffer(name, bytes, usage, MemoryLocation::GpuOnly)
+                    .with_context(|| format!("creating buffer {name:?} ({bytes} bytes)"))?;
                 pending.buffers.push(buffer);
-            }
-            let payloads = [
-                ("nodes", bytemuck::cast_slice(&world.nodes)),
-                ("materials", bytemuck::cast_slice(&world.materials_packed)),
-                ("normals", bytemuck::cast_slice(&world.normals_packed)),
-            ];
-            for (buffer, (name, data)) in pending.buffers.iter().zip(payloads) {
-                if immediate {
-                    pending.gpu.upload_to_buffer(buffer, 0, data)
-                        .with_context(|| format!("uploading {} bytes of world {name}", data.len()))?;
-                } else {
-                    anyhow::ensure!(data.len() as u64 <= buffer.size, "world {name} exceed upload capacity");
-                }
             }
             let buffer = pending.gpu.create_buffer("world-staging", staging,
                 vk::BufferUsageFlags::TRANSFER_SRC, MemoryLocation::CpuToGpu)?;
             pending.buffers.push(buffer);
             Ok(std::mem::take(&mut pending.buffers))
         })().with_context(|| {
-            format!("creating GPU world (nodes {nodes}, materials {materials}, normals {normals}, staging {staging} bytes), available device-local memory after cleanup: {}", gpu.device_memory_left())
+            format!("creating GPU world (nodes {nodes}, materials {materials}, normals {normals}, staging {staging} bytes)")
         })?;
         let [nodes, mats, normals, staging] = buffers.try_into().unwrap_or_else(|_| unreachable!());
         log::debug!(
@@ -181,6 +183,10 @@ impl GpuWorld {
     }
 
     pub fn destroy(self, gpu: &mut Gpu) {
+        self.release(gpu.buffers())
+    }
+
+    fn release(self, gpu: &Buffers) {
         for b in [self.nodes, self.mats, self.normals, self.staging] {
             gpu.destroy_buffer(b);
         }

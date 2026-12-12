@@ -9,6 +9,8 @@ use gpu_allocator::MemoryLocation;
 use std::ffi::CStr;
 use std::mem::ManuallyDrop;
 mod pipeline_cache;
+mod buffers;
+pub(crate) use buffers::Buffers;
 
 pub struct Gpu {
     /// The device says how much memory it has left (VK_EXT_memory_budget).
@@ -32,7 +34,8 @@ pub struct Gpu {
     pub cmd_pool: vk::CommandPool,
     pipelines: pipeline_cache::Cache,
     pub(crate) mesh_programs: crate::bodies::MeshPrograms,
-    allocator: ManuallyDrop<Allocator>,
+    buffers: ManuallyDrop<Buffers>,
+    pub(crate) world_jobs: Option<crate::gpu_world::Jobs>,
 }
 
 impl Gpu {
@@ -240,12 +243,13 @@ impl Gpu {
                 entry,
                 instance,
                 pdev,
+                buffers: ManuallyDrop::new(Buffers::new(&device, allocator)),
                 device,
                 queue,
                 qfi,
                 props,
                 cmd_pool,
-                allocator: ManuallyDrop::new(allocator),
+                world_jobs: None,
             })
         }
     }
@@ -280,6 +284,8 @@ impl Gpu {
         self.memory_available().map_or_else(|| "unreported".to_owned(), |n| format!("{n} bytes"))
     }
 
+    pub(crate) fn buffers(&self) -> &Buffers { &self.buffers }
+
     pub fn create_buffer(
         &mut self,
         name: &str,
@@ -287,60 +293,7 @@ impl Gpu {
         usage: vk::BufferUsageFlags,
         location: MemoryLocation,
     ) -> Result<Buffer> {
-        let result = (|| unsafe {
-            let buffer = self.device.create_buffer(
-                &vk::BufferCreateInfo::default().size(size).usage(usage),
-                None,
-            )?;
-            let requirements = self.device.get_buffer_memory_requirements(buffer);
-            let allocation = match self.allocator.allocate(&AllocationCreateDesc {
-                name,
-                requirements,
-                location,
-                linear: true,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-            }) {
-                Ok(allocation) => allocation,
-                Err(error) => {
-                    self.device.destroy_buffer(buffer, None);
-                    return Err(anyhow::Error::new(error));
-                }
-            };
-            if let Err(error) = self.device.bind_buffer_memory(buffer, allocation.memory(), allocation.offset()) {
-                self.device.destroy_buffer(buffer, None);
-                self.allocator.free(allocation).context("releasing unbound buffer memory")?;
-                return Err(error.into());
-            }
-            if location != MemoryLocation::GpuOnly {
-                // (where the driver put what the CPU is to see: on the
-                // card, through its small mapped window, or in system
-                // memory, which the GPU reaches across the bus)
-                log::debug!(
-                    "buffer {name}: {:.2} MB, {}",
-                    size as f64 / 1e6,
-                    if allocation.memory_properties().contains(vk::MemoryPropertyFlags::DEVICE_LOCAL) {
-                        "on the card"
-                    } else {
-                        "in system memory"
-                    }
-                );
-            }
-            let device_address = if usage
-                .contains(vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS)
-            {
-                self.device.get_buffer_device_address(
-                    &vk::BufferDeviceAddressInfo::default().buffer(buffer),
-                )
-            } else {
-                0
-            };
-            Ok(Buffer {
-                raw: buffer,
-                allocation: Some(allocation),
-                size,
-                device_address,
-            })
-        })();
+        let result = self.buffers.create_buffer(name, size, usage, location);
         result.with_context(|| {
             format!("creating buffer {name:?} ({size} bytes, {location:?}), available device-local memory: {}", self.device_memory_left())
         })
@@ -404,7 +357,7 @@ impl Gpu {
                 None,
             )?;
             let requirements = self.device.get_image_memory_requirements(image);
-            let allocation = match self.allocator.allocate(&AllocationCreateDesc {
+            let allocation = match self.buffers.allocator().allocate(&AllocationCreateDesc {
                 name,
                 requirements,
                 location: MemoryLocation::GpuOnly,
@@ -431,7 +384,7 @@ impl Gpu {
                 Ok(view) => Ok(Image { raw: image, view, allocation: Some(allocation), width, height, format }),
                 Err(error) => {
                     self.device.destroy_image(image, None);
-                    self.allocator.free(allocation).context("releasing failed image allocation")?;
+                    self.buffers.allocator().free(allocation).context("releasing failed image allocation")?;
                     Err(error.into())
                 }
             }
@@ -525,13 +478,8 @@ impl Gpu {
         upload
     }
 
-    pub fn destroy_buffer(&mut self, mut buf: Buffer) {
-        unsafe {
-            self.device.destroy_buffer(buf.raw, None);
-            if let Some(a) = buf.allocation.take() {
-                let _ = self.allocator.free(a);
-            }
-        }
+    pub fn destroy_buffer(&mut self, buf: Buffer) {
+        self.buffers.destroy_buffer(buf);
     }
 
     pub fn destroy_image(&mut self, mut img: Image) {
@@ -539,7 +487,7 @@ impl Gpu {
             self.device.destroy_image_view(img.view, None);
             self.device.destroy_image(img.raw, None);
             if let Some(a) = img.allocation.take() {
-                let _ = self.allocator.free(a);
+                let _ = self.buffers.allocator().free(a);
             }
         }
     }
@@ -726,7 +674,9 @@ impl Drop for Gpu {
             self.mesh_programs.destroy(&self.device);
             self.pipelines.destroy(&self.device, &self.props);
             self.device.destroy_command_pool(self.cmd_pool, None);
-            ManuallyDrop::drop(&mut self.allocator);
+            // Join before either the allocator or the logical device goes away.
+            drop(self.world_jobs.take());
+            ManuallyDrop::drop(&mut self.buffers);
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
         }
@@ -767,7 +717,7 @@ mod tests {
     #[ignore = "requires a Vulkan device"]
     fn failed_image_construction_allows_a_new_volume_and_depth_target() -> Result<()> {
         let mut gpu = Gpu::new(false)?;
-        let live = |gpu: &Gpu| gpu.allocator.generate_report().allocations.len();
+        let live = |gpu: &Gpu| gpu.buffers.allocator().generate_report().allocations.len();
         let before = live(&gpu);
         for dims in [[0, 1, 1], [65_536, 65_536, 1], [u32::MAX; 3], [2, 1, 1]] {
             let error = gpu.create_volume_rgba8("invalid volume", dims, &[]).err()
@@ -812,7 +762,7 @@ mod tests {
             materials_packed: vec![0], normals_packed: vec![0; 2],
             root_size_vox: 4, material_count: 0, prefabs: None,
         };
-        let live_allocations = |gpu: &Gpu| gpu.allocator.generate_report().allocations.len();
+        let live_allocations = |gpu: &Gpu| gpu.buffers.allocator().generate_report().allocations.len();
         let before = live_allocations(&gpu);
         // The two earlier uploads succeeded. The third exceeds the allocated normals buffer.
         let failed = GpuWorld::new(&mut gpu, &world, 1, 4);

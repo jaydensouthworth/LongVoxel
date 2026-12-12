@@ -5,13 +5,13 @@ use anyhow::ensure;
 
 #[must_use = "finish the upload or discard its buffers with cancel"]
 pub struct WorldUpload {
-    target: GpuWorld,
+    pub(super) target: GpuWorld,
     source: World,
     copied: u64,
     total: u64,
 }
 
-fn data(world: &World) -> [&[u8]; 3] {
+pub(super) fn data(world: &World) -> [&[u8]; 3] {
     [
         bytemuck::cast_slice(&world.nodes),
         bytemuck::cast_slice(&world.materials_packed),
@@ -21,8 +21,25 @@ fn data(world: &World) -> [&[u8]; 3] {
 
 impl WorldUpload {
     pub fn new(gpu: &mut Gpu, world: World, node_cap: u32, mat_cap: u32) -> Result<Self> {
+        Self::allocate(gpu.buffers(), world, node_cap, mat_cap)
+    }
+    pub(super) fn allocate(
+        gpu: &Buffers,
+        world: World,
+        node_cap: u32,
+        mat_cap: u32,
+    ) -> Result<Self> {
         let total = data(&world).iter().map(|bytes| bytes.len() as u64).sum();
-        let target = GpuWorld::allocate(gpu, &world, node_cap, mat_cap, false)?;
+        let target = GpuWorld::allocate(gpu, &world, node_cap, mat_cap)?;
+        let sizes = [target.nodes.size, target.mats.size, target.normals.size];
+        if sizes
+            .into_iter()
+            .zip(data(&world))
+            .any(|(limit, data)| data.len() as u64 > limit)
+        {
+            target.release(gpu);
+            anyhow::bail!("world payload exceeds upload capacity");
+        }
         Ok(Self {
             target,
             source: world,
@@ -163,7 +180,19 @@ fn chunked_copy_matches_all_three_source_arrays() -> Result<()> {
     })?;
     assert!(!aborted.ready());
     aborted.cancel(&mut gpu);
-    let mut pending = WorldUpload::new(&mut gpu, make(count), 0, 0)?;
+    for size in [128, count, 7] {
+        WorldUpload::request(&mut gpu, make(size), 0, 0)?;
+        assert!(WorldUpload::request(&mut gpu, make(42), 0, 0).is_err());
+        WorldUpload::cancel_request(&mut gpu);
+        assert!(WorldUpload::poll(&mut gpu).is_err());
+    }
+    WorldUpload::request(&mut gpu, make(count), 0, 0)?;
+    let mut pending = loop {
+        if let Some(upload) = WorldUpload::poll(&mut gpu)? {
+            break upload;
+        }
+        std::thread::yield_now();
+    };
     let mut frame = 0;
     while !pending.ready() {
         let budget = [3_000_001, 4, 1_111_110, UPLOAD_SEGMENT * 2][frame % 4];
@@ -219,6 +248,9 @@ fn chunked_copy_matches_all_three_source_arrays() -> Result<()> {
         }
         Ok(())
     })();
-    target.destroy(&mut gpu);
+    target.retire(&mut gpu);
+    // Dropping the GPU must drain both a retired world and an
+    // unclaimed reservation before it destroys the allocator.
+    WorldUpload::request(&mut gpu, make(1023), 0, 0)?;
     result
 }
