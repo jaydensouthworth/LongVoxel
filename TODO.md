@@ -463,8 +463,9 @@ grounded character route, with a bound on work per tick. The headless
 scene command walked around an obstacle and up the authored steps to
 (4.75, 0.25, 0.1375) m in 417 ticks. Tests cover blocked headroom,
 unsupported crossings, signed ±204.8 km endpoints and replanning after
-an edit or undo. The 29-node release search took 0.566 ms p99 warm.
-Four-node slices took 0.104 ms p99. [Navigation guide](docs/navigation.md).
+an edit or undo. Searches and routes survive distant edits. The 29-node
+release search took 0.231–0.236 ms p99 warm. Four-node slices took
+0.050 ms p99. [Navigation guide](docs/navigation.md).
 
 **Game loop.** A game host can advance the authored scene at its fixed
 simulation tick, queue inputs for particular ticks and present interpolated

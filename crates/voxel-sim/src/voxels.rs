@@ -111,6 +111,7 @@ use voxel_engine::edit::Keyed;
 pub struct WorldVoxels {
     // Distinguish scene replacement and collision edits from ordinary cache eviction.
     pub(crate) collision_version: (u64, u64),
+    pub(crate) navigation: crate::navigation::changes::Changes,
     source: Arc<dyn VoxelSource + Send + Sync>,
     /// The edit layer the source is read through, if it is one and
     /// whoever made this says so: what tells liquid the world gives - a
@@ -130,7 +131,8 @@ impl WorldVoxels {
     pub fn new(source: Arc<dyn VoxelSource + Send + Sync>, phase: [Phase; 256]) -> Self {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT_WORLD: AtomicU64 = AtomicU64::new(1);
-        Self { collision_version: (NEXT_WORLD.fetch_add(1, Ordering::Relaxed), 0), source, edits: None, phase, chunks: HashMap::default(), capacity: 1 << 17, built: 0 }
+        Self { collision_version: (NEXT_WORLD.fetch_add(1, Ordering::Relaxed), 0),
+            navigation: Default::default(), source, edits: None, phase, chunks: HashMap::default(), capacity: 1 << 17, built: 0 }
     }
 
     pub fn len(&self) -> usize {
@@ -149,14 +151,17 @@ impl WorldVoxels {
     /// Forget what was asked (the world changed).
     pub fn clear(&mut self) {
         self.collision_version.1 = self.collision_version.1.wrapping_add(1);
+        self.navigation = Default::default();
         self.chunks.clear();
     }
 
     /// Forget what was asked of the voxels `lo..=hi`: they have changed.
     pub fn forget(&mut self, lo: [i64; 3], hi: [i64; 3]) {
+        if (0..3).any(|a| lo[a] > hi[a]) { return; }
         self.collision_version.1 = self.collision_version.1.wrapping_add(1);
+        self.navigation.forget(lo, hi);
         let (k0, k1) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
-        let boxed = (0..3).map(|a| (k1[a] - k0[a] + 1).max(0) as u128).product::<u128>();
+        let boxed = (0..3).fold(1u128, |n, a| n.saturating_mul((k1[a] - k0[a] + 1) as u128));
         if boxed > self.chunks.len() as u128 {
             self.chunks.retain(|k, _| !(0..3).all(|a| k[a] >= k0[a] && k[a] <= k1[a]));
             return;
@@ -425,6 +430,7 @@ impl WorldVoxels {
         let Some(c) = self.chunks.get_mut(&p.map(|v| v.div_euclid(CHUNK))) else {
             // A previous route may still refer to this evicted chunk.
             self.collision_version.1 = self.collision_version.1.wrapping_add(1);
+            self.navigation.forget(p, p);
             return;
         };
         let chunk = Arc::make_mut(c);
@@ -463,6 +469,7 @@ impl WorldVoxels {
         // running, which this is for, changes none of it)
         if was != (phase == Phase::Solid) {
             self.collision_version.1 = self.collision_version.1.wrapping_add(1);
+            self.navigation.forget(p, p);
             mx.bear();
         }
     }
@@ -471,22 +478,37 @@ impl WorldVoxels {
     /// physics phase. Uniform chunks terminate immediately and mixed chunks
     /// test only the intersecting bits of their exact voxel rows.
     pub fn any_solid(&mut self, lo: [i64; 3], hi: [i64; 3]) -> bool {
-        if (0..3).any(|a| lo[a] > hi[a]) { return false; }
+        self.solid_box::<false>(lo, hi)
+    }
+
+    /// Whether the entire inclusive box is solid, including mixed
+    /// chunks. Used to prove continuous support for a flat walk.
+    pub(crate) fn all_solid(&mut self, lo: [i64; 3], hi: [i64; 3]) -> bool {
+        self.solid_box::<true>(lo, hi)
+    }
+
+    fn solid_box<const ALL: bool>(&mut self, lo: [i64; 3], hi: [i64; 3]) -> bool {
+        if (0..3).any(|a| lo[a] > hi[a]) { return ALL; }
         let (first, last) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
         for z in first[2]..=last[2] {
             for y in first[1]..=last[1] {
                 for x in first[0]..=last[0] {
                     let origin = [x, y, z].map(|v| v * CHUNK);
                     match &*self.chunk([x, y, z]) {
-                        Chunk::Empty | Chunk::Liquid(_) => {}
-                        Chunk::Solid(_) => return true,
+                        Chunk::Empty | Chunk::Liquid(_) => if ALL { return false; },
+                        Chunk::Solid(_) => if !ALL { return true; },
                         Chunk::Mixed(m) => {
                             let a = [0, 1, 2].map(|i| lo[i].max(origin[i]) - origin[i]);
                             let b = [0, 1, 2].map(|i| hi[i].min(origin[i] + CHUNK - 1) - origin[i]);
                             let mask = (u16::MAX << a[0]) & (u16::MAX >> (15 - b[0]));
                             for z in a[2]..=b[2] {
                                 for y in a[1]..=b[1] {
-                                    if m.solid[(y + 16*z) as usize] & mask != 0 { return true; }
+                                    let row = m.solid[(y + 16*z) as usize] & mask;
+                                    if ALL {
+                                        if row != mask { return false; }
+                                    } else if row != 0 {
+                                        return true;
+                                    }
                                 }
                             }
                         }
@@ -494,7 +516,7 @@ impl WorldVoxels {
                 }
             }
         }
-        false
+        ALL
     }
 
     /// Every liquid voxel of the box `lo..=hi`, given to `f`.

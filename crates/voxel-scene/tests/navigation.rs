@@ -280,7 +280,81 @@ fn collision_edits_invalidate_routes_but_normal_chunk_eviction_does_not() {
     world.patch(cell, 0);
     assert!(route.is_current(&world));
     world.patch(cell, 2);
+    assert!(route.is_current(&world), "distant cached patch");
+    // The route's chunk has been evicted but a local patch is still
+    // relevant. The old stamp must never be revived by a fresh plan.
+    world.patch([0, 2, 8], 2);
     assert!(!route.is_current(&world));
+    let fresh = query(
+        &mut world,
+        at(DVec3::ZERO),
+        DVec3::Z,
+        GroundLimits::default(),
+    )
+    .1
+    .unwrap();
+    assert!(!route.is_current(&world) && fresh.is_current(&world));
+    world.clear();
+    assert!(!fresh.is_current(&world));
+}
+
+#[test]
+fn distant_edits_preserve_search_and_route_but_a_local_edit_only_affects_nearby_walkers() {
+    let mut scene = course();
+    let (mut world, gravity) = scene.character_world().unwrap();
+    let near = at(DVec3::ZERO);
+    let goal = DVec3::new(4.75, 0.25, 0.1375);
+    let limits = GroundLimits::default();
+    let mut pending = world.ground_path(near, goal, limits).unwrap();
+    assert_eq!(
+        pending.advance(&mut world, 2).unwrap(),
+        GroundStatus::Searching
+    );
+    let mut routes = Vec::new();
+    for sign in [-1., 1.] {
+        let offset = DVec3::new(2_000_000. * sign, 0., -2_000_000. * sign);
+        let walker = at(offset);
+        let end = offset + 2. * DVec3::Z;
+        let path = query(&mut world, walker, end, limits).1.unwrap();
+        routes.push((walker, end, path));
+    }
+    for x in 0..10_000 {
+        let voxel = [1_000_000 + x * 32, 0, -1_000_000];
+        world.forget(voxel, voxel);
+    }
+    assert_eq!(
+        pending.advance(&mut world, 0).unwrap(),
+        GroundStatus::Searching
+    );
+    let before = pending.expanded();
+    while pending.advance(&mut world, 4).unwrap() == GroundStatus::Searching {}
+    assert!(pending.expanded() > before);
+    let near_path = pending.route().unwrap().clone();
+    // Inside the original radius, outside the finished path.
+    let mut other = world.ground_path(near, goal, limits).unwrap();
+    let _undo = paint(&mut scene, &mut world, [-230, 0, 0], [-220, 10, 0]);
+    assert_eq!(
+        other.advance(&mut world, 1).unwrap(),
+        GroundStatus::Invalidated
+    );
+    assert_eq!(pending.advance(&mut world, 0).unwrap(), GroundStatus::Found);
+    assert!(near_path.is_current(&world));
+    assert!(walk(&near_path, &mut world, near, gravity)
+        .0
+        .abs_diff_eq(goal, 1e-9));
+    // Invalidate the heel support in the negative site. The other
+    // site and the route through the authored stairs are still usable.
+    let voxel = [-32_000_000, -1, 32_000_000];
+    world.forget(voxel, voxel);
+    assert!(!routes[0].2.is_current(&world));
+    let (walker, end, path) = &routes[1];
+    assert!(walk(path, &mut world, *walker, gravity)
+        .0
+        .abs_diff_eq(*end, 1e-9));
+    assert!(near_path.is_current(&world));
+    world.forget([i64::MIN; 3], [i64::MAX; 3]);
+    assert!(!path.is_current(&world));
+    assert!(!near_path.is_current(&world));
 }
 
 #[test]
@@ -323,4 +397,50 @@ fn measure_bounded_authored_route() {
     total.sort_by(f64::total_cmp);
     slices.sort_by(f64::total_cmp);
     eprintln!("{expanded} expansions, cold {first:.3} ms, warm complete p50 {:.3} p99 {:.3} ms, four-entry slice p50 {:.3} p99 {:.3} ms",total[total.len()/2],total[total.len()*99/100],slices[slices.len()/2],slices[slices.len()*99/100]);
+}
+
+#[test]
+#[ignore = "local CPU timings"]
+fn measure_route_validation_for_a_crowd() {
+    use std::{hint::black_box, time::Instant};
+    let (mut world, _) = course().character_world().unwrap();
+    let routes: Vec<_> = (0..1024)
+        .map(|i| {
+            let start = DVec3::X * (i as f64 - 512.) * 32.;
+            query(
+                &mut world,
+                at(start),
+                start + DVec3::Z,
+                GroundLimits::default(),
+            )
+            .1
+            .unwrap()
+        })
+        .collect();
+    let mut costs = Vec::new();
+    for i in 0..1600 {
+        let begin = Instant::now();
+        let v = [32_000_000 + i * 200, 0, 0];
+        world.forget(v, v);
+        let live = routes
+            .iter()
+            .filter(|r| r.is_current(black_box(&world)))
+            .count();
+        let ns = begin.elapsed().as_nanos();
+        assert_eq!(live, routes.len());
+        if i >= 100 {
+            costs.push(ns);
+        }
+    }
+    costs.sort_unstable();
+    eprintln!(
+        "distant edit and 1024 route checks p50 {:.3} us p99 {:.3} us",
+        costs[costs.len() / 2] as f64 / 1e3,
+        costs[costs.len() * 99 / 100] as f64 / 1e3
+    );
+    world.forget([0, -1, 1], [0, -1, 1]);
+    assert_eq!(
+        routes.iter().filter(|r| r.is_current(&world)).count(),
+        routes.len() - 1
+    );
 }

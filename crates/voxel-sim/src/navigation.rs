@@ -1,4 +1,5 @@
 //! Bounded local navigation for a grounded voxel character.
+pub(crate) mod changes;
 use crate::character::{sweep_box, Character};
 use crate::voxels::WorldVoxels;
 use crate::VOXEL_M;
@@ -44,7 +45,7 @@ pub enum GroundStatus {
 pub struct GroundRoute {
     /// Feet in absolute world metres, including both the start and the goal.
     feet_m: Vec<DVec3>,
-    version: (u64, u64),
+    watch: changes::Watch,
 }
 
 impl GroundRoute {
@@ -52,9 +53,10 @@ impl GroundRoute {
         &self.feet_m
     }
 
-    /// An edit, a collision-cache reset or a different world requires a new query.
+    /// A nearby edit, a collision-cache reset or a different world
+    /// requires a new query. Distant edits leave the route usable.
     pub fn is_current(&self, world: &WorldVoxels) -> bool {
-        self.version == world.collision_version
+        self.watch.current(world.collision_version)
     }
 }
 
@@ -73,7 +75,7 @@ pub struct GroundSearch {
     goal: DVec3,
     limits: GroundLimits,
     stride: f64,
-    version: (u64, u64),
+    watch: changes::Watch,
     status: GroundStatus,
     expanded: u32,
     // Prefer lower remaining distance when f scores tie. The node breaks
@@ -97,6 +99,17 @@ fn supported(world: &mut WorldVoxels, centre: DVec3, half: DVec3) -> Result<bool
 }
 
 impl WorldVoxels {
+    /// Cover the whole character and clearance checked by climb and
+    /// support sweeps, including a voxel at plane and chunk boundaries.
+    fn watch_ground(&mut self, lo: DVec3, hi: DVec3, agent: Character) -> changes::Watch {
+        let pad = agent.half_m + DVec3::splat(UNIT) + DVec3::Y * agent.max_step_m;
+        self.navigation.watch(
+            self.collision_version,
+            ((lo - pad) / UNIT).floor().as_i64vec3().to_array(),
+            ((hi + pad) / UNIT).ceil().as_i64vec3().to_array(),
+        )
+    }
+
     /// Start a local path query from the character's current stance to an
     /// exact supported foot position. Advance the query in bounded slices.
     pub fn ground_path(
@@ -129,7 +142,7 @@ impl WorldVoxels {
             goal,
             limits,
             stride: f64::from(limits.stride_voxels) * UNIT,
-            version: self.collision_version,
+            watch: self.watch_ground(agent.centre_m - radius, agent.centre_m + radius, agent),
             status,
             expanded: 0,
             open: BinaryHeap::new(),
@@ -183,9 +196,54 @@ impl GroundSearch {
         self.open.push(Reverse((cost.saturating_add(h), h, node)));
     }
 
-    /// Test a whole edge with the grounded controller. Short sweeps keep a
-    /// character from crossing pits or thin obstacles between lattice points.
+    // If the whole swept box is free and there is solid support below
+    // every point on the centre line, the controller can neither step
+    // up nor fall. Use two box queries instead of checking each voxel
+    // separately. Extra cells on the sides make the test conservative
+    // at large signed coordinates and at voxel boundaries.
+    fn level(&self, world: &mut WorldVoxels, from: DVec3, to: DVec3) -> bool {
+        let half = self.agent.half_m / UNIT;
+        let start = from / UNIT;
+        let end = DVec3::new(to.x / UNIT, start.y, to.z / UNIT);
+        let plane = (start.y - half.y).round();
+        if start.y - plane != half.y
+            || half.min_element() < 0.5
+            || (start.abs().max(end.abs()) + half + (end - start).abs()).max_element()
+                + self.agent.max_step_m / UNIT
+                >= (1u64 << 52) as f64
+        {
+            return false;
+        }
+        let low = start.min(end);
+        let high = start.max(end);
+        let y = plane as i64;
+        let lo = [
+            (low.x - half.x).floor() as i64 - 1,
+            y,
+            (low.z - half.z).floor() as i64 - 1,
+        ];
+        let hi = [
+            (high.x + half.x).ceil() as i64,
+            y + (2. * half.y).ceil() as i64 - 1,
+            (high.z + half.z).ceil() as i64,
+        ];
+        !world.any_solid(lo, hi)
+            && world.all_solid(
+                [low.x.floor() as i64, y - 1, low.z.floor() as i64],
+                [high.x.floor() as i64, y - 1, high.z.floor() as i64],
+            )
+    }
+
+    /// Short controller sweeps protect pits, stairs and thin obstacles
+    /// between lattice points wherever the flat test is inconclusive.
     fn edge(&self, world: &mut WorldVoxels, from: DVec3, to: DVec3) -> Result<Option<DVec3>> {
+        if (to.x - from.x).abs().max((to.z - from.z).abs()) > UNIT && self.level(world, from, to) {
+            return Ok(Some(DVec3::new(to.x, from.y, to.z)));
+        }
+        self.sweep_edge(world, from, to)
+    }
+
+    fn sweep_edge(&self, world: &mut WorldVoxels, from: DVec3, to: DVec3) -> Result<Option<DVec3>> {
         let mut agent = self.agent;
         agent.centre_m = from;
         let delta = DVec3::new(to.x - from.x, 0., to.z - from.z);
@@ -214,7 +272,7 @@ impl GroundSearch {
         Ok(Some(agent.centre_m))
     }
 
-    fn finish(&mut self, mut node: Node) {
+    fn finish(&mut self, world: &mut WorldVoxels, mut node: Node) {
         let mut points = vec![feet(self.goal, self.agent.half_m)];
         loop {
             let current = &self.visited[&node];
@@ -226,9 +284,23 @@ impl GroundSearch {
             node = parent;
         }
         points.reverse();
+        // No future search nodes can influence this route. Keep the
+        // envelope of its connectors, including intermediate stairs. An
+        // edge samples once per voxel and can step at most once per sample.
+        let (mut lo, mut hi) = (self.goal, self.goal);
+        for &p in &points {
+            let centre = p + DVec3::Y * self.agent.half_m.y;
+            lo = lo.min(centre);
+            hi = hi.max(centre);
+        }
+        let climb = self.agent.max_step_m * f64::from(self.limits.stride_voxels);
+        let radius = f64::from(self.limits.radius_voxels) * UNIT;
+        lo.y = (lo.y - climb).max(self.agent.centre_m.y - radius);
+        hi.y = (hi.y + climb).min(self.agent.centre_m.y + radius);
+        self.watch = world.watch_ground(lo, hi, self.agent);
         self.route = Some(GroundRoute {
             feet_m: points,
-            version: self.version,
+            watch: self.watch.clone(),
         });
         self.status = GroundStatus::Found;
     }
@@ -237,7 +309,7 @@ impl GroundSearch {
     /// A zero budget leaves a current search resumable. The total expansion
     /// limit counts each live node once per expansion.
     pub fn advance(&mut self, world: &mut WorldVoxels, work: usize) -> Result<GroundStatus> {
-        if self.version != world.collision_version {
+        if !self.watch.current(world.collision_version) {
             self.route = None;
             self.status = GroundStatus::Invalidated;
         }
@@ -268,7 +340,7 @@ impl GroundSearch {
             {
                 if let Some(end) = self.edge(world, from, self.goal)? {
                     if close(end.y, self.goal.y) {
-                        self.finish(node);
+                        self.finish(world, node);
                         break;
                     }
                 }
@@ -341,5 +413,83 @@ impl GroundRoute {
             return Ok(FollowStatus::Walking);
         }
         Ok(FollowStatus::Arrived)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::voxels::Phase;
+    use std::sync::Arc;
+    use voxel_engine::source::{RegionClass, VoxelSource};
+
+    struct Platform(i64);
+    impl VoxelSource for Platform {
+        fn classify(&self, o: [i64; 3], _: i64) -> RegionClass {
+            if o[1] < self.0 {
+                RegionClass::Solid(1)
+            } else {
+                RegionClass::Empty
+            }
+        }
+        fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn flat_clearance_matches_controller_sweeps_with_pits_overhangs_and_chunk_seams() {
+        let mut seed = 157u32;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            f64::from(seed) / f64::from(u32::MAX)
+        };
+        let mut fast = 0;
+        for base in [-32_000_000i64, 0, 32_000_000] {
+            let mut phase = [Phase::Nothing; 256];
+            phase[1] = Phase::Solid;
+            phase[2] = Phase::Liquid;
+            let mut world = WorldVoxels::new(Arc::new(Platform(base)), phase);
+            let origin = DVec3::splat(base as f64) * UNIT;
+            let mut agent = Character::from_eye(origin + DVec3::Y * 1.625);
+            agent.grounded = true;
+            let mut search = world
+                .ground_path(agent, origin, GroundLimits::default())
+                .unwrap();
+            for i in 0..4096 {
+                let mut start =
+                    origin + DVec3::new(32. * random() - 16., 0., 32. * random() - 16.) * UNIT;
+                let end = start + DVec3::new(48. * random() - 24., 0., 48. * random() - 24.) * UNIT;
+                let half =
+                    DVec3::new([0.5, 1.25, 5., 7.2][i % 4], [9., 14., 14.1][i % 3], 3.) * UNIT;
+                search.agent.half_m = half;
+                search.agent.max_step_m = if i % 7 == 0 { 0. } else { 0.25 };
+                start.y += half.y;
+                let mut p = ((start + end) * (0.5 / UNIT))
+                    .floor()
+                    .as_i64vec3()
+                    .to_array();
+                p[1] = base + [-1, 0, 17, 28, 35][i % 5];
+                let was = world.at(p).1;
+                let mat = match i % 6 {
+                    0 | 1 => 2,
+                    2 => 0,
+                    3 => was,
+                    _ => 1,
+                };
+                world.patch(p, mat);
+                let reference = search.sweep_edge(&mut world, start, end).unwrap();
+                let result = search.edge(&mut world, start, end).unwrap();
+                if search.level(&mut world, start, end) {
+                    fast += 1;
+                }
+                assert_eq!(result.is_some(), reference.is_some(), "edge {i} at {base}");
+                if let Some(point) = result {
+                    assert!(point.abs_diff_eq(reference.unwrap(), 1e-9));
+                }
+                world.patch(p, was);
+            }
+        }
+        assert!(fast > 3000, "only {fast} fast edges");
     }
 }
