@@ -51,8 +51,10 @@ impl Column {
         }
     }
 
+    /// Material of the highest occupied run intersecting [y, y + step).
+    /// Returns zero for air. The bed extends from 0 to base - 1.
     #[inline]
-    fn sample(self, bed: u8, y: i64, step: i64) -> u8 {
+    pub fn sample(self, bed: u8, y: i64, step: i64) -> u8 {
         let lo = y.max(0);
         let hi = y + step;
         if hi <= 0 {
@@ -276,30 +278,46 @@ impl VoxelSource for Columns {
         mats: &mut [u8; 64],
         normal: &mut [f32; 3],
     ) -> u64 {
-        let mut mask = 0;
-        let mut gradient = [0f32; 2];
-        for k in 0..4 {
-            for i in 0..4 {
-                let c = self
-                    .summary(x + i * cell, z + k * cell, cell)
-                    .representative;
-                let h = c.top() as f32;
-                gradient[0] += (1.5 - i as f32) * h;
-                gradient[1] += (1.5 - k as f32) * h;
-                for j in 0..4 {
-                    let material = c.sample(self.bed, y + j * cell, cell);
-                    if material != 0 {
-                        let bit = i + 4 * j + 16 * k;
-                        mats[bit as usize] = material;
-                        mask |= 1 << bit;
-                    }
+        sample_columns([x, y, z], cell, self.bed, mats, normal, |i, k| {
+            self.summary(i, k, cell).representative
+        })
+    }
+}
+
+/// Rasterize a 4×4×4 block from a procedural or cached height field.
+/// The callback receives the global XZ origin of each cell, in voxels.
+/// At coarser levels it should choose a representative for that footprint.
+/// Returns the occupancy mask in VoxelSource order and an averaged normal.
+#[inline]
+pub fn sample_columns(
+    [x, y, z]: [i64; 3],
+    cell: i64,
+    bed: u8,
+    mats: &mut [u8; 64],
+    normal: &mut [f32; 3],
+    mut column: impl FnMut(i64, i64) -> Column,
+) -> u64 {
+    let mut mask = 0;
+    let mut gradient = [0f32; 2];
+    for k in 0..4 {
+        for i in 0..4 {
+            let c = column(x + i * cell, z + k * cell);
+            let h = c.top() as f32;
+            gradient[0] += (1.5 - i as f32) * h;
+            gradient[1] += (1.5 - k as f32) * h;
+            for j in 0..4 {
+                let material = c.sample(bed, y + j * cell, cell);
+                if material != 0 {
+                    let bit = i + 4 * j + 16 * k;
+                    mats[bit as usize] = material;
+                    mask |= 1 << bit;
                 }
             }
         }
-        let n = glam::vec3(gradient[0], 20. * cell as f32, gradient[1]).normalize();
-        *normal = n.to_array();
-        mask
     }
+    let n = glam::vec3(gradient[0], 20. * cell as f32, gradient[1]).normalize();
+    *normal = n.to_array();
+    mask
 }
 
 #[cfg(test)]
@@ -333,6 +351,23 @@ mod tests {
         assert_eq!(hit.voxel, [0, 10, 0]);
         assert_eq!(hit.distance_m, 4.5);
         Ok(())
+    }
+    #[test]
+    fn procedural_sampler_visits_world_coordinates_once() {
+        let mut count = 0;
+        let mut mats = [0; 64];
+        let mut normal = [0.; 3];
+        let mask = sample_columns([-8, 4, 24], 4, 2, &mut mats, &mut normal, |x, z| {
+            assert_eq!([x, z], [-8 + count % 4 * 4, 24 + count / 4 * 4]);
+            count += 1;
+            Column::ground((12 + x) as u16, 3).with([(1, 4), (0, 0)])
+        });
+        assert_eq!(count, 16);
+        assert_eq!(mask.count_ones(), 40);
+        assert_eq!(mats[0], 4);
+        assert_eq!(mats[1], 3);
+        assert_eq!(mats[2], 2);
+        assert!(normal[0] < -0.7 && normal[1] > 0.7 && normal[2].abs() < 0.001);
     }
     #[test]
     fn every_cut_is_conservative_and_a_priority_detail_survives() -> Result<()> {

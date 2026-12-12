@@ -7,6 +7,6 @@ pub use drainage::Drainage;
 mod grid;
 pub use grid::{Cover, Index};
 mod columns;
-pub use columns::{Column, Columns};
+pub use columns::{sample_columns, Column, Columns};
 mod raster;
 pub use raster::RasterSearch;
