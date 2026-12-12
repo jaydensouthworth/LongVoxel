@@ -142,7 +142,9 @@ short way past the authored tracks. Long expeditions require broader
 navigation coverage. Units without grounding travel straight in 3D.
 
 The viewer allows four concurrent plans, alternates searches on one
-worker and takes up to eight batches per tick. A replacement or halt
+worker and takes up to 32 batches per tick. The simulation checks a
+2.5 ms application budget between batches so a complex connector can
+defer the rest to the next tick. A replacement or halt
 can drop remaining work for a fully covered selection. For partial
 overlap each walker's latest order wins. A slow simulation can hold the
 last pose and catch up in groups of up to three ticks, preserving every

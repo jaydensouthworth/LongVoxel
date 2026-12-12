@@ -296,3 +296,26 @@ forest forest_player_orders -- --ignored --nocapture`. This verifies
 distinct destinations, clearance, terrain support and speed during
 an order, a diversion and a return while routing proceeds. It does
 not measure presentation or require a GPU.
+
+### Faster assignment
+
+Repeating the same trials with 32 batches per tick and a 2.5 ms
+budget checked between batches gave these results. Time in the last
+two columns runs from issuing the plan on the simulation thread to
+applying its final route. It excludes pointer processing, travel and
+time until the last unit reaches its destination.
+
+| View | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms | Translate ms | Return ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide | 14,536 | 363.37 | 2.492 | 2.8845 | 346.68 | 2.9194 | 0.440% | 281.7 | 267.4 |
+| Slope | 13,932 | 348.28 | 2.746 | 3.1593 | 316.53 | 3.2026 | 0.445% | 266.6 | 268.2 |
+| Lighting | 13,514 | 337.83 | 2.763 | 3.2598 | 306.77 | 3.3813 | 0.481% | 267.2 | 283.6 |
+| Full | 8,350 | 208.73 | 4.565 | 4.9852 | 200.59 | 5.2555 | 100% | 299.4 | 267.5 |
+
+All 65,536 translations and returns were accepted each time. The
+simulation lagged by one tick on 4, 0, 4 and 1 measured frames and
+never fell further behind. Wide and Slope each ran 99% quarter and
+1% eighth. Lighting ran 45.5% eighth and 54.5% sixteenth. Slope reached
+2,137 detailed walkers and submitted 6,878 to 46,676. Rate choices
+differ from the preceding runs, so the change in FPS cannot be
+attributed to the batch limit alone.

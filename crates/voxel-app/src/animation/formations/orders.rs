@@ -35,10 +35,12 @@ pub(crate) struct Status {
     pub id: u64,
 }
 
-// At most 1,024 results per tick. Small batches keep a long detour for one
-// company from monopolizing the worker when another order arrives.
+// Even an army-wide change should start promptly. Keep batches small
+// enough to service other orders, then drain up to 4,096 results per
+// 60 Hz tick. Also stop between batches if connectors are expensive.
 const CHUNK: usize = 128;
-const BUDGET: usize = 8;
+const BUDGET: usize = 32;
+const APPLY_LIMIT: std::time::Duration = std::time::Duration::from_micros(2500);
 const MAX_PLANS: usize = 4;
 
 struct Flight {
@@ -248,7 +250,11 @@ impl Director {
         }
         if !self.running.is_empty() {
             let planner = self.planner.as_ref().unwrap();
-            for _ in 0..BUDGET {
+            let begin = Instant::now();
+            for i in 0..BUDGET {
+                if i > 0 && begin.elapsed() >= APPLY_LIMIT {
+                    break;
+                }
                 let d = match planner.finished.try_recv() {
                     Ok(d) => d,
                     Err(TryRecvError::Empty) => break,
