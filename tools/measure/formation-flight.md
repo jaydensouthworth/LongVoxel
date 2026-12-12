@@ -1,0 +1,80 @@
+# Moving formations on Alpine terrain
+
+On 12 December 2026 the RTX 2080 SUPER delivered a wall-clock 1% low
+above 250 FPS over each 40-second run at the default adaptive rate and
+at fixed eighth. Fixed eighth came close to the line during the pass
+and mid-slope runs. Some four-second windows missed it. Fixed quarter
+at eye height and full primary sampling on the ridge missed it outright.
+
+These are viewer runs. The native 2560×1440 output includes streaming,
+foliage, the near and far trees, water, lighting, character shadows and
+temporal reconstruction. [Formations](../../docs/formations.md) describes
+the 32,768 individually moving ECS units, fixed 60 Hz updates, routes,
+collision and spacing. It includes the separate 45-second simulation
+regression. This workload exercises forest transit. It doesn't include
+combat AI, path replanning for every unit per frame or a full battle UI.
+
+## Reproduce
+
+Use a release build, six Rayon threads, warmed scene caches, and the
+[private 500 Hz native Wayland setup](native-full-rate.md) with MAILBOX.
+The simulation and normal streaming run through the benchmark warmup.
+The bench starts timing after warmup. The approach starts moving in
+warmup too. For the full-rate row use 20 seconds. The builds here were
+`19caa28` and `65a05d6` (adds tripod and support for editor projections).
+
+```sh
+RAYON_NUM_THREADS=6 LV_PRESENT=mailbox LV_DUMP_LATENCY=flight.csv LV_DUMP_TIMES=passes.csv \
+  target/release/voxel --view --fullscreen --width 2560 --height 1440 --full-start \
+  --scene ridgeline --view-pos 45088,1850,12184 --bench-speed 2.75 --bench 40
+```
+
+| View | Scene | Extra flight flags |
+|---|---|---|
+| Approach | ridgeline | `--view-pos 45088,1850,12184 --bench-speed 2.75` |
+| Trailhead | trailhead | default flight with elevation following |
+| Tripod | trailhead | `--bench-tripod` holds the authored eye position and keeps yaw motion |
+| Pass | switchback | `--view-pos 28828,1212,30800 --yaw 0 --pitch -12 --bench-agl 40 --bench-speed 8` |
+| Mid-slope | switchback | `--view-pos 28828,1212,30800 --yaw 0 --pitch -12 --bench-agl 40` |
+| Overhead | switchback | default |
+| Ridge | ridgeline | default |
+
+Auto seeks 280 FPS. It spent 89% of the Trailhead frames and 94% of
+Pass and Mid-slope at sixteenth. It used eighth for the remaining frames
+and all other auto runs. Append `--eighth`, `--quarter` or `--no-cb` to
+hold eighth, quarter or full. These fractions describe fresh primary rays
+per frame. The output resolution stays constant.
+
+## Measurements
+
+Submitted counts include warmup and are before per-pixel occlusion.
+Peak detailed counts show how many used the near geometry path. The
+pass exits the formation. The approach keeps all 32,768 in view through
+110 m of travel. Separate depth checks with `crowd_terrain.py` observed
+43,550 of 3,006,152 terrain hits at least 50 km away and a maximum
+distance of 258.6 km on the ridge.
+
+The wall p99 is the sorted frame interval at zero-based rank
+`floor(0.99 × count)`. Its reciprocal gives the 1% low. GPU times cover
+render passes. Four-second bins start at the first measured frame and
+require over 500 samples. All recorded intervals count, including stalls.
+
+| View | Rate | Submitted range | Peak detailed | Frames | Avg FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Approach | Auto | 32,768 | 0 | 18,283 | 457.04 | 2.479 | 3.1724 | 315.22 | 3.2044 | 0.06% |
+| Approach | 1/8 | 32,768 | 0 | 17,721 | 443.0 | 3.201 | 3.7533 | 266.43 | 3.9519 | 0.536% |
+| Trailhead | Auto | 15,946–17,510 | 1,968 | 17,941 | 448.49 | 2.489 | 3.3588 | 297.73 | 3.4809 | 0.084% |
+| Trailhead | 1/8 | 15,946–17,511 | 1,970 | 15,836 | 395.86 | 3.088 | 3.7660 | 265.53 | 3.9450 | 0.24% |
+| Tripod | Auto | 15,949–17,496 | 1,969 | 14,765 | 369.1 | 2.865 | 3.3042 | 302.65 | 3.4049 | 0.203% |
+| Tripod | 1/8 | 15,946–17,501 | 1,970 | 14,901 | 372.51 | 2.881 | 3.3534 | 298.2 | 3.7603 | 0.262% |
+| Tripod | 1/4 | 15,946–17,501 | 1,969 | 12,398 | 309.93 | 3.676 | 4.3653 | 229.08 | 4.4106 | 7.751% |
+| Pass | Auto | 0–22,651 | 1,240 | 18,628 | 465.68 | 2.523 | 3.3056 | 302.52 | 3.6307 | 0.123% |
+| Pass | 1/8 | 0–22,651 | 1,240 | 14,694 | 367.31 | 3.294 | 3.9829 | 251.07 | 4.3498 | 0.912% |
+| Mid-slope | Auto | 22,638–27,547 | 1,187 | 16,778 | 419.43 | 2.986 | 3.6739 | 272.19 | 4.0366 | 0.381% |
+| Mid-slope | 1/8 | 22,645–27,549 | 1,185 | 14,223 | 355.55 | 3.265 | 3.9631 | 252.33 | 4.0053 | 0.436% |
+| Overhead | Auto | 32,768 | 0 | 18,533 | 463.3 | 2.377 | 3.0495 | 327.92 | 3.2815 | 0.081% |
+| Overhead | 1/8 | 32,768 | 0 | 18,214 | 455.32 | 2.505 | 3.2407 | 308.58 | 3.4097 | 0.038% |
+| Ridge | Auto | 32,768 | 0 | 18,375 | 459.37 | 2.490 | 3.1824 | 314.23 | 3.2253 | 0.049% |
+| Ridge | 1/8 | 32,768 | 0 | 18,395 | 459.84 | 2.486 | 3.1803 | 314.44 | 3.2116 | 0.038% |
+| Ridge | 1/4 | 32,768 | 0 | 15,118 | 377.91 | 2.999 | 3.8942 | 256.79 | 3.9486 | 0.245% |
+| Ridge | Full | 32,768 | 0 | 4,220 | 210.95 | 5.583 | 6.3264 | 158.07 | 6.4655 | 99.976% |
