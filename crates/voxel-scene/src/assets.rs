@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+mod bake;
 mod build;
+pub use bake::{ModelBaker, ModelSource};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scan {
@@ -206,6 +208,7 @@ impl AssetIndex {
 /// are read from disk when the scan runs.
 pub struct AssetScan {
     pub(crate) stack: std::sync::Arc<Stack>,
+    pub(crate) anchor: Option<[f64; 3]>,
     pub(crate) registry: Registry,
 }
 

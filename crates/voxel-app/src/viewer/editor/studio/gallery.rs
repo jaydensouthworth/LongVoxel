@@ -1,15 +1,15 @@
 //! Virtualized asset tiles. Keep previews of recently visible models only.
+#[cfg(test)]
+use super::thumbnail::Thumbnail;
 use super::{
     asset_search::{Key, Query, Results},
     draw::*,
     icons::Icon,
-    thumbnail::{self, Thumbnail},
-    Action, Focus, Prompt, State,
+    thumbnail, Action, Focus, Prompt, State,
 };
-use std::collections::HashMap;
 use voxel_scene::{import::MediaKind, Scene};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub(super) enum Filter {
     #[default]
     All,
@@ -108,9 +108,7 @@ pub(super) struct Gallery {
     reveal: Option<String>,
     revision: Option<u64>,
     material_version: u64,
-    thumbs: HashMap<String, Option<Thumbnail>>,
-    templates: HashMap<String, Option<Thumbnail>>,
-    rigs: HashMap<String, Option<Thumbnail>>,
+    pub tiles: thumbnail::Cache,
     pub media: super::media::Library,
     set: Option<(String, Vec<(String, voxel_engine::source::PrefabGrid)>)>,
 }
@@ -120,7 +118,7 @@ impl Gallery {
         self.query.clear();
         self.filter(Filter::Models);
         self.reveal = Some(name.into());
-        self.thumbs.remove(name);
+        self.tiles.remove_model(name);
     }
     pub fn reveal_media(&mut self, kind: MediaKind, name: &str) {
         self.query.clear();
@@ -138,9 +136,7 @@ impl Gallery {
     }
     pub fn invalidate(&mut self) {
         self.revision = None;
-        self.thumbs.clear();
-        self.templates.clear();
-        self.rigs.clear();
+        self.tiles.clear();
         self.media.clear();
     }
     pub fn in_set(&self) -> bool {
@@ -272,11 +268,7 @@ impl Gallery {
             return;
         }
         self.media.shrink(cols * self.rows);
-        if self.thumbs.len() + self.templates.len() + self.rigs.len() > 128 {
-            self.thumbs.clear();
-            self.templates.clear();
-            self.rigs.clear();
-        }
+        self.tiles.begin(scene);
         for (kind, name) in self
             .items
             .iter()
@@ -284,25 +276,13 @@ impl Gallery {
             .take(cols * self.rows)
             .map(|&i| &self.index[i].item)
         {
-            if *kind == Filter::Models && !self.thumbs.contains_key(name) {
-                let thumb = if let Some((_, members)) = &self.set {
-                    members
-                        .iter()
-                        .find(|(key, _)| key == name)
-                        .and_then(|(_, grid)| Thumbnail::member(scene, name, *grid))
-                } else {
-                    Thumbnail::new(scene, name)
-                };
-                self.thumbs.insert(name.clone(), thumb);
-            } else if *kind == Filter::Rigs && !self.rigs.contains_key(name) {
-                self.rigs.insert(name.clone(), Thumbnail::rig(scene, name));
-            } else if let Some(kind) = kind.media() {
-                self.media.request(scene, kind, name);
-            } else if *kind == Filter::Prefabs && !self.templates.contains_key(name) {
-                self.templates
-                    .insert(name.clone(), Thumbnail::template(scene, name));
+            if let Some(media) = kind.media() {
+                self.media.request(scene, media, name);
+            } else {
+                self.tiles.request(scene, *kind, name);
             }
         }
+        self.tiles.end(cols * self.rows);
     }
     pub fn scroll(&mut self, n: isize) {
         let end = self
@@ -375,7 +355,11 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
     );
     let mut x = 123.;
     if w > 472. {
-        let icon = if state.sizes.wide { Icon::Restore } else { Icon::Expand };
+        let icon = if state.sizes.wide {
+            Icon::Restore
+        } else {
+            Icon::Expand
+        };
         ui.small_button(x + 14., 20., icon, Action::Wide);
         x += 34.;
     }
@@ -658,14 +642,14 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
         let height = (h - 40.).min(74.).min((width - 16.) * 0.76);
         match kind {
             Filter::Models => {
-                if let Some(Some(t)) = gallery.thumbs.get(key) {
+                if let Some(t) = gallery.tiles.get(Filter::Models, key) {
                     t.draw(ui, cx, cy, height);
                 } else {
                     ui.icon(Icon::Cube, cx, cy, 24., MUTED);
                 }
             }
             Filter::Rigs => {
-                if let Some(Some(t)) = gallery.rigs.get(key) {
+                if let Some(t) = gallery.tiles.get(Filter::Rigs, key) {
                     t.draw(ui, cx, cy, height);
                 } else {
                     ui.icon(Icon::Walker, cx, cy, 24., MUTED);
@@ -673,7 +657,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
                 ui.icon(Icon::Walker, x + 14., y + 13., 14., PURPLE);
             }
             Filter::Prefabs => {
-                if let Some(Some(t)) = gallery.templates.get(key) {
+                if let Some(t) = gallery.tiles.get(Filter::Prefabs, key) {
                     t.draw(ui, cx, cy, height);
                 } else {
                     for (dx, dy) in [(-9., 7.), (9., 7.), (0., -9.)] {
@@ -1009,4 +993,66 @@ fn list(ui: &mut Ui, state: &State) {
         g.items.len(),
         g.rows,
     );
+}
+
+#[cfg(test)]
+mod profile {
+    use super::*;
+    use anyhow::Result;
+    use std::{fmt::Write, fs, time::Instant};
+
+    #[test]
+    #[ignore = "repeatedly pages through a 20k-model scene"]
+    fn large_gallery() -> Result<()> {
+        let (root, scene, _, _, _) = super::super::workflow::starter("core:flat")?;
+        let file = scene.root_file();
+        let mut rows = String::from("\"model\": {\n");
+        let material = scene.materials().name(1);
+        assert!(!material.is_empty());
+        for i in 0..20_000 {
+            writeln!(
+                rows,
+                r#""kits:pillar_{i:05}": (from: Made(by: "core:box", with: (size: (8, {}, 8), material: {material:?}))),"#,
+                32 + i % 24
+            )?;
+        }
+        let data = fs::read_to_string(file)?.replacen("\"model\": {", &rows, 1);
+        fs::write(file, data)?;
+        let scene = Scene::read(file, scene.registry(), &Default::default())?;
+        assert!(Thumbnail::new(&scene, "kits:pillar_00151").is_some());
+        let mut gallery = Gallery::default();
+        let now = Instant::now();
+        gallery.update(&scene, 0., 0.);
+        let initial = now.elapsed();
+        assert!(gallery.items.len() >= 20_000);
+        let now = Instant::now();
+        gallery.update(&scene, 1920., 562.);
+        let load = now.elapsed();
+        let mut paging = Vec::new();
+        for _ in 0..120 {
+            let now = Instant::now();
+            gallery.page(1);
+            gallery.update(&scene, 1920., 562.);
+            paging.push(now.elapsed());
+        }
+        paging.sort();
+        assert!(gallery.selected >= 7000);
+        let mut query = Vec::new();
+        for _ in 0..5 {
+            let text = "t:model kits:pillar_199";
+            for i in (1..=text.len()).chain((0..text.len()).rev()) {
+                let now = Instant::now();
+                gallery.search(text[..i].to_owned());
+                gallery.update(&scene, 1920., 562.);
+                query.push(now.elapsed());
+                if i == text.len() {
+                    assert_eq!(gallery.items.len(), 100);
+                }
+            }
+        }
+        query.sort();
+        eprintln!("gallery 20k / {} tiles / build {initial:?}, show {load:?}, page median {:?} p99 {:?}, filter median {:?} p99 {:?}",gallery.rows*gallery.columns,paging[60],paging[118],query[query.len()/2],query[query.len()*99/100]);
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
 }

@@ -3,7 +3,10 @@
 //! intersections and all DDA steps are in model space.
 use super::draw::{Color, Ui};
 use glam::{IVec2, Vec3};
+use voxel_engine::material::MaterialRegistry;
 use voxel_scene::Scene;
+mod cache;
+pub(super) use cache::Cache;
 
 pub(super) const WIDTH: usize = 104;
 pub(super) const HEIGHT: usize = 80;
@@ -17,12 +20,14 @@ pub(super) fn albedo(c: [f32; 3], light: f32) -> Color {
 }
 
 impl Thumbnail {
+    #[cfg(test)]
     pub fn new(scene: &Scene, name: &str) -> Option<Self> {
         let models = scene.placement_models(name).ok()?;
         let (member, grid) = models.first()?;
         Self::member(scene, member, *grid)
     }
 
+    #[cfg(test)]
     pub fn member(
         scene: &Scene,
         name: &str,
@@ -34,18 +39,24 @@ impl Thumbnail {
         if sx.checked_mul(sy)?.checked_mul(sz)? > 8 << 20 {
             return None;
         }
-        Self::render(scene, scene.bake_model(name).ok()?)
+        Self::render(scene.materials(), scene.bake_model(name).ok()?)
     }
 
     pub fn rig(scene: &Scene, name: &str) -> Option<Self> {
         let actor = scene.new_actor(name).ok()?;
-        Self::render(scene, scene.bake_rig_pose(&actor, 0., 8 << 20).ok()?)
+        Self::render(
+            scene.materials(),
+            scene.bake_rig_pose(&actor, 0., 8 << 20).ok()?,
+        )
     }
     pub fn template(scene: &Scene, name: &str) -> Option<Self> {
-        Self::render(scene, scene.bake_template(name, 8 << 20).ok()??)
+        Self::render(scene.materials(), scene.bake_template(name, 8 << 20).ok()??)
     }
 
-    fn render(scene: &Scene, baked: voxel_engine::place::VoxelModel) -> Option<Self> {
+    pub(super) fn render(
+        palette: &MaterialRegistry,
+        baked: voxel_engine::place::VoxelModel,
+    ) -> Option<Self> {
         let grid = baked.grid();
         let [sx, sy, _] = grid.size.map(|n| n as usize);
         let materials = baked.voxels();
@@ -59,7 +70,7 @@ impl Thumbnail {
         let scale = (w / (WIDTH as f32 - 5.)).max(h / (HEIGHT as f32 - 5.));
         let mut image = vec![[0; 4]; WIDTH * HEIGHT];
         let table: [[_; 3]; 256] = std::array::from_fn(|i| {
-            let m = scene.materials().albedo(i as u8);
+            let m = palette.albedo(i as u8);
             [0.65, 1.15, 0.87].map(|l| albedo(m, l))
         });
         for y in 0..HEIGHT {

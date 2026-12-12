@@ -732,7 +732,8 @@ impl Editor {
                 }
             }
         }
-        if state.gallery.media.changed() {
+        let updated=state.gallery.media.changed() | state.gallery.tiles.changed();
+        if updated && state.detail.is_none() && state.playing.is_none() && state.timeline.is_none() {
             regions |= 1 << 4;
         }
         if state.dirty || self.studio.stamp != Some(stamp) {

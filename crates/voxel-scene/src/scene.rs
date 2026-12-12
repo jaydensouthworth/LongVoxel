@@ -858,6 +858,7 @@ impl Scene {
     /// of inactive places happen in [`crate::assets::AssetScan::run`].
     pub fn plan_asset_index(&self) -> crate::assets::AssetScan {
         crate::assets::AssetScan {
+            anchor: self.anchor,
             stack: self.stack.0.clone(),
             registry: self.reg.clone(),
         }
