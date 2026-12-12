@@ -73,6 +73,10 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.gallery.query.clone(), true),
             ),
+            Prompt::Patrol(field) => (
+                Focus::Inspector,
+                Input::new(p, self.route_value(field)?, true),
+            ),
             Prompt::Timeline(field) => (
                 Focus::Assets,
                 self.studio
@@ -203,6 +207,13 @@ impl Editor {
                     }
                     Prompt::Timeline(field) => return self.timeline_edit(scene, field, &input),
                     Prompt::Placement(f) => self.placement_set(f, &input.line.text)?,
+                    Prompt::Patrol(f) => self
+                        .studio
+                        .state
+                        .route
+                        .as_mut()
+                        .context("Open a route")?
+                        .enter(f, &input.line.text)?,
                     Prompt::Material(f) => {
                         self.studio
                             .state
@@ -393,6 +404,7 @@ impl Editor {
             Action::Caret(_) | Action::MenuInside => {}
             Action::Timeline(op) => return self.timeline_control(scene, live, op),
             Action::Placement(op) => return self.placement_control(scene, op),
+            Action::Patrol(op) => return self.patrol_control(scene, op),
             Action::Material(op) => return self.material_control(scene, op),
             Action::Property(op) => {
                 return self.control_with(scene, live.map(|l| &l.animation.meshes), op)
@@ -828,6 +840,7 @@ impl Editor {
                 self.studio.state.timeline = None;
                 Action::Focus(Focus::Assets)
             }
+            "patrol" if arg.is_empty() => Action::Patrol(patrol::Control::Open),
             "timeline" => return self.open_timeline(scene, live, arg),
             "clip" => {
                 if !arg.is_empty() {
@@ -934,6 +947,9 @@ impl Editor {
         }
         if self.studio.state.input.is_some() {
             return Ok(Some(self.edit_input(scene, live, key, text, mods)?));
+        }
+        if self.studio.state.route.is_some() {
+            return self.patrol_key(scene, key, mods, repeat).map(Some);
         }
         if self.studio.state.control.is_some() || self.studio.state.scrub.is_some() {
             return self.control_key(scene, key, text, mods).map(Some);
@@ -1477,19 +1493,35 @@ impl Editor {
         }
         // A click on Apply or another field accepts the typed value first.
         // Invalid input keeps the draft and the caret in place.
-        if state
-            .input
-            .as_ref()
-            .is_some_and(|i| matches!(i.prompt, Prompt::Material(_) | Prompt::Placement(_)))
-            && !matches!(
-                self.studio.action(p),
-                Some(
-                    Action::Material(material::Control::Close)
-                        | Action::Placement(place::Control::Cancel)
-                )
+        if state.input.as_ref().is_some_and(|i| {
+            matches!(
+                i.prompt,
+                Prompt::Material(_) | Prompt::Placement(_) | Prompt::Patrol(_)
             )
-        {
+        }) && !matches!(
+            self.studio.action(p),
+            Some(
+                Action::Material(material::Control::Close)
+                    | Action::Placement(place::Control::Cancel)
+                    | Action::Patrol(patrol::Control::Cancel)
+            )
+        ) {
             self.edit_input(scene, live, KeyCode::Enter, None, Mods::empty())?;
+        }
+        if self.studio.state.route.is_some() {
+            if self.pointer_over_viewport() {
+                self.patrol_press(scene, live, p, mods.shift_key())?;
+                return Ok(Some(Request::Handled));
+            }
+            match self.studio.action(p) {
+                Some(Action::Patrol(_) | Action::Prompt(Prompt::Patrol(_))) => {}
+                _ => {
+                    self.status(Some(
+                        "Finish the patrol first    Enter apply    Esc discard".into(),
+                    ));
+                    return Ok(Some(Request::Handled));
+                }
+            }
         }
         let state = &mut self.studio.state;
         if state.material.is_some()
@@ -1630,6 +1662,9 @@ impl Editor {
         }
     }
     pub fn dock_release(&mut self) {
+        if let Some(r) = &mut self.studio.state.route {
+            r.cancel_drag();
+        }
         if self
             .studio
             .state
@@ -1681,6 +1716,16 @@ impl Editor {
         };
         let state = &mut self.studio.state;
         let l = state.layout;
+        if let Some(route) = &mut state.route {
+            if l.viewport.holds(p) {
+                return false;
+            }
+            if l.inspector.holds(p) && state.input.is_none() {
+                route.scroll(lines);
+                state.dirty = true;
+            }
+            return true;
+        }
         if l.tree.holds(p) {
             state.tree.scroll(lines);
         } else if l.inspector.holds(p) {

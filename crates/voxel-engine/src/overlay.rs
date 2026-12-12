@@ -137,6 +137,19 @@ impl OverlayView {
             && p.y.abs() <= p.z * self.tangent.y + radius * self.tangent.y.hypot(1.)
     }
 
+    /// Visible point in viewport-local pixels, using the same planes
+    /// and camera-relative projection as the line overlay.
+    pub fn project(&self, world: DVec3) -> Option<Vec2> {
+        let p = self.world_to_eye * (world - self.eye);
+        (p.z >= 0.01 && p.x.abs() <= p.z*self.tangent.x
+            && p.y.abs() <= p.z*self.tangent.y && p.is_finite())
+            .then(|| self.screen(p))
+    }
+
+    fn screen(&self,p:DVec3)->Vec2 {
+        (self.half + glam::DVec2::new(p.x, -p.y) * (self.half.y / (self.tangent.y * p.z))).as_vec2()
+    }
+
     fn segment(&self, from: DVec3, to: DVec3) -> Option<(Vec2, Vec2)> {
         let a = self.world_to_eye * (from - self.eye);
         let b = self.world_to_eye * (to - self.eye);
@@ -164,11 +177,7 @@ impl OverlayView {
         if enter >= leave {
             return None;
         }
-        let project = |p: DVec3| {
-            (self.half + glam::DVec2::new(p.x, -p.y) * (self.half.y / (self.tangent.y * p.z)))
-                .as_vec2()
-        };
-        Some((project(a.lerp(b, enter)), project(a.lerp(b, leave))))
+        Some((self.screen(a.lerp(b, enter)), self.screen(a.lerp(b, leave))))
     }
 }
 
@@ -198,6 +207,10 @@ mod tests {
                 .is_none());
             let (a, b) = view.segment(point(-1., 0., 0.), point(3., 1., 1.)).unwrap();
             assert!(a.is_finite() && b.is_finite() && a.x <= 400.01 && a.y >= -0.01);
+            assert!(view.project(point(2., 1., 1.)).unwrap()
+                .abs_diff_eq(Vec2::new(250., 50.), 0.001));
+            assert!(view.project(point(2., 0., 5.)).is_none());
+            assert!(view.project(point(-2., 0., 0.)).is_none());
             assert!(view.sphere_visible(point(-0.3, 0., 0.), 1.));
             assert!(!view.sphere_visible(point(-3., 0., 0.), 1.));
         }

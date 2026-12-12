@@ -1714,3 +1714,83 @@ fn place_an_animated_character_or_grounded_company_from_one_asset() -> Result<()
     assert!(s.stack().dirty().is_empty());
     Ok(())
 }
+
+#[test]
+fn drawing_editing_and_reordering_a_rotated_grounded_route_is_one_scene_change() -> Result<()> {
+    use voxel_scene::crowd::Formation;
+    let (mut e, mut s, mut cam) = actor_dock("walker", "worker")?;
+    cam.pos = [45., 27., 50.].into();
+    cam.pitch = -42_f32.to_radians();
+    let view = e.viewport(
+        1760,
+        1050,
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+    );
+    ex(&mut e, &mut s, "formation worker")?;
+    keys(&mut e, &mut s, &[KeyR])?;
+    e.cursor = Some([1130., 530.]);
+    e.update_scale(1.);
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    let id = e.selected_id().unwrap();
+    let root = s.stage().placed(s.row_of(id).unwrap());
+    let before = s.inspection_revision();
+    e.paint_docks(&s, &cam);
+    ex(&mut e, &mut s, "patrol")?;
+    assert!(e.can_start_play().is_err());
+    e.paint_docks(&s, &cam);
+    let press = |e: &mut Editor, s: &mut Scene, p, mods| -> Result<()> {
+        e.cursor = Some(p);
+        assert_eq!(e.dock_pointer(s, None, mods)?, Some(Request::Handled));
+        Ok(())
+    };
+    let p = [620., 517.];
+    press(&mut e, &mut s, p, Mods::empty())?;
+    e.pointer_up(&mut s, None)?;
+    press(&mut e, &mut s, [550., 254.], Mods::empty())?;
+    e.pointer_up(&mut s, None)?;
+    press(&mut e, &mut s, p, Mods::empty())?;
+    e.cursor = Some([671., 638.]);
+    e.patrol_motion(&s, None, &cam)?;
+    e.pointer_up(&mut s, None)?;
+    keys(&mut e, &mut s, &[KeyU])?;
+    // Inserting between the two existing points and moving it down must
+    // preserve their coordinates, even in a rotated formation.
+    keys(&mut e, &mut s, &[Home])?;
+    press(&mut e, &mut s, [978., 227.], Mods::SHIFT)?;
+    e.pointer_up(&mut s, None)?;
+    send(&mut e, &mut s, KeyJ, None, Mods::SHIFT)?;
+    keys(&mut e, &mut s, &[KeyI])?;
+    assert!(enter(&mut e, &mut s, "bad coordinate").is_err());
+    send(&mut e, &mut s, KeyA, None, Mods::CONTROL)?;
+    enter(&mut e, &mut s, "3.25 -2")?;
+    keys(&mut e, &mut s, &[KeyA])?;
+    enter(&mut e, &mut s, "4 1")?;
+    keys(&mut e, &mut s, &[Delete, KeyU])?;
+    send(&mut e, &mut s, KeyR, None, Mods::CONTROL)?;
+    assert_eq!(before, s.inspection_revision());
+    keys(&mut e, &mut s, &[Enter])?;
+    assert!(e.studio.state.route.is_none());
+    let route = s.typed::<Formation>(id).unwrap().patrol.clone();
+    assert_eq!(route.len(), 3);
+    assert_eq!(route[2], [3.25, 0., -2.]);
+    let target =
+        glam::DVec3::from(root.at) + root.rot.as_dquat().normalize() * glam::DVec3::from(route[0]);
+    let v = e.studio.state.layout.viewport;
+    let screen = voxel_engine::overlay::OverlayView::new(&cam, [v.w, v.h])
+        .project(target)
+        .unwrap();
+    assert!((screen.x + v.x as f32 - p[0] as f32).abs() < 3.);
+    assert!((screen.y + v.y as f32 - p[1] as f32).abs() < 3.);
+    assert_eq!(s.crowd()?.len(), 16);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert!(s.typed::<Formation>(id).unwrap().patrol.is_empty());
+    send(&mut e, &mut s, KeyR, None, Mods::CONTROL)?;
+    assert_eq!(s.typed::<Formation>(id).unwrap().patrol, route);
+    ex(&mut e, &mut s, "patrol")?;
+    keys(&mut e, &mut s, &[Delete, Escape])?;
+    assert_eq!(s.typed::<Formation>(id).unwrap().patrol, route);
+    Ok(())
+}

@@ -37,6 +37,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("grid", "Toggle work plane or :grid y 0 in metres", "\\"),
     ("frame", "Frame the selection", "f"),
     ("timeline", "Preview animation on the selected actor", "F8"),
+    ("patrol", "Edit the selected formation route", ""),
     ("clip ", "Assign a clip to this actor", "Enter"),
     ("copyclip ", "Duplicate a voxel clip for this actor", "^D"),
     ("time ", "Seek to clip time in seconds", "t"),

@@ -644,6 +644,7 @@ impl Editor {
             return Ok(Some(Request::Handled));
         }
         if self.dock_text_input()
+            || self.studio.state.route.is_some()
             || self.pointer_over_viewport()
             || self.drag.is_some()
             || self.marquee.is_some()

@@ -437,6 +437,8 @@ pub(super) fn status(
         ("DROP", ACCENT)
     } else if state.row_drag.as_ref().is_some_and(|d| d.moving) {
         ("PARENT", GOLD)
+    } else if state.route.is_some() {
+        ("ROUTE", GOLD)
     } else if state.placing {
         ("PLACE", ACCENT)
     } else if group.visual {
@@ -465,6 +467,11 @@ pub(super) fn status(
         Some(panel.hint().into())
     } else if state.scrub.is_some() {
         Some("Drag horizontally to adjust    Release to apply    Esc  cancel".into())
+    } else if state.route.is_some() && state.input.is_none() {
+        Some(
+            "Click  add    Drag  move    j k  select    i  edit    Enter  apply    Esc  cancel"
+                .into(),
+        )
     } else if state.material.is_some() && state.input.is_none() {
         Some("j k  move   h l  adjust   i  edit   ^Enter  apply   ^B  paint   Esc  cancel".into())
     } else if state.world.is_some() && state.focus == Focus::Inspector && state.input.is_none() {

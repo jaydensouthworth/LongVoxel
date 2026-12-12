@@ -190,6 +190,12 @@ impl Editor {
     ) -> Request {
         self.dismiss_menu();
         if !force {
+            if self.studio.state.route.is_some() {
+                self.status(Some(
+                    "Finish the patrol first    Enter apply    Esc discard".into(),
+                ));
+                return Request::Handled;
+            }
             if let Err(err) = self.guard_material() {
                 self.status(Some(err.to_string()));
                 return Request::Handled;

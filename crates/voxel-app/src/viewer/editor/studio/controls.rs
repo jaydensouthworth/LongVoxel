@@ -38,6 +38,9 @@ impl Value {
     }
 
     pub fn action(&self, index: usize, mouse: bool) -> Action {
+        if self.is_patrol() {
+            return Action::Patrol(super::patrol::Control::Open);
+        }
         if self.flag().is_some()
             || matches!(
                 self.hint,

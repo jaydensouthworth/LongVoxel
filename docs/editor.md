@@ -82,6 +82,23 @@ checks real ground and moves obstructed slots to clear ground when placed.
 without a height source starts on the plane. Adjust rank and file counts,
 spacing and speed in the inspector.
 
+### Patrols
+
+With a formation selected, click **draw route** in the inspector or
+use `:patrol`. Point **0** is the formation's anchor. Click the ground
+to append a point, **Shift+click** to insert one after the selection,
+or drag an existing numbered marker. **S** toggles voxel snapping.
+The last leg returns to the anchor. The line shows the planned route.
+Individual units follow their own paths around obstacles.
+
+Use **j k** to select points and **J K** to reorder them. **A** adds
+an exact offset and **I** edits the current one. Type local X Z in metres
+on terrain, or X Y Z for a free route. **D** removes a point. **U** and
+**Ctrl+R** undo and redo individual route edits. **Enter** commits
+the whole patrol as a single scene change. **Esc** cancels the active
+drag or numeric field, then the route. **F5** runs the scene from
+the game's spawn camera after applying.
+
 ## Animation timeline
 
 Open `voxel --edit --scene walker`, type `:select worker`, then press **F8**

@@ -407,6 +407,7 @@ impl Editor {
         let scale = self.picture.as_ref().map_or(1., |p| p.scale) as f32;
         let view = View::new(camera, rect);
         let overlay = OverlayView::new(camera, [rect.w, rect.h]);
+        if self.draw_patrol(&overlay,list,font,scale){ return; }
         let label = |list: &mut Overlay, font: &mut OverlayFont, text: &str| {
             let Some(p) = self.cursor.filter(|p| rect.holds(*p)) else {
                 return;

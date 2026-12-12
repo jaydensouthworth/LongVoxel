@@ -35,6 +35,9 @@ pub(super) struct Value {
     pub(super) hint: Option<FieldHint>,
 }
 impl Value {
+    pub(super) fn is_patrol(&self) -> bool {
+        matches!(&self.property, Property::Field(kind, field) if kind == "Formation" && field == "patrol")
+    }
     pub(super) fn is_component_field(&self) -> bool {
         matches!(self.property, Property::Field(..) | Property::Element(..))
     }
@@ -504,6 +507,22 @@ fn value(
     if editing {
         ui.editor_text(x + pad, y + 12., w - pad - 4., state, 15.);
     } else {
+        if v.is_patrol() {
+            ui.label(
+                x + pad,
+                y + 12.,
+                w - pad - 4.,
+                Mono,
+                15.,
+                if v.text == "[]" {
+                    "+ draw route"
+                } else {
+                    "edit route  >"
+                },
+                ACCENT,
+            );
+            return;
+        }
         if let Some(flag) = v.flag() {
             ui.label(
                 x + pad,

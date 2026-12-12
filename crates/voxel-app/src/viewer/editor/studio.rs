@@ -17,6 +17,7 @@ mod material;
 mod media;
 mod menu;
 mod motions;
+mod patrol;
 mod place;
 mod thumbnail;
 mod timeline;
@@ -59,6 +60,7 @@ enum Prompt {
     Parameter(usize),
     Material(material::Field),
     Placement(place::Field),
+    Patrol(patrol::Field),
     Timeline(timeline::Field),
 }
 
@@ -81,6 +83,7 @@ enum Action {
     Brush(ToolAction),
     Material(material::Control),
     Placement(place::Control),
+    Patrol(patrol::Control),
     Timeline(timeline::Control),
     Property(controls::Control),
     SizePrompt,
@@ -158,6 +161,7 @@ struct State {
     audition: voxel_audio::Audition,
     listening: Option<String>,
     timeline: Option<timeline::Panel>,
+    route: Option<patrol::Route>,
     files: Option<files::Picker>,
     menu: Option<menu::Menu>,
     grid: bool,
@@ -384,6 +388,7 @@ impl Editor {
                 && !self.importing()
                 && !self.dock_text_input()
                 && self.studio.state.material.is_none()
+                && self.studio.state.route.is_none()
                 && self.drag.is_none()
                 && self.marquee.is_none()
                 && !self.drawing_slab()
@@ -523,7 +528,9 @@ impl Editor {
             }
             if regions & INSPECTOR != 0 {
                 docks[3].paint(layout.inspector, s, fonts, hover, |ui| {
-                    if let Some(draft) = &state.material {
+                    if let Some(route) = &state.route {
+                        route.draw(ui, state);
+                    } else if let Some(draft) = &state.material {
                         material::draw(ui, state, draft);
                     } else if let Some(b) = self.brush.as_ref().filter(|_| state.playing.is_none())
                     {

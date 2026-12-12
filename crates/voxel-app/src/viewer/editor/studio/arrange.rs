@@ -124,6 +124,9 @@ impl Editor {
         if self.studio.state.scrub.is_some() {
             return self.release_scrub(scene);
         }
+        if self.patrol_release(scene, live)? {
+            return Ok(false);
+        }
         self.dock_release();
         if let Some(drag) = self.studio.state.asset_drag.take() {
             return self.end_asset_drag(scene, live, drag);

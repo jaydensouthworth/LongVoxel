@@ -1146,6 +1146,7 @@ impl App {
             if guides {
                 self.editor.update_brush_preview(&self.scene, self.live.as_ref(), &setup.camera, area)?;
                 self.editor.update_asset_preview(&self.scene, self.live.as_ref(), &setup.camera, area)?;
+                self.editor.patrol_motion(&self.scene, self.live.as_ref(), &setup.camera)?;
                 self.editor.draw_guides(&self.scene, &setup.camera, area, list, font);
             }
             draw.prepare(gpu, slot, list)?;
