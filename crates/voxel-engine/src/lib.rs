@@ -6,6 +6,7 @@ pub mod crowd;
 pub mod edit;
 pub mod effects;
 pub mod gas;
+pub mod grid;
 pub mod sheet;
 pub mod gpu;
 pub mod gpu_world;
@@ -57,6 +58,8 @@ pub mod shaders {
     pub const MESH_REFIT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/mesh_refit.comp.spv"));
     pub const SHADE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shade.comp.spv"));
     pub const GAS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.comp.spv"));
+    pub const GRID_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.vert.spv"));
+    pub const GRID_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grid.frag.spv"));
     pub const GAS_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.vert.spv"));
     pub const GAS_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/gas.frag.spv"));
     pub const RESOLVE: &[u8] =

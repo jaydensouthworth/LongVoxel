@@ -337,6 +337,7 @@ impl Editor {
             return Ok(changed.into());
         }
         match action {
+            Action::Grid => self.set_grid("")?,
             Action::Files(op) => return self.file_control(scene, op),
             Action::Play => return Ok(Request::Play),
             Action::Pause => return Ok(Request::Pause),
@@ -658,6 +659,10 @@ impl Editor {
             "assets" => Action::Focus(Focus::Assets),
             "inspector" => Action::Focus(Focus::Inspector),
             "scene" => Action::Focus(Focus::Viewport),
+            "grid" => {
+                self.set_grid(arg)?;
+                return Ok(Request::Handled);
+            }
             "settings" => Action::Settings,
             "layout" => {
                 self.studio.state.sizes = Sizes::default();
@@ -666,6 +671,56 @@ impl Editor {
             _ => bail!("Unknown command {head:?}"),
         };
         self.perform(scene, live, action)
+    }
+
+    fn set_grid(&mut self, arg: &str) -> Result<()> {
+        use voxel_engine::grid::{Axis, Plane};
+        let state = &mut self.studio.state;
+        let on = match arg.trim() {
+            "" => !state.grid,
+            "on" => true,
+            "off" => false,
+            value => {
+                let mut args = value.split_whitespace();
+                let axis = match args.next() {
+                    Some("x" | "X") => Axis::X,
+                    Some("y" | "Y") => Axis::Y,
+                    Some("z" | "Z") => Axis::Z,
+                    _ => bail!("Use :grid x|y|z [metres]  or  :grid off"),
+                };
+                let m: f64 = args
+                    .next()
+                    .unwrap_or("0")
+                    .parse()
+                    .context("Expected a coordinate in metres")?;
+                let level = (m / f64::from(voxel_engine::VOXEL_SIZE_M)).round();
+                ensure!(
+                    level.is_finite()
+                        && level.abs() <= (1u64 << 51) as f64
+                        && args.next().is_none(),
+                    "Invalid plane coordinate"
+                );
+                state.plane = Plane {
+                    axis,
+                    level: level as i64,
+                };
+                true
+            }
+        };
+        state.grid = on;
+        state.dirty = true;
+        let plane = state.plane;
+        self.invalidate_handles();
+        self.status(Some(if on {
+            format!(
+                "Grid  {:?} = {} m   :grid x|y|z [metres]   \\  Hide",
+                plane.axis,
+                plane.metres()
+            )
+        } else {
+            "Grid off".into()
+        }));
+        Ok(())
     }
 
     pub fn dock_key(
@@ -751,6 +806,7 @@ impl Editor {
             KeyN if mods.control_key() => Action::Files(files::Control::New),
             KeyS if mods.control_key() && mods.shift_key() => Action::Files(files::Control::SaveAs),
             KeyP if mods.control_key() => Action::Prompt(Prompt::Command),
+            Backslash if plain && !repeat => Action::Grid,
             KeyN if plain => Action::Create,
             KeyN if shift => Action::Child,
             KeyW if mods.control_key() && !repeat => {

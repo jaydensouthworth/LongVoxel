@@ -263,7 +263,7 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
         ui.box_at(111., 10., 1., 20., EDGE);
         x = 122.;
     }
-    let words = w >= 900.;
+    let words = w >= 962.;
     let labels = w > 468.;
     for (icon, key, letter, word, active) in [
         (
@@ -329,6 +329,37 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
                 if active { ACCENT } else { DIM },
             );
         }
+        x += width + 2.;
+    }
+    if w > x + 90. {
+        let room = if w > x + 236. {
+            w - x - 193.
+        } else {
+            w - x - 50.
+        };
+        let width = room.min(if state.grid { 122. } else { 83. });
+        let hover = ui.target(x, 6., width, 28., Action::Grid);
+        if state.grid || hover {
+            ui.box_at(x, 6., width, 28., if state.grid { ACTIVE } else { HOVER });
+        }
+        let ink = if state.grid { ACCENT } else { TEXT };
+        let label = if width < 63. {
+            "#".into()
+        } else if state.grid {
+            format!("# {:?} {}", state.plane.axis, state.plane.metres())
+        } else {
+            "# grid".into()
+        };
+        ui.label(x + 7., 20., width - 25., Mono, 14., &label, ink);
+        ui.center(
+            x + width - 22.,
+            20.,
+            20.,
+            Bold,
+            14.,
+            "\\",
+            if state.grid { ACCENT } else { DIM },
+        );
         x += width + 2.;
     }
     if w > x + 190. {

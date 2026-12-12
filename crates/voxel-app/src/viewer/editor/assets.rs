@@ -244,6 +244,7 @@ impl Palette {
         camera: &Camera,
         view: Rect,
         pixel: [f64; 2],
+        plane: Option<voxel_engine::grid::Plane>,
     ) -> Result<Option<Preview>> {
         let Some((_, grid)) = &self.chosen else {
             return Ok(None);
@@ -251,7 +252,7 @@ impl Palette {
         let Some(dir) = ray(camera, view, pixel) else {
             return Ok(None);
         };
-        let Some(hit) = super::brush::visible_surface(scene, live, camera.pos, dir)? else {
+        let Some(hit) = super::brush::visible_surface(scene, live, camera.pos, dir, plane)? else {
             return Ok(None);
         };
         Ok(Preview::on_surface(
@@ -434,6 +435,7 @@ impl Editor {
         camera: &Camera,
         shown: vk::Rect2D,
     ) -> Result<()> {
+        let plane = self.work_plane();
         let Some(p) = &mut self.palette else {
             return Ok(());
         };
@@ -459,7 +461,7 @@ impl Editor {
         p.preview = if panel.holds(cursor) {
             None
         } else {
-            p.pose(scene, live, camera, view, cursor)?
+            p.pose(scene, live, camera, view, cursor, plane)?
         };
         p.queried = Some(key);
         Ok(())
@@ -482,6 +484,7 @@ impl Editor {
         camera: &Camera,
         shown: vk::Rect2D,
     ) -> Result<Option<bool>> {
+        let plane = self.work_plane();
         if !self.active {
             return Ok(None);
         }
@@ -571,7 +574,7 @@ impl Editor {
         let Some((model, _)) = &p.chosen else {
             return Ok(Some(false));
         };
-        let Some(preview) = p.pose(scene, live, camera, view, cursor)? else {
+        let Some(preview) = p.pose(scene, live, camera, view, cursor, plane)? else {
             return Ok(Some(false));
         };
         let transform = Transform { at: preview.at.into(), ..Default::default() };

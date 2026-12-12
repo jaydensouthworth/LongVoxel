@@ -7,6 +7,7 @@ use glam::DVec3;
 use std::sync::Arc;
 use voxel_engine::{
     edit::{Edited, Shape},
+    grid::Plane,
     ray::{cast_surface, VoxelHit},
 };
 use voxel_scene::Change;
@@ -25,10 +26,21 @@ pub(super) fn visible_surface(
     live: Option<&Live>,
     eye: DVec3,
     dir: DVec3,
+    plane: Option<Plane>,
 ) -> Result<Option<VoxelHit<()>>> {
     let front = occluder(live, eye, dir)?;
-    let hit = scene.surface_hit(eye.into(), dir.into(), front.unwrap_or(SELECT_M))?;
-    Ok(hit.filter(|h| front.is_none_or(|d| h.distance_m < d)))
+    let grid = plane.and_then(|p| p.hit(eye, dir, front.unwrap_or(SELECT_M)));
+    let reach = grid.as_ref().map_or(front.unwrap_or(SELECT_M), |g| g.distance_m);
+    let hit = scene.surface_hit(eye.into(), dir.into(), reach)?;
+    Ok(nearest(hit, grid, front))
+}
+
+fn nearest(hit: Option<VoxelHit<()>>, grid: Option<VoxelHit<()>>, front: Option<f64>) -> Option<VoxelHit<()>> {
+    let nearest = match (hit, grid) {
+        (Some(h), Some(g)) if g.distance_m < h.distance_m => Some(g),
+        (h, g) => h.or(g),
+    };
+    nearest.filter(|h| front.is_none_or(|d| h.distance_m < d))
 }
 
 fn occluder(live: Option<&Live>, eye: DVec3, dir: DVec3) -> Result<Option<f64>> {
@@ -211,6 +223,7 @@ impl Brush {
     fn resolve(
         &mut self,
         worker: &mut Option<worker::Worker>,
+        plane: Option<Plane>,
         scene: &Scene,
         live: Option<&Live>,
         camera: &Camera,
@@ -258,6 +271,10 @@ impl Brush {
         } else {
             self.front
         };
+        let limit = front.unwrap_or(SELECT_M);
+        let grid = plane.filter(|_| !self.carve && !self.sample)
+            .and_then(|p| p.hit(camera.pos, dir, limit));
+        let reach = grid.as_ref().map_or(limit, |g| g.distance_m);
         if !same || front != self.front {
             self.invalidate();
             self.query = Some(query);
@@ -274,7 +291,7 @@ impl Brush {
                     source: source.clone(),
                     eye: camera.pos,
                     dir,
-                    reach: front.unwrap_or(SELECT_M),
+                    reach,
                     unit: self.unit,
                 }));
                 return Ok(None);
@@ -292,13 +309,13 @@ impl Brush {
                     source.as_ref(),
                     camera.pos,
                     dir,
-                    front.unwrap_or(SELECT_M),
+                    reach,
                     self.unit,
                 )?
             } else {
                 return Ok(None);
             };
-            self.hit = hit.filter(|h| front.is_none_or(|d| h.distance_m < d));
+            self.hit = nearest(hit, grid, front);
             self.stamp = self.hit.and_then(|hit| Stamp::at(
                 hit, dir, if self.sample {1} else {self.size}, self.sample || self.carve));
             self.complete = true;
@@ -438,6 +455,7 @@ impl Editor {
         camera: &Camera,
         shown: vk::Rect2D,
     ) -> Result<()> {
+        let grid = self.work_plane();
         let Some(brush) = &mut self.brush else {
             return Ok(());
         };
@@ -449,6 +467,7 @@ impl Editor {
         let panel = picture.rect(view);
         brush.resolve(
             &mut self.brush_worker,
+            grid,
             scene,
             live,
             camera,
@@ -467,6 +486,7 @@ impl Editor {
         camera: &Camera,
         shown: vk::Rect2D,
     ) -> Result<Option<bool>> {
+        let grid = self.work_plane();
         let (Some(cursor), Some(picture)) = (self.cursor, &self.picture) else {
             return Ok(self.brush.as_ref().map(|_| false));
         };
@@ -504,6 +524,7 @@ impl Editor {
         }
         let Some(stamp) = brush.resolve(
             &mut self.brush_worker,
+            grid,
             scene,
             live,
             camera,
@@ -641,6 +662,7 @@ mod tests {
                 let since = Instant::now();
                 let stamp = brush.resolve(
                     &mut e.brush_worker,
+                    None,
                     &scene,
                     None,
                     &cam,

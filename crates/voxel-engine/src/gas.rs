@@ -269,8 +269,14 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 
 impl GasRenderer {
     fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format) -> Result<vk::Pipeline> {
+        Self::composite_pipeline(gpu, layout, format, crate::shaders::GAS_VERT, crate::shaders::GAS_FRAG)
+    }
+
+    pub(crate) fn composite_pipeline(
+        gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, vert: &[u8], frag: &[u8],
+    ) -> Result<vk::Pipeline> {
         let d = &gpu.device;
-        gpu.surface_pipeline(crate::shaders::GAS_VERT, crate::shaders::GAS_FRAG, |stages| unsafe {
+        gpu.surface_pipeline(vert, frag, |stages| unsafe {
             let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             let assembly =
                 vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
@@ -862,7 +868,24 @@ impl OverFrame<'_> {
         area: vk::Rect2D,
         mark: &dyn Fn(u32),
     ) {
-        let keep_depth = self.gas.any(parity);
+        self.record_with_grid(d, cb, frame_set, parity, target, area, mark, None);
+    }
+
+    /// The optional work plane needs the same depths as the gas layer.
+    /// Request a store only when a subsequent pass will actually use it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_with_grid(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        frame_set: vk::DescriptorSet,
+        parity: usize,
+        target: vk::ImageView,
+        area: vk::Rect2D,
+        mark: &dyn Fn(u32),
+        grid: Option<(&crate::grid::GridRenderer, crate::grid::Projection)>,
+    ) {
+        let keep_depth = self.gas.any(parity) || grid.is_some();
         let drawn = self.bodies.record_lit(d, cb, frame_set, parity, target, area, self.body_count, keep_depth);
         mark(1);
         if keep_depth {
@@ -871,6 +894,9 @@ impl OverFrame<'_> {
         }
         mark(2);
         self.particles.record(d, cb, frame_set, self.gas.set(), parity, target, area, self.draws);
+        if let Some((grid, projection)) = grid {
+            grid.record(d, cb, [frame_set, self.gas.set()], target, area, drawn, projection);
+        }
     }
 }
 

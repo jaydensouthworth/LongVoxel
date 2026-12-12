@@ -100,6 +100,7 @@ impl Layers {
         } = self;
         SwapCtx {
             surface,
+            grid: None,
             particles,
             bodies,
             gas,
@@ -108,6 +109,9 @@ impl Layers {
     }
 
     fn install(mut self, swap: &mut SwapCtx, gpu: &mut Gpu) {
+        if let Some(grid) = swap.grid.take() {
+            grid.destroy(gpu);
+        }
         std::mem::swap(&mut self.particles, &mut swap.particles);
         std::mem::swap(&mut self.gas, &mut swap.gas);
         std::mem::swap(&mut self.bodies, &mut swap.bodies);

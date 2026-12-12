@@ -50,6 +50,7 @@ enum Prompt {
 #[derive(Clone, PartialEq, Eq)]
 enum Action {
     Files(files::Control),
+    Grid,
     Focus(Focus),
     Prompt(Prompt),
     Clear(Prompt),
@@ -105,6 +106,8 @@ struct State {
     inspector: inspector::Inspector,
     gallery: gallery::Gallery,
     files: Option<files::Picker>,
+    grid: bool,
+    plane: voxel_engine::grid::Plane,
     input: Option<Input>,
     line: command::Line,
     chord: Option<KeyCode>,
@@ -186,12 +189,22 @@ impl Editor {
         *self = next;
     }
 
+    pub(super) fn work_plane(&self) -> Option<voxel_engine::grid::Plane> {
+        let state = &self.studio.state;
+        (self.active && self.docked() && !self.playing() && state.grid).then_some(state.plane)
+    }
+
+    pub fn grid_projection(&self, eye: glam::DVec3) -> Option<voxel_engine::grid::Projection> {
+        self.work_plane()?.project(eye, super::SELECT_M)
+    }
+
     pub fn mount(&mut self, scene: &Scene, live: Option<&Live>) -> Result<()> {
         let state = &mut self.studio.state;
         state.dirty = true;
         if !self.studio.mounted {
             state.first = true;
             self.studio.mounted = true;
+            state.grid = scene.stage().generator()?.1 == "core:empty";
         }
         if self.selected.is_none() && state.first {
             let stage = scene.stage();

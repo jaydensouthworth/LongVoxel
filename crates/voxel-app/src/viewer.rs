@@ -134,11 +134,13 @@ struct SwapCtx {
     particles: voxel_engine::particles::ParticleRenderer,
     bodies: voxel_engine::bodies::BodyRenderer,
     gas: voxel_engine::gas::GasRenderer,
+    grid: Option<voxel_engine::grid::GridRenderer>,
     sheet: voxel_engine::sheet::SheetRenderer,
 }
 
 impl SwapCtx {
     fn destroy(self, gpu: &mut Gpu) {
+        if let Some(grid) = self.grid { grid.destroy(gpu); }
         self.particles.destroy(gpu);
         self.gas.destroy(gpu);
         self.bodies.destroy(gpu);
@@ -665,6 +667,7 @@ impl App {
             log::info!("swapchain {}x{} {:?} {:?} x{}", extent.width, extent.height, format.format, present_mode, surface.images.len());
             if let Some(old) = &mut self.swap {
                 if old.surface.format != format.format {
+                    if let Some(grid) = old.grid.take() { grid.destroy(gpu); }
                     old.bodies.set_surface_format(gpu, format.format)?;
                     old.gas.set_surface_format(gpu, format.format)?;
                     old.particles.set_surface_format(gpu, format.format)?;
@@ -1268,6 +1271,12 @@ impl App {
         let sheets = self.swap.as_mut().unwrap().sheet.prepare(gas_parity, eye, &live.sheets, self.cfg.sheet_liquid);
         renderer.set_sheets(sheets);
         let swap = self.swap.as_mut().unwrap();
+        let grid = self.editor.grid_projection(self.cam.pos);
+        if grid.is_some() && swap.grid.is_none() {
+            swap.grid = Some(voxel_engine::grid::GridRenderer::new(
+                gpu, renderer.set_layout(), swap.gas.set_layout(), swap.surface.format,
+            )?);
+        }
         let frame_no = self.frame_idx;
 
         let t_prepared = Instant::now();
@@ -1458,7 +1467,7 @@ impl App {
                 vk::AccessFlags2::TRANSFER_WRITE,
             );
             renderer.timed_effects(d, cb, parity, true, |mark| {
-                if over.any(parity) {
+                if over.any(parity) || grid.is_some() {
                     over.record_layer(d, cb, renderer.frame_set(parity), parity);
                     mark(0);
                     let to_draw = vk::ImageMemoryBarrier2::default()
@@ -1478,7 +1487,10 @@ impl App {
                         &vk::DependencyInfo::default()
                             .image_memory_barriers(std::slice::from_ref(&to_draw)),
                     );
-                    over.record(d, cb, renderer.frame_set(parity), parity, swap.surface.views[img_idx as usize], shown_at, mark);
+                    over.record_with_grid(
+                        d, cb, renderer.frame_set(parity), parity, swap.surface.views[img_idx as usize],
+                        shown_at, mark, swap.grid.as_ref().zip(grid),
+                    );
                     shown = (
                         vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                         vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,

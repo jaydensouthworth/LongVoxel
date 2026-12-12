@@ -461,3 +461,80 @@ fn switching_documents_protects_edits_and_restores_focus() -> Result<()> {
     std::fs::remove_dir_all(dir)?;
     Ok(())
 }
+
+fn starter(template: &str) -> Result<(std::path::PathBuf, Scene, Editor, vk::Rect2D, Camera)> {
+    let dir = std::env::temp_dir().join(format!("lv-start-{}", voxel_scene::IdText::mint()));
+    std::fs::create_dir(&dir)?;
+    std::fs::write(
+        dir.join("project.ron"),
+        r#"(format:1,name:"test",cache:"cache",scenes:"scenes")"#,
+    )?;
+    let p = Project::find(&dir)?;
+    let reg = Registry::core();
+    let file = p.create_scene(&reg, template, "start")?;
+    let s = Scene::read(&file, &reg, &Overrides::default())?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    let size = vk::Extent2D {
+        width: 1760,
+        height: 1050,
+    };
+    e.layout_docks(size, 1.);
+    let view = e.viewport(size.width, size.height, size);
+    e.move_pointer([
+        view.offset.x as f64 + view.extent.width as f64 * 0.5,
+        view.offset.y as f64 + view.extent.height as f64 * 0.5,
+    ]);
+    e.update_scale(1.);
+    let cam = Camera {
+        pos: [-2.03125, 12., 3.03125].into(),
+        yaw: 0.,
+        pitch: -std::f32::consts::FRAC_PI_2,
+        fov_y: 60f32.to_radians(),
+    };
+    Ok((dir, s, e, view, cam))
+}
+
+#[test]
+fn build_in_empty_space_stack_on_solids_and_never_carve_the_guide() -> Result<()> {
+    let (dir, mut s, mut e, view, cam) = starter("core:empty")?;
+    assert_eq!(e.work_plane(), Some(Default::default()));
+    ex(&mut e, &mut s, "grid y -1.03")?;
+    assert_eq!(e.work_plane().unwrap().level, -16);
+    assert!(ex(&mut e, &mut s, "grid z NaN").is_err());
+    keys(&mut e, &mut s, &[Escape])?;
+    ex(&mut e, &mut s, "material clay")?;
+    ex(&mut e, &mut s, "brush 1")?;
+    e.update_scale(1.);
+    let stamp = |e: &mut Editor, s: &mut Scene| -> Result<bool> {
+        e.update_scale(1.);
+        e.brush_click(s, None, &cam, view)?.context("not brushing")
+    };
+    keys(&mut e, &mut s, &[KeyX])?;
+    assert!(!stamp(&mut e, &mut s)?, "no surface to carve");
+    keys(&mut e, &mut s, &[KeyX, Backslash])?;
+    assert!(!stamp(&mut e, &mut s)?, "no surface with guide hidden");
+    assert!(!s.has_unsaved_changes());
+    keys(&mut e, &mut s, &[Backslash])?;
+    let clay = s.material("clay").unwrap();
+    for y in [-16, -15] {
+        assert!(stamp(&mut e, &mut s)?);
+        assert_eq!(s.voxels()?.voxel([-33, y, 48]), clay);
+    }
+    keys(&mut e, &mut s, &[Escape])?;
+    ex(&mut e, &mut s, "grid y 0")?;
+    ex(&mut e, &mut s, "place column")?;
+    e.update_scale(1.);
+    e.update_asset_preview(&s, None, &cam, view)?;
+    let ghost = e.palette.as_ref().unwrap().bounds().unwrap();
+    assert_eq!(ghost.lo[1], 0.);
+    assert_eq!(e.asset_click(&mut s, None, &cam, view)?, Some(true));
+    assert_eq!(s.placed_bounds(e.selected_id().unwrap())?, Some(ghost));
+    s.save()?;
+    let loaded = Scene::read(s.root_file(), s.registry(), &Default::default())?;
+    assert_eq!(loaded.voxels()?.voxel([-33, -15, 48]), clay);
+    assert_eq!(loaded.voxels()?.voxel([0, -1, 0]), 0);
+    std::fs::remove_dir_all(dir)?;
+    Ok(())
+}
