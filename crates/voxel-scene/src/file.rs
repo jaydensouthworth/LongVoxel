@@ -91,6 +91,9 @@ pub struct Layer {
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub enum LayerRef {
     File(PathBuf),
+    /// In a template source, inherit the named definition from the
+    /// current scene. Rebinding its file updates all derived templates.
+    Template(String),
     Made {
         by: String,
         #[serde(deserialize_with = "trimmed")]

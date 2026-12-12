@@ -66,7 +66,8 @@ still follow the shared template.
 
 Files must be entity layers. Cycles, missing links, duplicate members and
 unresolved local parents fail validation. A template can use other entity
-files through `File` layers. Define data shared between projects in a
+files through `File` layers or inherit a registered prefab with a
+`Template("name")` layer. Define data shared between projects in a
 scene dependency.
 
 ## Capture, reset and unpack
@@ -105,6 +106,52 @@ composed authored values, so finish any preview drags before exporting.
 
 Each operation has one inverse. Both may recompose the scene. Source
 replacement and automatic file watching are separate from these operations.
+
+## Named variants and shared changes
+
+`Scene::template_diff(id)` reports the owning prefab, its files and the
+active write layer's changes. A root, a nested lamp and a member moved
+outside its original hierarchy all resolve to the same owner. A diff
+includes an inherited and local value for every changed field. Added and
+removed components revert as a whole. To discard one row, apply
+`scene.revert_template_change(row.id, &row.key)?`.
+
+```rust
+let (file, switch) = scene.template_variant(selected, "evening")?;
+let undo = scene.apply(switch)?;
+```
+
+This writes a new layer with `layers: [Template("gate")]` if the selected
+instance uses the gate prefab. It carries the local member edits. Apply
+the change to register the variant and switch the selected instance in
+its defining layer. The root keeps its placement, ID and name. The
+variant inherits future changes to the named gate, including a new source
+file or a shared patch. Existing `File("arch.layer.ron")` variants keep
+following the file they reference.
+
+```rust
+let (patch, share) = scene.share_template_changes(selected)?;
+let undo = scene.apply(share)?;
+```
+
+Sharing writes a new patch under `templates/` and points the scene's
+prefab definition to it. Definitions accept an ordered `patches` array of
+layer paths relative to the file that sets that array. In Rust, construct
+a definition with `Template::new(file)` for an empty list. Direct
+instances, nested instances and named variants in this scene receive
+the new values. Existing instance overrides still win. Where a weaker
+scene layer already customized this instance, sharing retains the local
+fields needed to preserve its appearance.
+
+Both operations leave the source files intact. Save the edited layer to
+persist the registration. Undo restores the previous link and overrides.
+New asset files stay on disk for redo. The dependency index, Save As and
+packages include the referenced files. Branches with a member detached
+from the instance hierarchy need their parent repaired before promotion.
+
+The automated tests cover nested parent and component references, changing
+the base definition, cycles, undo across saves, stronger and weaker layers,
+and opening a packaged copy after moving the original project.
 
 ## Large-scene check
 

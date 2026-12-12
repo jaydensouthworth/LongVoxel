@@ -383,6 +383,7 @@ impl Stack {
             // for that)
             let read_file = |stack: &mut Stack, under: &LayerRef| match under {
                 LayerRef::File(file) => stack.file(&dir.join(file), false, reg).map(Some),
+                LayerRef::Template(name) => bail!("Template({name:?}) is only valid inside a template source"),
                 _ => Ok(None),
             };
             let mut read = match read_file(self, &under)? {

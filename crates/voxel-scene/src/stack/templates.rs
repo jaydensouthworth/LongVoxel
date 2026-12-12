@@ -15,6 +15,37 @@ use std::sync::{Arc, Mutex};
 pub struct Template {
     /// Relative to the layer that wrote the file field.
     pub file: PathBuf,
+    /// Ordered, scene-owned layers applied after the source. Relative
+    /// to the layer that supplied this field, independent of file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub patches: Vec<PathBuf>,
+}
+
+impl Template {
+    pub fn new(file: impl Into<PathBuf>) -> Self {
+        Self {
+            file: file.into(),
+            patches: Vec::new(),
+        }
+    }
+
+    pub(crate) fn resolved(mut self, stage: &Stage, name: &str) -> Result<Self> {
+        let folder = |key| {
+            stage
+                .def_field_written_in(Template::NAME, name, key)
+                .context("missing template source")
+                .map(|file| file.parent().unwrap_or(Path::new("")))
+        };
+        self.file = folder("file")?.join(self.file);
+        for patch in &mut self.patches {
+            ensure!(
+                !patch.as_os_str().is_empty(),
+                "empty patch on template {name:?}"
+            );
+            *patch = folder("patches")?.join(&*patch);
+        }
+        Ok(self)
+    }
 }
 
 impl Part for Template {
@@ -191,6 +222,7 @@ pub(crate) fn remap_parts(
 pub(crate) struct Prototype {
     pub rows: Vec<(Record, Arc<PathBuf>)>,
     pub files: BTreeSet<PathBuf>,
+    pub inherits: BTreeSet<String>,
     by_id: HashMap<IdText, usize>,
 }
 
@@ -252,7 +284,7 @@ pub(crate) fn validate_snapshot(path: &Path, text: &str, reg: &Registry) -> Resu
 pub(crate) struct Compiler<'a> {
     reg: &'a Registry,
     files: &'a Sources,
-    paths: HashMap<String, PathBuf>,
+    paths: HashMap<String, Template>,
     compiled: HashMap<String, Arc<Prototype>>,
     visiting: Vec<String>,
     layers: Vec<PathBuf>,
@@ -270,11 +302,7 @@ impl<'a> Compiler<'a> {
                     !name.is_empty() && !template.file.as_os_str().is_empty(),
                     "template {name:?} needs a name and file"
                 );
-                let source = stage
-                    .def_field_written_in(Template::NAME, name, "file")
-                    .context("missing template source")?;
-                let path = source.parent().unwrap_or(Path::new("")).join(template.file);
-                paths.insert(name.to_owned(), path);
+                paths.insert(name.to_owned(), template.resolved(stage, name)?);
             }
         }
         Ok(Self {
@@ -291,20 +319,22 @@ impl<'a> Compiler<'a> {
         if let Some(p) = self.compiled.get(name) {
             return Ok(Arc::clone(p));
         }
-        let path = self
+        let template = self
             .paths
             .get(name)
             .with_context(|| format!("unknown template {name:?}"))?
             .clone();
         ensure!(
-            !self.visiting.iter().any(|n| n == name),
+            self.visiting.len() < 64 && !self.visiting.iter().any(|n| n == name),
             "template cycle through {:?} and {name:?}",
             self.visiting
         );
         self.visiting.push(name.to_owned());
         let mut prototype = Prototype::default();
-        self.layer(&path, &mut prototype)
-            .with_context(|| format!("template {name:?} at {}", path.display()))?;
+        for path in std::iter::once(&template.file).chain(&template.patches) {
+            self.layer(path, &mut prototype)
+                .with_context(|| format!("template {name:?} at {}", path.display()))?;
+        }
         self.visiting.pop();
         let result = Arc::new(prototype);
         self.compiled.insert(name.to_owned(), Arc::clone(&result));
@@ -322,9 +352,18 @@ impl<'a> Compiler<'a> {
         prototype.files.insert(file.to_owned());
         let layer = self.files.read(file, self.reg)?;
         for under in &layer.layers {
+            if let LayerRef::Template(name) = under {
+                let base = self.compile(name)?;
+                prototype.inherits.insert(name.clone());
+                prototype.files.extend(base.files.iter().cloned());
+                for (row, source) in &base.rows {
+                    prototype.add(row.clone(), Arc::clone(source))?;
+                }
+                continue;
+            }
             let LayerRef::File(path) = under else {
                 bail!(
-                    "template {} expects File layers for its variants",
+                    "template {} expects File or Template layers for its variants",
                     file.display()
                 )
             };

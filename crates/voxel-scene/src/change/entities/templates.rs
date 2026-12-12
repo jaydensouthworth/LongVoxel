@@ -5,16 +5,11 @@ use crate::change::{Restore, Slot, Was};
 use crate::{Class, Layer, Role, Template};
 use std::path::{Path, PathBuf};
 
+mod edit;
+pub use edit::{OverrideKey, TemplateChange, TemplateDiff};
+
 impl Scene {
-    /// Write a new snapshot of the selected hierarchy and prepare its definition.
-    /// Apply the returned change before changing authoring layer. The source
-    /// file is independent of the scene and survives undoing registration.
-    ///
-    /// The snapshot is in the selected root's coordinate system. All links in
-    /// this copy are flattened, including nested variants. Entity references
-    /// to the captured rows become local. Others keep their original meaning.
-    pub fn export_template(&self, root: Id, name: &str) -> Result<(PathBuf, Change)> {
-        ensure!(!self.playing(), "stop play before exporting a template");
+    fn fresh_template(&self, name: &str) -> Result<(usize, &Layer)> {
         ensure!(
             !name.trim().is_empty()
                 && !name.contains(['/', '\\', '\0', ':'])
@@ -41,6 +36,19 @@ impl Scene {
             }),
             "there is already a definition or override for template {name:?}"
         );
+        Ok((layer, owner))
+    }
+
+    /// Write a new snapshot of the selected hierarchy and prepare its definition.
+    /// Apply the returned change before changing authoring layer. The source
+    /// file is independent of the scene and survives undoing registration.
+    ///
+    /// The snapshot is in the selected root's coordinate system. All links in
+    /// this copy are flattened, including nested variants. Entity references
+    /// to the captured rows become local. Others keep their original meaning.
+    pub fn export_template(&self, root: Id, name: &str) -> Result<(PathBuf, Change)> {
+        ensure!(!self.playing(), "stop play before exporting a template");
+        let (_, owner) = self.fresh_template(name)?;
         let mut source = Layer::new(name, Role::Layer);
         let relative = Path::new("templates").join(format!("{name}.layer.ron"));
         source.path = owner
@@ -69,7 +77,7 @@ impl Scene {
         let change = Change::Define {
             kind: Template::NAME.into(),
             name: name.to_owned(),
-            fields: Fields::of(&Template { file: relative })?,
+            fields: Fields::of(&Template::new(relative))?,
         };
         std::fs::create_dir_all(source.path.parent().unwrap())?;
         crate::write::create_file(&source.path, &text)?;

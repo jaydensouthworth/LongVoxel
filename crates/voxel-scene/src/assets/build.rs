@@ -80,10 +80,15 @@ impl AssetIndex {
                 }
                 match kind {
                     Template::NAME => {
-                        let path = source("file", &fields.to::<Template>()?.file)?;
-                        index.file(&path, FileRole::Template, Some(&asset));
+                        let spec = fields.to::<Template>()?.resolved(stage, name)?;
+                        for file in std::iter::once(&spec.file).chain(&spec.patches) {
+                            index.file(file, FileRole::Template, Some(&asset));
+                        }
                         match compiler.compile(name) {
                             Ok(template) => {
+                                for base in &template.inherits {
+                                    def.uses.insert(Asset::new(Template::NAME, base));
+                                }
                                 for file in &template.files {
                                     index.file(file, FileRole::Template, Some(&asset));
                                 }

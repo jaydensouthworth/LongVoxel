@@ -48,7 +48,7 @@ pub use component::{TransformHistory, TransformPreview};
 mod entities;
 mod overrides;
 pub(crate) mod revision;
-pub use entities::{ReparentMode, SelectionTransform};
+pub use entities::{OverrideKey, ReparentMode, SelectionTransform, TemplateChange, TemplateDiff};
 mod structural;
 use voxel_ecs::id::Id;
 

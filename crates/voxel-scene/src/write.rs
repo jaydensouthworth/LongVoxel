@@ -132,6 +132,7 @@ impl Layer {
                 let said = match under {
                     LayerRef::File(file) => format!("File({})", quoted(&file.to_string_lossy())),
                     LayerRef::Made { by, with } => format!("Made(by: {}, with: {})", quoted(by), canon(with.get_ron())),
+                    LayerRef::Template(name) => format!("Template({})", quoted(name)),
                     LayerRef::Places(folder) => format!("Places({})", quoted(&folder.to_string_lossy())),
                 };
                 out.push_str(&format!("        {said},\n"));

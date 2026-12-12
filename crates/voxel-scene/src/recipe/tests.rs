@@ -260,12 +260,38 @@ fn save_as_carries_scene_local_templates_and_implicit_store_after_source_moves()
             hi: point,
         },
     })?;
+    let (_, variant) = s.template_variant(s.id("third").unwrap(), "welcoming")?;
+    s.apply(variant)?;
+    let (_, share) = s.share_template_changes(s.id("first").unwrap())?;
+    s.apply(share)?;
     let path = s.plan_save_as("crossroads")?.run()?;
     fs::rename(original.parent().unwrap(), scratch.0.root.join("relocated"))?;
     let again = Scene::read(&path, &reg, &Default::default())?;
     assert_eq!(again.stage().entities(), s.stage().entities());
     assert_eq!(again.voxels()?.voxel(point), s.material("gold").unwrap());
-    assert!(again.asset_index()?.missing().next().is_none());
+    let index = again.asset_index()?;
+    assert!(index.missing().next().is_none());
+    use crate::assets::Asset;
+    assert!(index.definitions[&Asset::new("template", "welcoming")]
+        .uses
+        .contains(&Asset::new("template", "gate")));
+    let package = scratch.0.root.join("build");
+    p.package(
+        &package,
+        &reg,
+        &PackageOptions {
+            scenes: ["crossroads".into()].into(),
+            ..Default::default()
+        },
+    )?;
+    fs::rename(&p.scenes_dir, scratch.0.root.join("undocked"))?;
+    let bundled = Scene::read(
+        &Project::find(&package)?.scene("crossroads"),
+        &reg,
+        &Default::default(),
+    )?;
+    assert_eq!(bundled.stage().entities(), again.stage().entities());
+    assert!(bundled.asset_index()?.missing().next().is_none());
     Ok(())
 }
 

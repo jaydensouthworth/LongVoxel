@@ -6,6 +6,7 @@ mod linked;
 mod selection;
 pub use selection::SelectionTransform;
 mod templates;
+pub use templates::{OverrideKey, TemplateChange, TemplateDiff};
 use std::collections::HashMap;
 
 /// Which coordinate frame to preserve when moving a branch in the hierarchy.

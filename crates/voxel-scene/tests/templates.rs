@@ -1026,3 +1026,233 @@ fn a_group_copy_remaps_cross_instance_references_and_survives_reopening() -> Res
     assert_eq!(loaded.placed_bounds(loaded.id(&glass).unwrap())?, before);
     Ok(())
 }
+
+#[test]
+fn named_variant_keeps_nested_edits_sparse_and_one_undo_restores_the_original_link() -> Result<()> {
+    let f = Fixture::new("named-variant")?;
+    let mut s = f.open()?;
+    let id = s.id("first/lamp/light").unwrap();
+    let root = s.id("first").unwrap();
+    let before = s.stack().layers().to_vec();
+    let diff = s.template_diff(id)?;
+    assert_eq!(diff.root, root);
+    assert_eq!(diff.template, "gate");
+    assert_eq!(diff.members, 13);
+    assert_eq!(diff.changes.len(), 2);
+    let intensity = diff.changes.iter().find(|c| matches!(&c.key,
+        voxel_scene::OverrideKey::Field(kind, field) if kind == "Light" && field == "intensity"
+    )).unwrap();
+    assert_eq!(intensity.member, "lamp/light");
+    assert_eq!(intensity.id, id);
+    assert_eq!(intensity.value.parse::<f64>()?, 17.0);
+    let undo = s.apply(s.revert_template_change(intensity.id, &intensity.key)?)?;
+    assert_eq!(lamp(&s, "first/lamp/light").intensity, 13.);
+    assert_eq!(s.template_diff(root)?.changes.len(), 1);
+    s.apply(undo)?;
+    assert_eq!(s.stack().layers(), before);
+    assert!(s.template_variant(root, "..").is_err());
+    assert!(s.template_variant(root, "gate").is_err());
+    let (file, edit) = s.template_variant(id, "welcome")?;
+    let layer = fs::read_to_string(&file)?;
+    assert!(layer.contains("Template(\"gate\")") && layer.contains("\"lamp/light\""));
+    assert!(!layer.contains("first/") && !layer.contains("\"color\""));
+    assert!(s.template_variant(root, "welcome").is_err());
+    let undo = s.apply(edit)?;
+    let diff = s.template_diff(root)?;
+    assert_eq!(diff.template, "welcome");
+    assert!(diff.changes.is_empty());
+    assert_eq!(s.id("first/lamp/light"), Some(id));
+    let redo = s.apply(undo)?;
+    assert_eq!(s.stack().layers(), before);
+    assert!(s.stack().dirty().is_empty());
+    s.apply(redo)?;
+    let (add, copy) = s.instantiate("welcome", None, Transform::default())?;
+    s.apply(add)?;
+    let other = format!("{}/lamp/light", s.id_text(copy).unwrap());
+    assert_eq!(lamp(&s, &other).intensity, 17.);
+    assert_eq!(lamp(&s, "third/lamp/light").intensity, 13.);
+    s.save()?;
+    let mut s = f.open()?;
+    assert_eq!(s.id("first/lamp/light"), Some(id));
+    assert_eq!(s.template_diff(root)?.template, "welcome");
+    assert_eq!(lamp(&s, &other).intensity, 17.);
+    assert!(!f.text()?.contains("first/lamp/light"));
+    assert!(s.asset_index()?.missing().next().is_none());
+    // A variant follows the named definition, including a file rebind.
+    s.apply(Change::Set {
+        target: Target::Def("template".into(), "gate".into()),
+        kind: "template".into(),
+        field: "file".into(),
+        value: Some(raw("\"blue.layer.ron\"")?),
+    })?;
+    assert_eq!(lamp(&s, &other).color, [0.15, 0.55, 1.0]);
+    assert_eq!(lamp(&s, &other).intensity, 17.);
+    let before = s.stage().entities().to_vec();
+    assert!(s
+        .apply(Change::Set {
+            target: Target::Def("template".into(), "gate".into()),
+            kind: "template".into(),
+            field: "file".into(),
+            value: Some(raw("\"templates/welcome.layer.ron\"")?),
+        })
+        .is_err());
+    assert_eq!(s.stage().entities(), before);
+    Ok(())
+}
+
+#[test]
+fn variant_localizes_parents_and_rejects_links_to_a_different_instance() -> Result<()> {
+    let f = Fixture::new("variant-parent")?;
+    let mut s = f.open()?;
+    let id = s.id("first/lamp/light").unwrap();
+    let parent = |p: &str| Change::Reparent {
+        id: IdText("first/lamp/light".into()),
+        parent: Some(IdText(p.into())),
+    };
+    s.apply(parent("third/lamp"))?;
+    assert!(s.template_variant(id, "keystone").is_err());
+    assert!(!f.0.join("templates/keystone.layer.ron").exists());
+    s.apply(parent("first/lamp/glass"))?;
+    let (file, change) = s.template_variant(id, "keystone")?;
+    assert!(!fs::read_to_string(&file)?.contains("first/"));
+    s.apply(change)?;
+    let (add, copy) = s.instantiate("keystone", None, Transform::default())?;
+    s.apply(add)?;
+    let other = s.id_text(copy).unwrap().to_string();
+    let child = s.stage().entity(&format!("{other}/lamp/light")).unwrap();
+    assert_eq!(child.parent, Some(IdText(format!("{other}/lamp/glass"))));
+    s.apply(parent("first"))?;
+    let (_, change) = s.template_variant(id, "porch")?;
+    s.apply(change)?;
+    s.save()?;
+    let s = f.open()?;
+    assert_eq!(
+        s.stage().entity("first/lamp/light").unwrap().parent,
+        Some(IdText("first".into()))
+    );
+    Ok(())
+}
+
+#[test]
+fn scene_file_cannot_use_a_template_as_a_layer() -> Result<()> {
+    let f = Fixture::new("wrong-layer")?;
+    fs::write(
+        f.0.join("scene.ron"),
+        "(format: 1, name: \"bad\", role: Scene, layers: [Template(\"gate\")])",
+    )?;
+    let err = f.open().err().expect("wrong layer kind");
+    assert!(format!("{err:#}").contains("only valid inside"), "{err:#}");
+    Ok(())
+}
+
+#[test]
+fn share_keeps_other_instances_overrides_follows_named_variants_and_reopens() -> Result<()> {
+    let f = Fixture::new("share-patch")?;
+    let mut s = f.open()?;
+    let first = s.id("first").unwrap();
+    let third = s.id("third").unwrap();
+    // Keep an independent instance and a variant with a local range.
+    let (add, extra) = s.instantiate("gate", None, Transform::default())?;
+    s.apply(add)?;
+    s.apply(set("third/lamp/light", "Light", "radius_m", "11.0"))?;
+    let (_, variant) = s.template_variant(third, "farther")?;
+    s.apply(variant)?;
+    let extra_member = format!("{}/lamp/light", s.id_text(extra).unwrap());
+    s.apply(set(&extra_member, "Light", "intensity", "43.0"))?;
+    let before = s.stack().layers().to_vec();
+    let before_entities = s.stage().entities().to_vec();
+    let (file, edit) = s.share_template_changes(first)?;
+    assert_eq!(lamp(&s, "third/lamp/light").intensity, 13.);
+    let undo = s.apply(edit)?;
+    assert!(s.template_diff(first)?.changes.is_empty());
+    assert_eq!(s.template_diff(first)?.patches, [file.clone()]);
+    assert_eq!(lamp(&s, "third/lamp/light").intensity, 17.);
+    assert_eq!(lamp(&s, "third/lamp/light").radius_m, 11.);
+    assert_eq!(lamp(&s, "second/lamp/light").intensity, 13.);
+    assert_eq!(lamp(&s, &extra_member).intensity, 43.);
+    assert_eq!(fs::read_to_string(f.0.join("arch.layer.ron"))?, GATE);
+    assert!(!s.asset_index()?.uses_file(&file).is_empty());
+    let redo = s.apply(undo)?;
+    assert_eq!(s.stack().layers(), before);
+    assert_eq!(s.stage().entities(), before_entities);
+    assert!(file.exists());
+    s.apply(redo)?;
+    assert!(s.share_template_changes(first).is_err());
+    s.apply(set("first/lamp/light", "Light", "intensity", "31.0"))?;
+    let (_, patch2) = s.share_template_changes(first)?;
+    let undo = s.apply(patch2)?;
+    assert_eq!(lamp(&s, "third/lamp/light").intensity, 31.);
+    s.save()?;
+    let copy = f.open()?;
+    assert_eq!(copy.stage().entities(), s.stage().entities());
+    assert_eq!(copy.template_diff(first)?.patches.len(), 2);
+    s.apply(undo)?;
+    s.save()?;
+    let copy = f.open()?;
+    assert_eq!(copy.stage().entities(), s.stage().entities());
+    assert_eq!(lamp(&copy, "first/lamp/light").intensity, 31.);
+    assert_eq!(lamp(&copy, "third/lamp/light").intensity, 17.);
+    Ok(())
+}
+
+#[test]
+fn sharing_in_a_scene_variant_protects_weaker_instance_fields_and_the_base() -> Result<()> {
+    let f = Fixture::new("share-stack")?;
+    let mut base = f.open()?;
+    base.apply(set("third/lamp/light", "Light", "radius_m", "14.0"))?;
+    let (_, change) = base.share_template_changes(base.id("third").unwrap())?;
+    base.apply(change)?;
+    base.save()?;
+    fs::create_dir_all(f.0.join("other"))?;
+    let path = f.0.join("other/custom.scene.ron");
+    fs::write(
+        &path,
+        r#"(format: 1, name: "variant", role: Scene, layers: [File("../scene.ron")])"#,
+    )?;
+    let open = || Scene::read(&path, &Registry::core(), &Overrides::default());
+    let mut s = open()?;
+    let first = s.id("first").unwrap();
+    s.apply(set("first/lamp/light", "Light", "intensity", "29.0"))?;
+    s.apply(set("first/lamp/light", "Light", "radius_m", "4.0"))?;
+    let (_, change) = s.share_template_changes(first)?;
+    let undo = s.apply(change)?;
+    assert_eq!(lamp(&s, "first/lamp/light").intensity, 29.);
+    assert_eq!(lamp(&s, "third/lamp/light").intensity, 29.);
+    assert_eq!(s.template_diff(first)?.changes.len(), 1);
+    assert_eq!(lamp(&s, "third/lamp/light").radius_m, 4.);
+    s.save()?;
+    assert_eq!(open()?.stage().entities(), s.stage().entities());
+    assert_eq!(lamp(&f.open()?, "first/lamp/light").intensity, 17.);
+    assert_eq!(lamp(&f.open()?, "third/lamp/light").radius_m, 14.);
+    s.apply(undo)?;
+    assert_eq!(lamp(&s, "third/lamp/light").radius_m, 14.);
+    assert_eq!(lamp(&s, "third/lamp/light").intensity, 13.);
+    Ok(())
+}
+
+#[test]
+fn sparse_reference_promotion_decodes_the_component_but_only_writes_the_changed_field() -> Result<()>
+{
+    let f = Fixture::new("share-reference")?;
+    let with_joint=LAMP.replace("entities: [",r#"entities: [
+        (id:"joint",off:true,parts:{"Joint":(a:"cap",b:Some("view"),kind:Spring(length:1., stiffness:1., damping:2.))}),"#);
+    fs::write(f.0.join("lantern.layer.ron"), with_joint)?;
+    let mut s = f.open()?;
+    s.apply(set(
+        "first/lamp/joint",
+        "Joint",
+        "a",
+        "\"first/lamp/glass\"",
+    ))?;
+    let (file, change) = s.share_template_changes(s.id("first").unwrap())?;
+    s.apply(change)?;
+    let text = fs::read_to_string(file)?;
+    assert!(text.contains("\"lamp/glass\"") && !text.contains("Spring"));
+    let joint = s
+        .stage()
+        .part::<Joint>(s.stage().entity("third/lamp/joint").unwrap())?
+        .unwrap();
+    assert_eq!(joint.a.0, "third/lamp/glass");
+    assert_eq!(joint.b.unwrap().0, "view");
+    Ok(())
+}
