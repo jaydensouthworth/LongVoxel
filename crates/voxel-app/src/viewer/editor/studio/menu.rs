@@ -551,8 +551,21 @@ impl Editor {
                     m.action("Type value", "i", A::Prompt(Prompt::Value(i)));
                     m.action("Reset field", "Bksp", A::Property(Property::Reset(i)));
                 }
-                m.action("Add component...", "", A::AddPart).enabled = selected;
-                m.prompt("Remove component...", "", "remove ").enabled = selected;
+                if self.group.multiple() {
+                    m.action(
+                        if ins.shared() {
+                            "Edit active only"
+                        } else {
+                            "Edit shared fields"
+                        },
+                        "A",
+                        A::EditShared,
+                    );
+                }
+                if !ins.shared() {
+                    m.action("Add component...", "", A::AddPart).enabled = selected;
+                    m.prompt("Remove component...", "", "remove ").enabled = selected;
+                }
             }
         }
         if !m.rows.first().is_some_and(|r| r.enabled) {

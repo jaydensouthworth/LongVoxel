@@ -37,6 +37,7 @@ impl Input {
             prompt,
             original: text.clone(),
             target: None,
+            field_target: None,
             generation: None,
             line: EditLine::new(text, replace),
         }
@@ -150,7 +151,7 @@ impl Editor {
                 ins.cursor = i;
                 ins.step(0);
                 let mut input = Input::new(p, v, true);
-                input.target = ins.edit_target();
+                input.field_target = ins.edit_target();
                 (Focus::Inspector, input)
             }
         };
@@ -235,7 +236,7 @@ impl Editor {
         if matches!(key, KeyCode::Enter | KeyCode::NumpadEnter) {
             let result = (|| -> Result<Request> {
                 let selected = self.selected_id();
-                self.studio.state.update(scene, selected);
+                self.studio.state.update(scene, selected, self.group.ids());
                 match input.prompt {
                     Prompt::Tree => {
                         let tree = &self.studio.state.tree;
@@ -283,8 +284,8 @@ impl Editor {
                     Prompt::Parameter(i) => return self.parameter_edit(scene, i, &input),
                     Prompt::Value(i) => {
                         ensure!(
-                            input.target.is_some()
-                                && input.target == self.studio.state.inspector.edit_target(),
+                            input.field_target.is_some()
+                                && input.field_target == self.studio.state.inspector.edit_target(),
                             "Scene or selection changed during edit. Esc to discard"
                         );
                         if let Some(change) =
@@ -609,6 +610,17 @@ impl Editor {
                 self.focus_dock(Focus::Assets);
                 self.studio.state.gallery.choose(i);
                 self.open_dock_asset(scene)?;
+            }
+            Action::EditShared => {
+                ensure!(self.group.multiple(), "Select several entities first");
+                self.focus_dock(Focus::Inspector);
+                let ins = &mut self.studio.state.inspector;
+                if ins.shared() {
+                    ins.active_only();
+                } else {
+                    ins.edit_selection(self.group.ids());
+                }
+                self.studio.state.dirty = true;
             }
             Action::Toggle(i) => {
                 self.focus_dock(Focus::Inspector);
@@ -1156,7 +1168,7 @@ impl Editor {
         // Several keyboard events can arrive between presentations.
         // Update row and field indices before acting on another motion.
         let selected = self.selected_id();
-        self.studio.state.update(scene, selected);
+        self.studio.state.update(scene, selected, self.group.ids());
         let focus = self.studio.state.focus;
         if self.palette.is_none()
             && self.browser.is_none()
@@ -1388,6 +1400,17 @@ impl Editor {
                 } else {
                     Action::Focus(Focus::Viewport)
                 }
+            }
+            KeyA if mods == Mods::SHIFT
+                && focus == Focus::Inspector
+                && self.group.multiple()
+                && self.studio.state.world.is_none()
+                && self.studio.state.material.is_none()
+                && self.studio.state.route.is_none()
+                && self.brush.is_none()
+                && !self.studio.state.placing =>
+            {
+                Action::EditShared
             }
             KeyA if plain => Action::Focus(Focus::Assets),
             KeyR if plain && focus == Focus::Assets && self.studio.state.timeline.is_none() => {

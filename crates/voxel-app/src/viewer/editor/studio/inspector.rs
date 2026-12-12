@@ -12,10 +12,13 @@ use voxel_scene::{
     Change, FieldHint, Id, ReparentMode, Scene, Target,
 };
 
+mod shared;
+pub(super) type EditTarget = (Id, u64, usize, u64);
+
 const TOP: f32 = 128.;
 const ROW: f32 = 31.;
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 enum Property {
     Name,
     Parent,
@@ -33,6 +36,7 @@ pub(super) struct Value {
     pub row: usize,
     overridden: bool,
     property: Property,
+    peers: Vec<shared::Peer>,
     pub(super) hint: Option<FieldHint>,
 }
 impl Property {
@@ -76,6 +80,8 @@ enum Row {
 #[derive(Default)]
 pub(super) struct Inspector {
     owner: Option<Id>,
+    generation: u64,
+    selection: Vec<Id>,
     pub(super) overrides: bool,
     pub(super) linked: bool,
     revision: Option<u64>,
@@ -157,6 +163,7 @@ impl Inspector {
             text,
             row: self.rows.len(),
             overridden: false,
+            peers: Vec::new(),
             hint: match property {
                 Property::Axis(_) => Some(FieldHint::Number {
                     unit: "m",
@@ -187,7 +194,7 @@ impl Inspector {
     }
     fn section(&mut self, name: &str) -> bool {
         self.rows.push(Row::Section(name.into()));
-        !self.query.trim().is_empty() || !self.collapsed.contains(name)
+        self.shared() || !self.query.trim().is_empty() || !self.collapsed.contains(name)
     }
     pub(super) fn has_camera(&self) -> bool {
         self.rows
@@ -208,6 +215,7 @@ impl Inspector {
             self.cursor = 0;
             self.offset = 0;
         }
+        self.generation = self.generation.wrapping_add(1);
         self.owner = id;
         self.revision = Some(scene.inspection_revision());
         self.layer = scene.stack().target();
@@ -313,7 +321,10 @@ impl Inspector {
                 v.overridden = v.property.overridden(change);
             }
         }
-        if !self.query.trim().is_empty() {
+        if self.shared() {
+            self.collect_peers(scene);
+        }
+        if self.shared() || !self.query.trim().is_empty() {
             self.filter_fields();
         }
         self.cursor = self.cursor.min(self.values.len().saturating_sub(1));
@@ -331,46 +342,43 @@ impl Inspector {
         (row < self.page).then_some(TOP + row as f32 * ROW)
     }
     pub(super) fn reset(&self, scene: &Scene, index: usize) -> Result<Change> {
-        let id = self.owner.context("Select an entity")?;
-        ensure!(
-            self.edit_target() == Some((id, scene.inspection_revision(), scene.stack().target())),
-            "Scene changed during edit"
-        );
-        let rec = &scene.stage().entities()[scene.row_of(id).context("Selection removed")?];
-        let v = self.get(index).context("Select a field")?;
-        let (kind, key) = v.property.field().context("Choose a component field")?;
-        let value = if v.overridden {
-            None
-        } else {
-            let fields = scene
-                .registry()
-                .part_kind(kind)
-                .and_then(|k| k.blank())
-                .context("This field has no default")?;
-            let reset = fields
-                .0
-                .into_iter()
-                .find(|(name, _)| name == key)
-                .context("This field has no default")?
-                .1;
-            ensure!(
-                scene
+        self.across(scene, index, |id, v, _, overridden| {
+            let rec = &scene.stage().entities()[scene.row_of(id).context("Selection removed")?];
+            let (kind, key) = v.property.field().context("Choose a component field")?;
+            let value = if overridden {
+                None
+            } else {
+                let fields = scene
+                    .registry()
+                    .part_kind(kind)
+                    .and_then(|k| k.blank())
+                    .context("This field has no default")?;
+                let reset = fields
+                    .0
+                    .into_iter()
+                    .find(|(name, _)| name == key)
+                    .context("This field has no default")?
+                    .1;
+                if !scene
                     .get(&Target::Entity(rec.id.clone()), kind)
                     .and_then(|f| f.get(key).map(|a| a.get_ron() != reset.get_ron()))
-                    .unwrap_or(false),
-                "Already at the default"
-            );
-            Some(reset)
-        };
-        Ok(Change::Set {
-            target: Target::Entity(rec.id.clone()),
-            kind: kind.into(),
-            field: key.into(),
-            value,
-        })
+                    .unwrap_or(false)
+                {
+                    return Ok(None);
+                }
+                Some(reset)
+            };
+            Ok(Some(Change::Set {
+                target: Target::Entity(rec.id.clone()),
+                kind: kind.into(),
+                field: key.into(),
+                value,
+            }))
+        })?
+        .context("Already at the default")
     }
-    pub fn edit_target(&self) -> Option<(Id, u64, usize)> {
-        Some((self.owner?, self.revision?, self.layer))
+    pub fn edit_target(&self) -> Option<EditTarget> {
+        Some((self.owner?, self.revision?, self.layer, self.generation))
     }
     pub fn get(&self, index: usize) -> Option<&Value> {
         self.values.get(index)
@@ -407,18 +415,22 @@ impl Inspector {
     }
 
     pub fn change(&self, scene: &Scene, index: usize, text: &str) -> Result<Option<Change>> {
-        let id = self.owner.context("Select an entity")?;
-        ensure!(
-            self.revision == Some(scene.inspection_revision())
-                && self.layer == scene.stack().target(),
-            "Scene changed during edit"
-        );
-        let record =
-            &scene.stage().entities()[scene.row_of(id).context("Selection was removed")?];
-        let prop = self.get(index).context("Select a field")?;
-        if text == prop.text {
+        self.across(scene, index, |id, prop, was, _| {
+            Self::write_value(scene, id, prop, was, text)
+        })
+    }
+    fn write_value(
+        scene: &Scene,
+        id: Id,
+        prop: &Value,
+        was: &str,
+        text: &str,
+    ) -> Result<Option<Change>> {
+        if text == was {
             return Ok(None);
         }
+        let record =
+            &scene.stage().entities()[scene.row_of(id).context("Selection was removed")?];
         let target = Target::Entity(record.id.clone());
         let set = |kind: &str, key: &str, value| Change::Set {
             target: target.clone(),
@@ -506,7 +518,7 @@ impl Inspector {
                 {
                     change
                 } else {
-                    let v = if prop.text.starts_with('"') && !value.starts_with('"') {
+                    let v = if was.starts_with('"') && !value.starts_with('"') {
                         raw_of(&text)?
                     } else {
                         raw(value)?
@@ -549,7 +561,7 @@ fn value(
             BASE
         },
     );
-    if v.overridden {
+    if v.any_override() {
         ui.box_at(x + 2., y + 24., w - 4., 1., GOLD);
     }
     if focus || editing {
@@ -580,6 +592,29 @@ fn value(
     if editing {
         ui.editor_text(x + pad, y + 12., w - pad - 4., state, 15.);
     } else {
+        if v.mixed()
+            && !state
+                .scrub
+                .as_ref()
+                .is_some_and(|s| s.value(index).is_some())
+        {
+            ui.label(
+                x + pad,
+                y + 12.,
+                w - pad - 4.,
+                Mono,
+                14.,
+                if prefix.is_some() {
+                    "--"
+                } else if v.flag().is_some() {
+                    "[-] mixed"
+                } else {
+                    "<mixed>"
+                },
+                GOLD,
+            );
+            return;
+        }
         if v.is_patrol() {
             ui.label(
                 x + pad,
@@ -711,11 +746,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     ui.bar(focus);
     ui.box_at(0., 0., 1., ui.h, EDGE);
     let frame = state.editing(Prompt::Fields) || !inspection.query.is_empty();
-    let caption = if count > 1 {
-        format!("active / {count}")
-    } else {
-        "inspector".to_owned()
-    };
+    let caption = "inspector";
     if frame {
         ui.label(
             12.,
@@ -741,7 +772,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
         } else {
             w - 72.
         };
-        ui.pane(focus, "^3", Icon::Tune, &caption, start - 4.);
+        ui.pane(focus, "^3", Icon::Tune, caption, start - 4.);
         if w >= 286. {
             ui.search(
                 start,
@@ -780,101 +811,117 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     } else {
         &rec.name
     };
-    let icon = if rec.from.is_some() {
-        Icon::Layers
+    let shared = inspection.shared();
+    if count > 1 {
+        shared::header(ui, inspection, count, name);
     } else {
-        icons::entity(rec)
-    };
-    ui.icon(icon, 30., 74., 24., ACCENT);
-    ui.label(55., 64., w - 110., Bold, 18., name, WHITE);
-    let source = if state.inspector.linked {
-        let outer = stage
-            .template_member(row)
-            .and_then(|m| stage.entity(&m.instance.0))
-            .unwrap_or(rec);
-        let name = outer.from.as_deref().unwrap_or("prefab");
-        if w >= 306. && !state.inspector.overrides {
-            format!("overrides / {name}")
+        let icon = if rec.from.is_some() {
+            Icon::Layers
         } else {
-            "overrides".into()
+            icons::entity(rec)
+        };
+        ui.icon(icon, 30., 74., 24., ACCENT);
+        ui.label(55., 64., w - 110., Bold, 18., name, WHITE);
+        let source = if state.inspector.linked {
+            let outer = stage
+                .template_member(row)
+                .and_then(|m| stage.entity(&m.instance.0))
+                .unwrap_or(rec);
+            let name = outer.from.as_deref().unwrap_or("prefab");
+            if w >= 306. && !state.inspector.overrides {
+                format!("overrides / {name}")
+            } else {
+                "overrides".into()
+            }
+        } else {
+            stage
+                .defined_in(row)
+                .0
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let (x, color) = if state.inspector.linked {
+            let limit = if state.inspector.overrides {
+                w - 180.
+            } else {
+                w - 108.
+            };
+            let hot = ui.target(
+                51.,
+                76.,
+                limit,
+                22.,
+                Action::Prefab(super::prefab::Control::Open),
+            );
+            let color = if hot {
+                WHITE
+            } else if state.prefab().is_some() {
+                ACCENT
+            } else {
+                BLUE
+            };
+            ui.icon(Icon::Link, 62., 87., 15., color);
+            (76., color)
+        } else {
+            (55., MUTED)
+        };
+        if state.inspector.overrides {
+            let hot = ui.target(w - 124., 77., 74., 21., Action::Revert);
+            ui.label(
+                w - 121.,
+                87.,
+                70.,
+                Mono,
+                13.,
+                ":revert",
+                if hot { WHITE } else { GOLD },
+            );
+            let room = w - 129. - x;
+            let short = if ui.width(Mono, 13., &source) > room {
+                source
+                    .strip_suffix(".layer.ron")
+                    .or_else(|| source.strip_suffix(".scene.ron"))
+                    .unwrap_or(&source)
+            } else {
+                &source
+            };
+            ui.label(x, 87., room, Mono, 13., short, color);
+        } else {
+            ui.label(x, 87., w - 53. - x, Mono, 13., &source, color);
         }
-    } else {
-        stage
-            .defined_in(row)
-            .0
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    };
-    let (x, color) = if state.inspector.linked {
-        let limit = if state.inspector.overrides {
-            w - 180.
-        } else {
-            w - 108.
-        };
-        let hot = ui.target(
-            51.,
-            76.,
-            limit,
-            22.,
-            Action::Prefab(super::prefab::Control::Open),
-        );
-        let color = if hot {
-            WHITE
-        } else if state.prefab().is_some() {
-            ACCENT
-        } else {
-            BLUE
-        };
-        ui.icon(Icon::Link, 62., 87., 15., color);
-        (76., color)
-    } else {
-        (55., MUTED)
-    };
-    if state.inspector.overrides {
-        let hot = ui.target(w - 124., 77., 74., 21., Action::Revert);
+        let enabled = !rec.off;
+        let hot = ui.target(w - 48., 55., 38., 40., Action::Enabled);
         ui.label(
-            w - 121.,
-            87.,
-            70.,
-            Mono,
-            13.,
-            ":revert",
-            if hot { WHITE } else { GOLD },
+            w - 40.,
+            74.,
+            36.,
+            Bold,
+            16.,
+            if enabled { "[x]" } else { "[ ]" },
+            if hot {
+                WHITE
+            } else if enabled {
+                ACCENT
+            } else {
+                DIM
+            },
         );
-        let room = w - 129. - x;
-        let short = if ui.width(Mono, 13., &source) > room {
-            source
-                .strip_suffix(".layer.ron")
-                .or_else(|| source.strip_suffix(".scene.ron"))
-                .unwrap_or(&source)
-        } else {
-            &source
-        };
-        ui.label(x, 87., room, Mono, 13., short, color);
-    } else {
-        ui.label(x, 87., w - 53. - x, Mono, 13., &source, color);
     }
-    let enabled = !rec.off;
-    let hot = ui.target(w - 48., 55., 38., 40., Action::Enabled);
-    ui.label(
-        w - 40.,
-        74.,
-        36.,
-        Bold,
-        16.,
-        if enabled { "[x]" } else { "[ ]" },
-        if hot {
-            WHITE
-        } else if enabled {
-            ACCENT
-        } else {
-            DIM
-        },
-    );
     ui.box_at(15., 112., w - 30., 1., EDGE);
-    if inspection.rows.is_empty() && !inspection.query.is_empty() {
+    if inspection.rows.is_empty() && shared && inspection.query.is_empty() {
+        ui.center(8., TOP + 18., w - 16., Mono, 15., "No shared fields", MUTED);
+        ui.center(
+            8.,
+            TOP + 42.,
+            w - 16.,
+            Mono,
+            14.,
+            "A  Edit active entity",
+            DIM,
+        );
+    } else if inspection.rows.is_empty() && !inspection.query.is_empty() {
         ui.center(
             8.,
             TOP + 17.,
@@ -936,7 +983,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
                 ui.label(38., y + 13., w - 104., Bold, 16., kind, BLUE);
                 if kind == "Transform" {
                     ui.label(w - 64., y + 13., 50., Mono, 13., "local", MUTED);
-                } else if kind == "View" {
+                } else if kind == "View" && !shared {
                     let hot = ui.target(
                         w - 112.,
                         y,
@@ -962,7 +1009,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
                         MUTED,
                     );
                 }
-                if kind != "Transform" {
+                if kind != "Transform" && !shared {
                     ui.small_button(
                         w - 19.,
                         y + 13.,
@@ -1022,16 +1069,29 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     ui.box_at(0., ui.h - 55., w, 55., RAIL);
     ui.box_at(15., ui.h - 55., w - 30., 1., EDGE);
     let y = ui.h - 28.;
-    let hot = ui.target(15., y - 15., w - 108., 30., Action::AddPart);
-    ui.box_at(
-        15.,
-        y - 15.,
-        w - 108.,
-        30.,
-        if hot { ACTIVE } else { HOVER },
-    );
-    ui.icon(Icon::Add, 32., y, 15., ACCENT);
-    ui.label(47., y, w - 144., Mono, 16., "add component", TEXT);
+    if shared {
+        let hot = ui.target(15., y - 15., w - 108., 30., Action::EditShared);
+        ui.box_at(
+            15.,
+            y - 15.,
+            w - 108.,
+            30.,
+            if hot { ACTIVE } else { HOVER },
+        );
+        ui.icon(Icon::Tune, 32., y, 15., ACCENT);
+        ui.label(47., y, w - 144., Mono, 15., "active only  A", TEXT);
+    } else {
+        let hot = ui.target(15., y - 15., w - 108., 30., Action::AddPart);
+        ui.box_at(
+            15.,
+            y - 15.,
+            w - 108.,
+            30.,
+            if hot { ACTIVE } else { HOVER },
+        );
+        ui.icon(Icon::Add, 32., y, 15., ACCENT);
+        ui.label(47., y, w - 144., Mono, 16., "add component", TEXT);
+    }
     ui.small_button(w - 64., y, Icon::Duplicate, Action::Duplicate);
     ui.small_button(w - 27., y, Icon::Trash, Action::Delete);
 }
@@ -1080,12 +1140,17 @@ impl Inspector {
                 Row::Section(k) => {
                     kind = k;
                     section = Some(n);
-                    include[n] = matches(kind);
+                    include[n] = !self.shared() && matches(kind);
                     continue;
                 }
-                Row::Camera(_) => matches(&format!("{kind} camera start")),
-                Row::Single(i) => matches(&format!("{kind} {}", old[*i].label)),
+                Row::Camera(_) => !self.shared() && matches(&format!("{kind} camera start")),
+                Row::Single(i) => {
+                    self.common(&old[*i]) && matches(&format!("{kind} {}", old[*i].label))
+                }
                 Row::Axes(i, label, axes) => {
+                    if !old[*i..*i + axes.len()].iter().all(|v| self.common(v)) {
+                        continue;
+                    }
                     let mut path = format!("{kind} {label}");
                     for v in &old[*i..*i + axes.len()] {
                         path.push(' ');

@@ -119,6 +119,7 @@ enum Action {
     Listen(usize),
     Filter(Filter),
     Toggle(usize),
+    EditShared,
     Enabled,
     Camera(cameras::Command),
     AddPart,
@@ -149,6 +150,7 @@ struct Input {
     line: EditLine,
     original: String,
     target: Option<(Id, u64, usize)>,
+    field_target: Option<inspector::EditTarget>,
     generation: Option<u64>,
 }
 
@@ -277,7 +279,8 @@ impl State {
     fn editing(&self, p: Prompt) -> bool {
         self.input.as_ref().is_some_and(|i| i.prompt == p)
     }
-    fn update(&mut self, scene: &Scene, selected: Option<Id>) {
+    fn update(&mut self, scene: &Scene, selected: Option<Id>, selection: &[Id]) {
+        self.inspector.check_scope(selection);
         if self.preview.is_some_and(|id| {
             Some(id) != selected
                 || !scene.row_of(id).is_some_and(|i| {
@@ -697,7 +700,7 @@ impl Editor {
             regions |= 1 << 4;
         }
         if state.dirty || self.studio.stamp != Some(stamp) {
-            state.update(scene, selected);
+            state.update(scene, selected, self.group.ids());
             regions = u8::MAX;
         }
         if regions != 0 {

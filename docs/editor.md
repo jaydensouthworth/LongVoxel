@@ -24,7 +24,7 @@ Pasting multiple lines inserts spaces at line breaks and waits for Enter.
 | Documents | **Ctrl+N** new, **Ctrl+O** open, **Ctrl+S** save, **Ctrl+Shift+S** copy. `:reload` reloads from disk. A prompt protects unsaved edits. `:wq` saves and quits. `:q!` discards changes. |
 | Viewport | Hold right mouse to fly with **WASD** and **E/Q**, **Shift** fast, **Ctrl** slow. Middle mouse pans, **Shift** + middle orbits, scroll zooms towards the pointer. **F** frames the selection. |
 | Place and edit | Select an asset and click a surface. **I** imports a file and **R** reimports the selected asset. In the scene **W E R** select move, rotate or uniform scale. **Ctrl** snaps a drag. **Esc** cancels. In the viewport arrow keys and **Page Up/Down** move by one voxel, **Shift** by one metre. |
-| Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. The inspector edits the active row. |
+| Components | **n** new root, **N** new child. **Ctrl+3** then **j k** to a field and **i** to edit. Click a field for direct input. `:add Light`, `:rename Entrance`, `:remove Light`. **Shift+A** switches between the active entity and the fields shared by a selection. |
 | Test | **F5** Play or Stop, **F6** Pause or Resume, **F7** one step while paused. Click the game to capture mouse and keyboard input, **Esc** to release. The status line shows who has control. Stop restores the edit camera and authored simulation. The preview trace selector is independent of the game's graphics settings. |
 | [Live unit orders](formations.md#ordering-units-during-play) | During Play, click **orders** or use **F4**. Drag to select, Shift to add, right-click to rally, **H** to hold and **P** to return to patrol. The dock shows companies and selected counts. **Esc** leaves the pointer free. |
 | [Console and profiler](#console-and-profiler) | **Ctrl+5** console, **Ctrl+6** profiler. Use **Space** to hold or resume and **Esc** to close. In Play release the pointer first. |
@@ -89,6 +89,16 @@ flights](../tools/measure/formation-flight.md#live-orders-on-the-ridge)
 for comparable game numbers.
 
 ## Inspector controls
+
+For multiple selections, start with the active row or choose **shared**
+with **Shift+A**. For example, try `:select first, second, third` in
+`waystation`, then **Ctrl+3** and **Shift+A**. Only fields present on
+every member appear. Different values show a dash or a mixed indicator.
+Focus a number to see its range. **Left/Right** or dragging offsets
+each value from its own starting point. Typing with **i** sets one
+absolute value for all members. One undo restores the whole operation.
+Reset reverts each member's override or applies its own component
+default. Changing the selection returns the inspector to the active row.
 
 Press **Ctrl+3**, then **/** or **Ctrl+F** to filter properties by
 component and field. For a camera, type `flight ground` to find

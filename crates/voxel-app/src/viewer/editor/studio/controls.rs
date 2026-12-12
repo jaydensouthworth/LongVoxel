@@ -8,7 +8,7 @@ use super::{
     Action, Editor, Focus, Layout, Prompt, Request,
 };
 use anyhow::{ensure, Context, Result};
-use voxel_scene::{FieldHint as Hint, Id, Scene};
+use voxel_scene::{FieldHint as Hint, Scene};
 use winit::keyboard::{KeyCode, ModifiersState as Mods};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub(super) enum Control {
     Type(usize),
 }
 
-type Target = (Id, u64, usize);
+type Target = super::inspector::EditTarget;
 
 impl Value {
     pub fn flag(&self) -> Option<bool> {
@@ -68,6 +68,9 @@ impl Value {
         }
     }
     pub fn nudge(&self, amount: i64) -> Result<String> {
+        self.nudge_from(&self.text, amount)
+    }
+    pub(super) fn nudge_from(&self, base: &str, amount: i64) -> Result<String> {
         let Some(Hint::Number { step, min, max, .. }) = self.hint else {
             anyhow::bail!("Not a numeric field")
         };
@@ -75,10 +78,10 @@ impl Value {
             step.is_finite() && step > 0. && min <= max,
             "Invalid field interval"
         );
-        let old = self.text.parse::<f64>().context("Not a number")?;
+        let old = base.parse::<f64>().context("Not a number")?;
         ensure!(old.is_finite(), "Invalid number");
         if amount == 0 {
-            return Ok(self.text.clone());
+            return Ok(base.to_owned());
         }
         let v = step.mul_add(amount as f64, old).clamp(min, max);
         ensure!(v.is_finite(), "Outside numeric range");
@@ -102,15 +105,15 @@ pub(super) struct Scrub {
     owner: Target,
     start: f64,
     pub text: Option<String>,
+    amount: i64,
 }
 
 impl Scrub {
     pub fn motion(&mut self, x: f64, scale: f64, ins: &Inspector) {
         let distance = (x - self.start) / scale;
         if distance.abs() >= 3. || self.text.is_some() {
-            self.text = ins
-                .get(self.index)
-                .and_then(|v| v.nudge((distance / 4.).round() as i64).ok());
+            self.amount = (distance / 4.).round() as i64;
+            self.text = ins.get(self.index).and_then(|v| v.nudge(self.amount).ok());
         }
     }
     pub fn value(&self, index: usize) -> Option<&str> {
@@ -590,6 +593,13 @@ impl Editor {
             Ok(false)
         }
     }
+    fn adjust_property(&mut self, scene: &mut Scene, index: usize, amount: i64) -> Result<bool> {
+        if let Some(change) = self.studio.state.inspector.adjust(scene, index, amount)? {
+            self.apply_edit(scene, change)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
     pub(super) fn release_scrub(&mut self, scene: &mut Scene) -> Result<bool> {
         let scrub = self
             .studio
@@ -598,8 +608,13 @@ impl Editor {
             .take()
             .context("No active field drag")?;
         self.studio.state.dirty = true;
-        if let Some(text) = scrub.text {
-            self.commit_property(scene, scrub.index, scrub.owner, &text)
+        if scrub.text.is_some() {
+            ensure!(
+                self.studio.state.inspector.edit_target() == Some(scrub.owner)
+                    && self.selected_id() == Some(scrub.owner.0),
+                "Selection changed during field drag"
+            );
+            self.adjust_property(scene, scrub.index, scrub.amount)
         } else {
             ensure!(
                 self.studio.state.inspector.edit_target() == Some(scrub.owner),
@@ -641,8 +656,9 @@ impl Editor {
                         return Ok(Request::Changed);
                     }
                     Adjust(_, amount) => {
-                        let text = v.nudge(amount as i64)?;
-                        return self.commit_property(scene, i, owner, &text).map(Into::into);
+                        return self
+                            .adjust_property(scene, i, amount as i64)
+                            .map(Into::into);
                     }
                     Drag(_) => {
                         s.scrub = Some(Scrub {
@@ -650,12 +666,14 @@ impl Editor {
                             owner,
                             start: self.cursor.context("Missing cursor")?[0],
                             text: None,
+                            amount: 0,
                         });
                     }
                     _ => {
                         if let Some(b) = v.flag() {
+                            let next = v.mixed() || !b;
                             return self
-                                .commit_property(scene, i, owner, &(!b).to_string())
+                                .commit_property(scene, i, owner, &next.to_string())
                                 .map(Into::into);
                         }
                         s.control = Some(Panel::new(

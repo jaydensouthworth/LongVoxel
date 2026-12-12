@@ -24,6 +24,9 @@ impl Group {
     pub fn len(&self) -> usize {
         self.ids.len()
     }
+    pub fn ids(&self) -> &[Id] {
+        &self.ids
+    }
     pub fn multiple(&self) -> bool {
         !self.ids.is_empty()
     }

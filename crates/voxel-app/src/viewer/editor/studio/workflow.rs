@@ -836,7 +836,7 @@ fn create_tint_emit_cancel_rebuild_paint_copy_and_recover_a_material() -> Result
     enter(&mut e, &mut s, "2.5")?;
     send(&mut e, &mut s, Enter, None, Mods::CONTROL)?;
     assert!(!e.rebuilding());
-    e.studio.state.update(&s, None);
+    e.studio.state.update(&s, None, &[]);
     assert_eq!(
         e.studio.state.gallery.get(),
         Some(&(Filter::Materials, name.into()))
@@ -1328,9 +1328,9 @@ fn dragging_from_assets_is_one_transaction_with_custom_orientation_and_repeat() 
     Ok(())
 }
 
-fn actor_dock(name: &str, actor: &str) -> Result<(Editor, Scene, Camera)> {
+fn scene_dock(name: &str) -> Result<(Editor, Scene, Camera)> {
     let project = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
-    let mut scene = Scene::read(
+    let scene = Scene::read(
         &project.scene(name),
         &Registry::core(),
         &Overrides::default(),
@@ -1353,6 +1353,12 @@ fn actor_dock(name: &str, actor: &str) -> Result<(Editor, Scene, Camera)> {
         pitch: start.pitch_deg.to_radians(),
         fov_y: start.fov_deg.to_radians(),
     };
+    e.paint_docks(&scene, &cam);
+    Ok((e, scene, cam))
+}
+
+fn actor_dock(name: &str, actor: &str) -> Result<(Editor, Scene, Camera)> {
+    let (mut e, mut scene, cam) = scene_dock(name)?;
     ex(&mut e, &mut scene, &format!("select {actor}"))?;
     keys(&mut e, &mut scene, &[F8])?;
     assert!(e.studio.state.timeline.is_some());
@@ -2253,7 +2259,7 @@ fn override_dock_follows_members_and_one_undo_covers_each_prefab_operation() -> 
     let copy = open()?;
     assert_eq!(copy.stage().entities(), s.stage().entities());
     ex(&mut e, &mut s, "select sun")?;
-    e.studio.state.update(&s, e.selected_id());
+    e.studio.state.update(&s, e.selected_id(), e.group.ids());
     assert!(e.studio.state.detail.is_none());
     assert!(s.id("third/lamp/glass").is_some());
     std::fs::remove_dir_all(dir)?;
@@ -2519,5 +2525,92 @@ fn inspector_search_looks_inside_folds_and_addresses_the_matching_axis() -> Resu
     assert_eq!(ins.get(ins.cursor).unwrap().label, "size.Z");
     send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
     assert_eq!(s.typed::<Formation>(id).unwrap().size, [4, 4]);
+    Ok(())
+}
+
+#[test]
+fn shared_inspector_offsets_each_pose_and_sets_absolute_values_in_one_undo() -> Result<()> {
+    let (mut e, mut s, cam) = scene_dock("waystation")?;
+    let ids = ["first", "second", "third"].map(|name| s.id(name).unwrap());
+    let poses = |s: &Scene| ids.map(|id| s.typed::<Transform>(id).unwrap().clone());
+    let original = poses(&s);
+    e.select_ids(&s, None, ids.to_vec())?;
+    send(&mut e, &mut s, Digit3, None, Mods::CONTROL)?;
+    assert!(!e.studio.state.inspector.shared());
+    send(&mut e, &mut s, KeyA, None, Mods::SHIFT)?;
+    e.paint_docks(&s, &cam);
+    let ins = &e.studio.state.inspector;
+    assert!(ins.shared());
+    assert_eq!(ins.get(0).unwrap().range(), Some([26., 38.125]));
+    assert!(ins.get(3).unwrap().mixed());
+    assert!(!ins.get(6).unwrap().mixed());
+    assert!(ins.get(7).is_none());
+    keys(&mut e, &mut s, &[ArrowRight, KeyJ, KeyI])?;
+    enter(&mut e, &mut s, "9.25")?;
+    for (after, before) in poses(&s).iter().zip(&original) {
+        assert_eq!(after.at, [before.at[0] + 0.0625, 9.25, before.at[2]]);
+        assert_eq!(after.rot, before.rot);
+    }
+    assert_eq!(e.history_depth(), (2, 0));
+    send(&mut e, &mut s, KeyZ, None, Mods::CONTROL)?;
+    for (after, before) in poses(&s).iter().zip(&original) {
+        assert_eq!(after.at, [before.at[0] + 0.0625, 8., before.at[2]]);
+    }
+    send(&mut e, &mut s, KeyY, None, Mods::CONTROL)?;
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "scale")?;
+    keys(&mut e, &mut s, &[KeyI])?;
+    assert!(enter(&mut e, &mut s, "0").is_err());
+    assert!(e.studio.state.input.is_some());
+    assert_eq!(e.history_depth(), (2, 0));
+    for t in poses(&s) {
+        assert_eq!(t.at[1], 9.25);
+        assert_eq!(t.scale, 1.);
+    }
+    keys(&mut e, &mut s, &[Escape, Escape])?;
+    e.select_ids(&s, None, ids[1..].to_vec())?;
+    e.paint_docks(&s, &cam);
+    assert!(
+        !e.studio.state.inspector.shared(),
+        "a different group with the same active entity must opt in again"
+    );
+    Ok(())
+}
+
+#[test]
+fn shared_fields_intersect_types_and_keep_individual_override_history() -> Result<()> {
+    use voxel_scene::effects::Light;
+    let (mut e, mut s, cam) = scene_dock("waystation")?;
+    let mixed = ["first", "view"].map(|name| s.id(name).unwrap());
+    e.select_ids(&s, None, mixed.to_vec())?;
+    send(&mut e, &mut s, Digit3, None, Mods::CONTROL)?;
+    send(&mut e, &mut s, KeyA, None, Mods::SHIFT)?;
+    e.paint_docks(&s, &cam);
+    let ins = &e.studio.state.inspector;
+    assert_eq!(ins.get(6).unwrap().label, "Scale");
+    assert!(ins.get(7).is_none(), "View fields must be excluded");
+    let ids = ["first", "second", "third"].map(|name| s.id(&format!("{name}/lamp/light")).unwrap());
+    let lamps = |s: &Scene| ids.map(|id| s.typed::<Light>(id).unwrap().clone());
+    let before = lamps(&s);
+    e.select_ids(&s, None, ids.to_vec())?;
+    e.paint_docks(&s, &cam);
+    send(&mut e, &mut s, Digit3, None, Mods::CONTROL)?;
+    send(&mut e, &mut s, KeyA, None, Mods::SHIFT)?;
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "light intensity")?;
+    e.paint_docks(&s, &cam);
+    assert_eq!(
+        e.studio.state.inspector.get(0).unwrap().range(),
+        Some([13., 17.])
+    );
+    keys(&mut e, &mut s, &[KeyI])?;
+    enter(&mut e, &mut s, "23")?;
+    assert_eq!(lamps(&s).map(|x| x.intensity), [23.; 3]);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(lamps(&s), before);
+    keys(&mut e, &mut s, &[Backspace])?;
+    assert_eq!(lamps(&s).map(|x| x.intensity), [13., 1., 1.]);
+    keys(&mut e, &mut s, &[KeyU])?;
+    assert_eq!(lamps(&s), before);
     Ok(())
 }

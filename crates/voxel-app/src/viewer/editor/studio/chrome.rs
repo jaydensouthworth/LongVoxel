@@ -533,6 +533,24 @@ pub(super) fn status(
         Some("j k  move   h l  adjust   i  edit   ^Enter  apply   ^B  paint   Esc  cancel".into())
     } else if state.world.is_some() && state.focus == Focus::Inspector && state.input.is_none() {
         state.world.as_ref().and_then(|p| p.hint())
+    } else if state.focus == Focus::Inspector && state.input.is_none() && state.inspector.shared() {
+        state.inspector.get(state.inspector.cursor).map(|v| {
+            let shown = match v.range() {
+                Some([lo, hi]) => format!("{lo}..{hi}"),
+                None if v.mixed() => "mixed".to_string(),
+                _ => v.text.clone(),
+            };
+            let adjust = if v.text.parse::<f64>().is_ok() {
+                "< >  Offset    "
+            } else {
+                ""
+            };
+            format!(
+                "{} = {shown}    {adjust}i  Set all {}    A  Active only",
+                v.label,
+                group.len()
+            )
+        })
     } else if state.focus == Focus::Inspector && state.input.is_none() {
         state
             .inspector
