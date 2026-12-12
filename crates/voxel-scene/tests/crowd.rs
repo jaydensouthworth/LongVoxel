@@ -743,3 +743,170 @@ fn rally_slots_divert_around_voxel_walls_and_return_to_patrol() -> Result<()> {
     assert!(ids.iter().all(|&id| c.unit(id).unwrap().on_patrol()));
     Ok(())
 }
+
+#[test]
+fn roaming_keeps_patrol_spawns_and_opens_space_for_long_orders() -> Result<()> {
+    use voxel_scene::crowd::{Destination, PathSearch};
+    let template = SOURCE.replace("(32, 64)", "(1, 1)").replacen(
+        "rig: \"worker\"",
+        "grounded: true, roam_m: EXTRA, rig: \"worker\"",
+        1,
+    );
+    let plan = |padding: &str| -> Result<_> {
+        let stage = scene(&template.replace("EXTRA", padding))?;
+        let mut crowd = stage.crowd()?;
+        assert_eq!(crowd.mark_formation(stage.id("lake.1"), false), 1);
+        let stats = crowd.walk_stats();
+        let (id, spawn) = crowd
+            .world()
+            .read::<Unit>()
+            .iter()
+            .find(|(_, u)| u.selected())
+            .map(|(_, u)| (u.id(), u.position()))
+            .unwrap();
+        let dest = spawn + 57. * DVec3::Z;
+        let job = crowd
+            .plan_selected(Destination::Rally(dest))?
+            .planner()
+            .next_batch(1)
+            .unwrap();
+        let report = crowd.apply_orders(job, &mut PathSearch::default());
+        Ok((crowd, id, stats.cells, spawn, dest, report))
+    };
+    let (_, _, before, start, _, rejected) = plan("0")?;
+    assert_eq!(rejected.unreachable, 1);
+    let (mut wide, id, cells, spawn, dest, ok) = plan("56")?;
+    assert!(cells > before);
+    assert_eq!(spawn, start);
+    assert_eq!(ok.accepted, 1);
+    assert_eq!(wide.unit(id).unwrap().goal(), dest);
+    for _ in 0..150 {
+        wide.step(DT)?;
+    }
+    assert!(wide.unit(id).unwrap().position().z > spawn.z + 2.);
+    assert!(plan("-1").is_err());
+    assert!(plan("4096").is_err());
+    Ok(())
+}
+
+#[test]
+fn opposite_orders_pass_without_changing_places_in_the_roster() -> Result<()> {
+    use voxel_scene::crowd::{Destination, PathSearch};
+    let source = SOURCE
+        .replacen("(32, 64)", "(2, 1)", 1)
+        .replace("(32, 64)", "(1, 1)")
+        .replacen("rig: \"worker\"", "grounded: true, rig: \"worker\"", 1);
+    let mut play = scene(&source)?.crowd()?;
+    let pair: Vec<_> = play
+        .world()
+        .read::<Unit>()
+        .iter()
+        .filter(|(_, u)| play.walk_map(u.id()).is_some())
+        .map(|(_, u)| (u.id(), u.slot(), u.position()))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    let mut search = PathSearch::default();
+    for i in 0..2 {
+        play.mark_units(&[pair[i].0], false);
+        let mut job = play
+            .plan_selected(Destination::Rally(pair[1 - i].2))?
+            .planner();
+        let report = play.apply_orders(job.next_batch(1).unwrap(), &mut search);
+        assert_eq!(report.accepted, 1);
+        assert_eq!(report.relocated, 0);
+    }
+    for _ in 0..480 {
+        play.step(DT)?;
+        let a = play.unit(pair[0].0).unwrap().position();
+        let b = play.unit(pair[1].0).unwrap().position();
+        assert!(a.distance(b) > 0.40, "{a} and {b}");
+    }
+    for i in 0..2 {
+        let u = play.unit(pair[i].0).unwrap();
+        assert_eq!(u.slot(), pair[i].1);
+        assert_eq!(u.position(), pair[1 - i].2);
+    }
+    let mut frame = voxel_scene::crowd::Snapshot::default();
+    frame.capture(&play);
+    assert_eq!(
+        frame.arrivals(),
+        voxel_scene::crowd::Arrivals {
+            assigned: 1,
+            arrived: 1
+        }
+    );
+    // A later player Halt pins even an earlier rally member.
+    let (fixed, _, _) = pair[1];
+    let at = play.unit(fixed).unwrap().position();
+    assert_eq!(play.halt_selected(), 1);
+    frame.capture(&play);
+    assert_eq!(frame.arrivals(), Default::default());
+    play.unit_mut(pair[0].0).unwrap().move_to(at)?;
+    for _ in 0..200 {
+        play.step(DT)?;
+        assert_eq!(play.unit(fixed).unwrap().position(), at);
+    }
+    Ok(())
+}
+
+#[test]
+fn reservations_and_detours_are_independent_of_workers_and_batch_boundaries() -> Result<()> {
+    use voxel_scene::crowd::{Destination, OrderReport, PathSearch};
+    let body = SOURCE.replace("(32, 64)", "(8, 8)").replacen(
+        "rig: \"worker\"",
+        "grounded: true, rig: \"worker\"",
+        1,
+    );
+    let s = scene(&body)?;
+    s.voxels()?.edit(|l| {
+        l.fill(
+            voxel_engine::edit::Shape::Box {
+                lo: [404 * 16, 128, 371 * 16],
+                hi: [405 * 16 - 1, 172, 377 * 16 - 1],
+            },
+            1,
+        )
+    });
+    let mut a = s.crowd()?;
+    let mut b = s.crowd()?;
+    let id = s.id("lake.1");
+    assert_eq!(a.mark_formation(id, false), 64);
+    assert_eq!(b.mark_formation(id, false), 64);
+    let move_to = Destination::Rally(DVec3::new(410., 0., 374.));
+    let mut one = a.plan_selected(move_to)?.planner();
+    let mut many = b.plan_selected(move_to)?.planner();
+    let mut workspaces = [
+        PathSearch::default(),
+        PathSearch::default(),
+        PathSearch::default(),
+    ];
+    let mut glue = PathSearch::default();
+    let mut ra = OrderReport::default();
+    let mut rb = OrderReport::default();
+    while let Some(batch) = one.next_batch(7) {
+        ra += a.apply_orders(batch, &mut glue);
+    }
+    while let Some(batch) = many.next_batch_with(24, &mut workspaces) {
+        rb += b.apply_orders(batch, &mut glue);
+    }
+    assert_eq!(ra, rb);
+    assert_eq!(ra.accepted, 64);
+    assert!(ra.diverted > 0);
+    for i in 0..750 {
+        if i % 15 == 0 {
+            for (_, u) in a
+                .world()
+                .read::<Unit>()
+                .iter()
+                .filter(|(_, u)| u.selected())
+            {
+                let other = b.unit(u.id()).unwrap();
+                assert_eq!(u.goal(), other.goal());
+                assert_eq!(u.position(), other.position());
+            }
+        }
+        a.step(DT)?;
+        b.step(DT)?;
+    }
+    Ok(())
+}

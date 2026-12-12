@@ -319,3 +319,65 @@ never fell further behind. Wide and Slope each ran 99% quarter and
 2,137 detailed walkers and submitted 6,878 to 46,676. Rate choices
 differ from the preceding runs, so the change in FPS cannot be
 attributed to the batch limit alone.
+
+## Rally through the forest
+
+The 65,536 walkers in `ridgeline64` have 112 m of additional navigation
+coverage on every side. A right click at (884, 445) in a 1760×1050
+editor, from the spawn view with the profiler dock open, reached ground
+at (45114.5554, 1731.9375, 11730.5194) m. Before expanding the map,
+5,391 unit destinations fell outside its usable area. Early arrivals
+could also stop late arrivals permanently. The roster and the game
+overlay count actual arrivals separately from completed route requests.
+
+Run the two checks with `cargo test -p voxel-app --test forest -- forest_camp_rally --ignored --nocapture`
+and `cargo test -p voxel-app --test forest -- forest_double --ignored --nocapture`.
+These are simulation checks. The second also fills the render inputs.
+The timings below use 60 Hz simulation steps.
+
+- The click replay starts at tick 341. It assigns 1,024 routes per tick
+  while the remaining walkers continue their original patrols. All
+  65,536 goals were distinct and reachable. 57,812 needed detours and
+  9,280 moved to neighbouring open slots. No step cut a blocked corner.
+  All 396,886,016 steps stayed supported and under 4 m/s. All 109,744
+  staggered probes of the actual 6.25 cm voxel source passed. All
+  walkers remained within 12.5 cm of their goals for the last four
+  seconds, with 1.21 mm the largest remaining horizontal error.
+- The full 135 s patrol checked 530,841,600 steps and probed every
+  walker against the voxel source. None intersected a solid or lacked
+  support. Every walker moved more than 3 m in the first 10 s, travelled
+  over 30 m and returned within 8 m of its start.
+- Spacing remains soft. Sampling once a second, the worst observed
+  count of pairs closer than 35 cm was nine during the rally and three
+  on patrol. The maximum horizontal lag behind a route guide was about
+  13.3 m on the rally. These are separate from render latency.
+
+The following fullscreen flights use the same path as above. A flight
+lasting longer than 42 s adds one more command, a rally of the entire
+army around a point 26.5 m east and 50.5 m along +Z from the initial
+mean position. The 175 s wide run leaves the order in effect for the
+remainder of the flight, including the time after everyone arrives.
+
+
+| View | Frames | Mean FPS | GPU p99 ms | Wall p99 ms | 1% low FPS | Worst 4s p99 ms | Over 4 ms | Translate ms | Return ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Wide, 175 s | 63,435 | 362.48 | 2.580 | 2.9752 | 336.11 | 3.2421 | 0.452% | 267.0 | 266.5 |
+| Slope, 40 s | 15,143 | 378.54 | 2.681 | 3.0961 | 322.99 | 3.1472 | 0.429% | 266.8 | 268.3 |
+| Lighting, 40 s | 13,850 | 346.20 | 2.906 | 3.3836 | 295.54 | 3.5699 | 0.462% | 267.9 | 282.3 |
+| Full, 40 s | 8,374 | 209.31 | 4.557 | 4.9858 | 200.57 | 5.4543 | 99.964% | 267.4 | 268.4 |
+
+The long rally received 128 routes in 16.9 ms and the last batch in
+767.0 ms. All 65,536 reached their slots on tick 7955, about 87 s
+of travel after the order, with 57,179 detours and 9,263 relocated
+slots. No destination was reported unreachable on any of the four
+flights. The wide view reused poses on 159 frames, at most two ticks
+behind. Lighting reused poses on six frames, up to one tick behind.
+No lag was reported on the other two flights after warmup.
+
+The 1440p output frame rate depends on adaptive primary tracing.
+The wide run used quarter rate for 88.2% of frames and eighth for
+11.8%. Slope used 57.4% quarter, 29.7% eighth and 12.9% sixteenth.
+Lighting used 35% eighth and 65% sixteenth. Full tracing still misses
+the 4 ms goal. All viewers exited successfully. As in the earlier
+tests the private Gamescope process could crash during teardown after
+writing the result.

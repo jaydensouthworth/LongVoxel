@@ -105,6 +105,11 @@ lives only in the current game.
 | **F4** | Return to the previous pointer mode |
 
 The pointer reaches 4,096 metres. The diamond marks the requested centre.
+**Routing** counts requests waiting for a route. **At slots** counts
+selected walkers within 12.5 cm of their assigned position after finishing
+their route. A walker can yield to a neighbour and leave the count briefly.
+In game code, read `Snapshot::arrivals()` after capture for those two slot
+counts. Hold, a return to patrol and deselection remove that walker.
 Grounded ranks need a connected route within their sampled area. Units
 unable to reach the area keep their preceding orders. A rally restores
 the spacing and orientation of the selected authored slots, including the
@@ -126,7 +131,11 @@ and orders are disabled during pause. **F7** steps the existing simulation.
 3. Move the plan to a worker and call `planner()`. Repeatedly call
    `next_batch(128)` until it returns `None`. Send each result back once.
    Smaller batches reduce latency. Stable unit IDs break ties. The
-   requested slots are independent of batch size.
+   requested slots are independent of batch size. For bulk plans,
+   `next_batch_with(128, &mut searches)` uses the calling Rayon pool.
+   Supply one reusable `PathSearch` per partition. The planner reserves
+   slots in stable order before distributing independent searches.
+   An empty slice runs the serial algorithm.
 4. At tick boundaries call `apply_orders` with each batch and a reusable
    `PathSearch`. It connects the route to the walker's new position,
    checks its intent and reports accepted, unreachable and superseded
@@ -137,12 +146,26 @@ A single grounded plan reserves distinct goals on a half-metre grid.
 It prefers a metre of separation, allowing a diagonal step of about
 71 cm in crowded ranks. It accounts for stationary goals from earlier
 orders. Separate concurrent plans can compete for the same open spots.
-Patrol returns target the original spawns. Ground maps only extend a
-short way past the authored tracks. Long expeditions require broader
-navigation coverage. Units without grounding travel straight in 3D.
+Patrol returns target the original spawns. Units without grounding
+travel straight in 3D.
 
-The viewer allows four concurrent plans, alternates searches on one
-worker and takes up to 32 batches per tick. The simulation checks a
+Use the Formation inspector’s `roam_m` to allow travel beyond the
+patrol. The map includes the spawn and the route plus 14 m of clearance
+and this additional margin on **each side** in X and Z. The default is
+zero. The 112 m margin on `ridgeline64` leaves room to move entire
+companies past the outer patrols. It increases sampling work and memory,
+even if the player never issues an order. Each merged map has a limit
+of 4,194,304 half-metre cells. This navigation area is independent of
+the camera's draw distance.
+
+Bulk routes use weighted A* (1.5 times the octile estimate) with a cost
+for squeezing through narrow gaps. Shortcut probes grow exponentially
+along the path and check each accepted segment against the same grid.
+Individual `navigate_to` calls and patrol creation use regular A*.
+
+The viewer allows four concurrent plans. A coordinator alternates
+batches on a background pool of up to four search threads. The simulation
+takes up to 32 batches per tick. It checks a
 2.5 ms application budget between batches so a complex connector can
 defer the rest to the next tick. A replacement or halt
 can drop remaining work for a fully covered selection. For partial
@@ -212,7 +235,13 @@ tries to return each walker to its route. `Unit::position()` gives its feet.
 Ranks compress at a choke point. Walkers falling behind can briefly jog
 to catch up, and some bodies can still overlap. Local corrections reuse
 the first clear corner between pairs of cells. The engine checks every
-corrected step against the ground snapshot. Use
+corrected step against the ground snapshot.
+
+For a group move, the route guide slows down when a queue develops.
+When two walkers arrive from opposite sides, they can step around each
+other and temporarily give up some personal space. Early arrivals can
+step out of the way and return to their reserved goals. **Hold** keeps
+the walker pinned where the order took effect. Use
 `crowd.enable_spacing(false)` before the first step for games that own local
 avoidance. A custom `step_with` resolver sees the proposed move after
 separation and can stop a step or return an alternative position.

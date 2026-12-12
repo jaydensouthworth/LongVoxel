@@ -22,6 +22,7 @@ pub(super) struct Neighbors {
     points: Vec<Point>,
     pairs: Vec<(u32, u32)>,
     index: usize,
+    orders: bool,
     search: super::PathSearch,
     correction: Vec<usize>,
     // A route search is pure for a pair of cells within this map. A foot
@@ -39,6 +40,9 @@ struct Point {
     limit: f32,
     next: u32,
     moving: bool,
+    settling: bool,
+    give: f32,
+    delay: f32,
     edges: u8,
 }
 
@@ -64,7 +68,7 @@ impl Point {
                 && z != 0
                 && step.x != 0.
                 && step.y != 0.
-                && self.edges & (16 << (i32::from(x > 0) + 2 * i32::from(z > 0))) == 0
+                && self.edges & (16 << (2 * i32::from(x > 0) + i32::from(z > 0))) == 0
             {
                 if step.y.abs() > step.x.abs() {
                     step.x = 0.;
@@ -92,6 +96,7 @@ impl Neighbors {
     pub(super) fn clear(&mut self) {
         self.points.clear();
         self.index = 0;
+        self.orders = false;
     }
 
     fn next_turn(&mut self, map: &WalkMap, from: DVec2, to: DVec2) -> Option<DVec2> {
@@ -132,9 +137,13 @@ impl Neighbors {
         let mut limit = f64::from(u.travel / cycles) + dt * 1.5;
         // An individual order may finish while the unit is still
         // displaced. Let it close the gap as its neighbours move on.
+        // Early arrivals in a dense rally can yield their reserved slot
+        // temporarily. A halted unit or a game-supplied stop stays fixed.
+        let settling = u.settling();
+        self.orders |= u.reserved;
         let moving = u.travel > 0. || u.shift != DVec3::ZERO;
         if moving {
-            bias *= (1. - dt as f32).max(0.);
+            bias *= (1. - dt as f32 * if settling { 2. } else { 1. }).max(0.);
             if bias.length_squared() < 1e-6 {
                 bias = Vec2::ZERO;
             }
@@ -149,10 +158,17 @@ impl Neighbors {
                 if lag > 0.5 {
                     limit += (CATCH_UP_MPS * dt - limit).max(0.) * f64::from((lag - 0.5).min(1.));
                 }
-                priority = ((lag - LAG) / PRIORITY_SPAN).clamp(0., 8.);
+                priority = if settling {
+                    ((lag - 0.42) / 1.25).clamp(0., 8.)
+                } else {
+                    ((lag - LAG) / PRIORITY_SPAN).clamp(0., 8.)
+                };
                 // When separated from the route, close directly on the
                 // guide instead of copying its velocity past a corner.
-                let mut step = if lag > LAG {
+                // A patrol can already be rounding its next bend at
+                // walking speed. Cut across toward the guide after two
+                // body widths of drift, before raising contact priority.
+                let mut step = if lag > LAG || (u.on_patrol() && lag > 2. * DISTANCE) {
                     desired - prior
                 } else {
                     desired + bias.as_dvec2() - prior
@@ -170,7 +186,7 @@ impl Neighbors {
             pos: guide + bias,
             return_to: bias,
             priority,
-            yield_factor: if !moving {
+            yield_factor: if !moving && !settling {
                 0.
             } else if priority == 0. {
                 1.
@@ -180,7 +196,10 @@ impl Neighbors {
             prior: (u.previous.xz() - self.origin).as_vec2(),
             limit: limit as f32,
             next: NONE,
-            moving,
+            moving: moving || settling,
+            settling,
+            delay: u.held_up,
+            give: ((u.held_up - 1.) * 0.5).clamp(0., 1.),
             edges: map.cell(u.previous.xz()).map_or(0, |i| map.edges[i]),
         });
     }
@@ -226,6 +245,60 @@ impl Neighbors {
         if seeking {
             return;
         }
+        // Reserved places can exchange sides in a bottleneck. Pure radial
+        // corrections leave two walkers facing one another indefinitely.
+        // Step around the contact once, keeping the side already favoured
+        // by their relative motion. Break exact ties by keeping right.
+        if self.orders {
+            for &(index, peer) in &self.pairs {
+                let (seen, rest) = self.points.split_at_mut(index as usize);
+                let a = &mut rest[0];
+                let b = &mut seen[peer as usize];
+                if !(a.settling || b.settling || a.give > 0. || b.give > 0.) {
+                    continue;
+                }
+                let delta = a.prior - b.prior;
+                let r2 = delta.length_squared();
+                if !(1e-8..0.78 * 0.78).contains(&r2) {
+                    continue;
+                }
+                let va = a.guide + a.return_to - a.prior;
+                let vb = b.guide + b.return_to - b.prior;
+                let approach = -(va - vb).dot(delta);
+                if approach <= 0. {
+                    continue;
+                }
+                let tangent = delta.perp();
+                let side = (va - vb).dot(tangent);
+                // When both are still queued in the last half-metre gap
+                // after four seconds, try a definite side. Turn together and
+                // reverse periodically so a blocked wall cannot pin the pair.
+                let delay = a.delay.max(b.delay);
+                let correction = if a.settling && b.settling && delay > 4. && r2 < 0.49 * 0.49 {
+                    tangent
+                        * (0.75 * a.limit.min(b.limit) / r2.sqrt())
+                            .copysign(if delay as u32 & 2 == 0 { 1. } else { -1. })
+                } else {
+                    if side.abs() >= approach {
+                        continue;
+                    }
+                    tangent
+                        * (0.55 * (approach - side.abs()) / r2).copysign(if side.abs() < 1e-5 {
+                            1.
+                        } else {
+                            side
+                        })
+                };
+                if a.moving {
+                    a.pos += correction;
+                    a.constrain();
+                }
+                if b.moving {
+                    b.pos -= correction;
+                    b.constrain();
+                }
+            }
+        }
         // Correct towards the next clear corner, then solve contacts
         // again. Restoring the route unconditionally here used to send
         // later ranks through walkers waiting behind a tree.
@@ -240,7 +313,8 @@ impl Neighbors {
         // One bin walk found all the nearby pairs. Additional passes
         // cost only the active contacts, with a shrinking radius so
         // residual deep contacts take precedence over personal space.
-        for spacing in [DISTANCE, 0.69, 0.58, 0.53] {
+        let passes = [DISTANCE, 0.69, 0.58, 0.53, 0.46];
+        for &spacing in &passes[..4 + usize::from(self.orders)] {
             for &(index, peer) in &self.pairs {
                 let (seen, rest) = self.points.split_at_mut(index as usize);
                 let point = &mut rest[0];
@@ -266,6 +340,12 @@ impl Neighbors {
         // Let close ranks compress when one member has fallen 5–6 m behind.
         let rush = (4. * point.priority.max(other.priority) - 3.).clamp(0., 1.);
         let distance = (distance - rush * 0.10).max(0.53);
+        // Two goals can be diagonal neighbours (70.7 cm apart).
+        let distance = if point.settling && other.settling {
+            distance.min(0.70 - 0.29 * point.give.max(other.give))
+        } else {
+            distance.min(DISTANCE - 0.21 * point.give.max(other.give))
+        };
         if r2 >= distance * distance {
             return;
         }
@@ -281,7 +361,11 @@ impl Neighbors {
         let b = other.yield_factor;
         let mut share = a / (a + b);
         if distance <= 0.58 && point.moving && other.moving {
-            share = share.clamp(0.18, 0.82);
+            share = if point.give + other.give > 0. && r2 < 0.46 * 0.46 {
+                0.5
+            } else {
+                share.clamp(0.18, 0.82)
+            };
         }
         if point.moving {
             point.pos += share * diff;
@@ -321,7 +405,8 @@ impl Neighbors {
             // corner between 6.5 and 8.5 m of lag. This is soft spacing.
             // The same speed and collision limits still apply.
             if point.priority > 1.125 {
-                let recover = ((point.priority - 1.125) * 2.).min(1.);
+                let recover =
+                    ((point.priority - 1.125) * 2.).min(if u.reserved { 0.48 } else { 1. });
                 next = next.lerp(preferred, f64::from(recover));
             }
         }

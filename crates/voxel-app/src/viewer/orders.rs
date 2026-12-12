@@ -245,6 +245,16 @@ impl Orders {
                 ),
                 amber,
             )
+        } else if status.arrivals.assigned > 0 {
+            let slots = status.arrivals;
+            (
+                format!("At slots   {} / {}", slots.arrived, slots.assigned),
+                if slots.arrived == slots.assigned {
+                    mint
+                } else {
+                    white
+                },
+            )
         } else if status.total > 0 {
             (
                 format!(
@@ -519,7 +529,7 @@ impl App {
                 "--bench-orders needs an active formation and unbound F4"
             );
         }
-        let schedule = [0.6, 1.1, 3., 10., 17., 18., 23., 29.];
+        let schedule = [0.6, 1.1, 3., 10., 17., 18., 23., 29., 42.];
         let Some(&when) = schedule.get(self.bench_order) else {
             return Ok(());
         };
@@ -585,7 +595,23 @@ impl App {
                 orders.send(Input::Key(Command::Company(None, false)));
                 orders.send(Input::Key(Command::Move(Destination::Rejoin)));
             }
-            _ => orders.send(Input::Key(Command::Units(Vec::new(), false))),
+            7 => orders.send(Input::Key(Command::Units(Vec::new(), false))),
+            // Keep short flights comparable. In longer runs send every
+            // company across the woods and leave the order in effect.
+            _ => {
+                let center = f
+                    .units
+                    .world()
+                    .read::<voxel_scene::crowd::Unit>()
+                    .iter()
+                    .map(|(_, u)| u.position())
+                    .sum::<DVec3>()
+                    / f.units.len().max(1) as f64;
+                orders.send(Input::Key(Command::Company(None, false)));
+                orders.send(Input::Key(Command::Move(Destination::Rally(
+                    center + DVec3::new(26.5, 0., 50.5),
+                ))));
+            }
         }
         self.bench_order += 1;
         Ok(())

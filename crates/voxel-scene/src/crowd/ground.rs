@@ -73,7 +73,7 @@ impl Area {
             lo = lo.min(at.xz());
             hi = hi.max(at.xz());
         }
-        let padding = DVec2::splat(14.);
+        let padding = DVec2::splat(14. + group.source.roam_m as f64);
         Self {
             min: group.origin.xz() + rank.min(DVec2::ZERO) + file.min(DVec2::ZERO) + lo - padding,
             max: group.origin.xz() + rank.max(DVec2::ZERO) + file.max(DVec2::ZERO) + hi + padding,

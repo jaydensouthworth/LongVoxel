@@ -45,6 +45,7 @@ impl Scene {
             stride_m: 1.5,
             patrol: Vec::new(),
             grounded: false,
+            roam_m: 0.,
             march: None,
         })
     }

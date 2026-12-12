@@ -27,6 +27,7 @@ pub(crate) enum Command {
 pub(crate) struct Status {
     pub companies: std::sync::Arc<[voxel_scene::crowd::Company]>,
     pub selected: usize,
+    pub arrivals: voxel_scene::crowd::Arrivals,
     pub pending: usize,
     pub last: OrderReport,
     pub total: usize,
@@ -76,6 +77,24 @@ impl Planner {
             .name("unit-routes".into())
             .spawn(move || {
                 voxel_engine::stream::background_priority();
+                // Keep the live pathfinder separate from the world's
+                // generation and planning pools. Pressure on a short
+                // queue should never hold up the movement thread.
+                let lanes =
+                    (std::thread::available_parallelism().map_or(1, usize::from) / 4).clamp(1, 4);
+                let pool = (lanes > 1)
+                    .then(|| {
+                        rayon::ThreadPoolBuilder::new()
+                            .num_threads(lanes)
+                            .thread_name(|i| format!("unit-lane-{i}"))
+                            .start_handler(|_| voxel_engine::stream::background_priority())
+                            .build()
+                            .ok()
+                    })
+                    .flatten();
+                let mut scratch = (0..lanes)
+                    .map(|_| PathSearch::default())
+                    .collect::<Vec<_>>();
                 let mut active = std::collections::VecDeque::new();
                 loop {
                     // Give the newest player input an immediate turn, then
@@ -115,9 +134,13 @@ impl Planner {
                         }
                         continue;
                     }
-                    let orders = plan
-                        .next_batch(CHUNK)
-                        .expect("a queued plan has at least one request");
+                    let orders = match &pool {
+                        Some(pool) if plan.remaining() >= 32 => {
+                            pool.install(|| plan.next_batch_with(CHUNK, &mut scratch))
+                        }
+                        _ => plan.next_batch(CHUNK),
+                    }
+                    .expect("a queued plan has at least one request");
                     if done.send(Delivery::Batch(serial, orders)).is_err() {
                         break;
                     }

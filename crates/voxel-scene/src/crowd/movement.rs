@@ -24,6 +24,8 @@ pub struct Unit {
     selected: bool,
     pub(super) intent: u32,
     rejoining: bool,
+    pub(super) reserved: bool,
+    pub(super) held_up: f32,
     redirected: bool,
 }
 
@@ -53,6 +55,8 @@ impl Unit {
             selected: false,
             intent: 0,
             rejoining: false,
+            reserved: false,
+            held_up: 0.,
             redirected: false,
             target: at + group.patrol(slot).first().copied().unwrap_or_default(),
             waypoint: (!group.patrol(slot).is_empty()).then_some(0),
@@ -116,6 +120,9 @@ impl Unit {
     pub fn set_selected(&mut self, selected: bool) {
         self.selected = selected;
     }
+    pub(super) fn settling(&self) -> bool {
+        self.reserved && self.pending.is_none() && self.at == self.target
+    }
     pub fn on_patrol(&self) -> bool {
         self.waypoint.is_some()
     }
@@ -134,6 +141,8 @@ impl Unit {
         );
         self.intent = self.intent.wrapping_add(1);
         self.rejoining = false;
+        self.reserved = false;
+        self.held_up = 0.;
         self.at = self.position();
         self.shift = DVec3::ZERO;
         self.target = at;
@@ -145,6 +154,8 @@ impl Unit {
     pub fn halt(&mut self) {
         self.intent = self.intent.wrapping_add(1);
         self.rejoining = false;
+        self.reserved = false;
+        self.held_up = 0.;
         self.at = self.position();
         self.shift = DVec3::ZERO;
         self.target = self.at;
@@ -165,6 +176,14 @@ impl Unit {
 
     #[inline]
     fn advance(&mut self, g: &Group, seconds: f64) {
+        if self.reserved {
+            let tolerance = if self.settling() { 0.06 } else { 2. };
+            self.held_up = if self.shift.xz().length_squared() > tolerance * tolerance {
+                self.held_up + seconds as f32
+            } else {
+                0.
+            };
+        }
         self.previous = self.position();
         self.phase = (self.phase + self.travel).fract();
         self.travel = 0.;
@@ -177,6 +196,13 @@ impl Unit {
             g.ground.as_ref().map_or(1., |gr| gr.pace(self.slot))
         } else {
             1.
+        };
+        // A live order has no common patrol clock. Slow its guide when
+        // a queue forms instead of pulling feet through the people ahead.
+        let pace = if self.reserved {
+            pace * ((16. - self.shift.xz().length_squared()) / 12.).clamp(0.24, 1.)
+        } else {
+            pace
         };
         let step = seconds * g.speed_mps as f64 * pace;
         if distance > 1e-9 && step > 0. {

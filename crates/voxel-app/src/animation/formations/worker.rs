@@ -34,6 +34,7 @@ impl Worker {
             .spawn(move || {
                 let mut director = Director::default();
                 let mut interactive = false;
+                let mut logged = None;
                 while let Ok(Job {
                     to,
                     mut frame,
@@ -55,7 +56,24 @@ impl Worker {
                         }
                         tick = to;
                         frame.capture(&sim);
-                        Ok((frame, director.status.clone()))
+                        let mut status = director.status.clone();
+                        let slots = frame.arrivals();
+                        status.arrivals = slots;
+                        if logged != Some(status.id)
+                            && status.total > 0
+                            && status.pending == 0
+                            && slots.assigned == status.total
+                            && slots.arrived == slots.assigned
+                        {
+                            log::info!(
+                                "orders: #{} all {} at their slots on tick {}",
+                                status.id,
+                                slots.arrived,
+                                tick
+                            );
+                            logged = Some(status.id);
+                        }
+                        Ok((frame, status))
                     })();
                     if done.send(result).is_err() {
                         break;

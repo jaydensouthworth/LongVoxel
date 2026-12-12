@@ -197,6 +197,7 @@ pub(crate) fn register(reg: &mut Registry) {
             ("team", number("", 1., 0., u32::MAX as f64)),
             ("speed_mps", number("m/s", 0.1, 0., MAX)),
             ("stride_m", number("m", 0.01, 0.01, MAX)),
+            ("roam_m", number("m", 4., 0., MAX)),
         ]
     };
 }

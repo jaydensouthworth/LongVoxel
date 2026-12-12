@@ -32,6 +32,41 @@ fn forest_double() -> Result<()> {
     routes("ridgeline64", 65_536, 135)
 }
 
+#[derive(Default)]
+struct Separation {
+    heads: HashMap<(i64, i64), usize>,
+    points: Vec<(glam::DVec2, Option<usize>)>,
+    close: usize,
+    overlaps: usize,
+}
+impl Separation {
+    fn clear(&mut self) {
+        self.heads.clear();
+        self.points.clear();
+        self.close = 0;
+        self.overlaps = 0;
+    }
+    fn probe(&mut self, at: DVec3) {
+        // Measure Euclidean spacing across cell boundaries too.
+        let [x, z] = (at.xz() * 2.).floor().as_i64vec2().to_array();
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let mut peer = self.heads.get(&(x + dx, z + dz)).copied();
+                while let Some(p) = peer {
+                    let (other, next) = self.points[p];
+                    if at.xz().distance_squared(other) < 0.35 * 0.35 {
+                        self.close += 1;
+                    }
+                    peer = next;
+                }
+            }
+        }
+        let prev = self.heads.insert((x, z), self.points.len());
+        self.points.push((at.xz(), prev));
+        self.overlaps += usize::from(prev.is_some());
+    }
+}
+
 fn routes(name: &str, total: usize, seconds: usize) -> Result<()> {
     let scene = scene(name)?;
     let (mut voxels, _) = scene.character_world()?;
@@ -81,8 +116,7 @@ fn routes(name: &str, total: usize, seconds: usize) -> Result<()> {
     let mut min_submitted = usize::MAX;
     let mut max_overlaps = 0;
     let mut max_close = 0;
-    let mut heads: HashMap<(i64, i64), usize> = HashMap::new();
-    let mut points: Vec<(glam::DVec2, Option<usize>)> = Vec::new();
+    let mut spacing = Separation::default();
     let mut clipped = 0u64;
     let mut fast = 0u64;
     let mut max_step = 0f64;
@@ -121,33 +155,14 @@ fn routes(name: &str, total: usize, seconds: usize) -> Result<()> {
             }
         }
         if i % 60 == 0 {
-            heads.clear();
-            points.clear();
-            let mut close = 0;
-            let mut overlaps = 0;
+            spacing.clear();
             let mut max_height_error = 0f64;
             for (k, (_, u)) in crowd.world().read::<Unit>().iter().enumerate() {
                 let map = crowd.walk_map(u.id()).unwrap();
                 let at = u.position();
                 let cell = map.surface(at.xz()).expect("walker moved through obstacle");
                 max_height_error = max_height_error.max((cell.height - at.y).abs());
-                // Measure Euclidean spacing across cell boundaries too.
-                let [x, z] = (at.xz() * 2.).floor().as_i64vec2().to_array();
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        let mut peer = heads.get(&(x + dx, z + dz)).copied();
-                        while let Some(p) = peer {
-                            let (other, next) = points[p];
-                            if at.xz().distance_squared(other) < 0.35 * 0.35 {
-                                close += 1;
-                            }
-                            peer = next;
-                        }
-                    }
-                }
-                let prev = heads.insert((x, z), points.len());
-                points.push((at.xz(), prev));
-                overlaps += usize::from(prev.is_some());
+                spacing.probe(at);
                 // Independently probe the actual 6.25 cm physics voxels
                 // at a staggered instant along every walker's route. The
                 // broad outdoor grid must catch trees even near cell edges.
@@ -182,8 +197,8 @@ fn routes(name: &str, total: usize, seconds: usize) -> Result<()> {
                 }
             }
             assert!(max_height_error < 1e-7);
-            max_overlaps = max_overlaps.max(overlaps);
-            max_close = max_close.max(close);
+            max_overlaps = max_overlaps.max(spacing.overlaps);
+            max_close = max_close.max(spacing.close);
         }
     }
     eprintln!("{fast} over 4 m/s, {clipped} cut a blocked corner, longest step {max_step:.4}, max bias {:.4}",max_bias.sqrt());
@@ -379,5 +394,134 @@ fn forest_player_orders() -> Result<()> {
     assert_eq!(home.accepted, total);
     eprintln!("{ticks} ticks   {checks} checked steps   {most:.5} m/s peak");
     assert!(most <= 4.01);
+    Ok(())
+}
+
+/// Replay a click from the middle of the battlefield. The outer ranks used
+/// to run off the edge of a map sampled only for the 48 m patrols.
+#[test]
+#[ignore = "whole-army player rally through woods, all steps checked to arrival"]
+fn forest_camp_rally() -> Result<()> {
+    use voxel_scene::crowd::{Destination, OrderReport, PathSearch};
+    let level = scene("ridgeline64")?;
+    let (mut voxels, _) = level.character_world()?;
+    let mut crowd = level.crowd()?;
+    let mut probes = 0usize;
+    let stats = crowd.walk_stats();
+    eprintln!("{stats:?}");
+    const DT: f64 = 1. / 60.;
+    let total = crowd.mark_formation(None, false);
+    assert_eq!(total, 65536);
+    let radius = 0.125;
+    let at = DVec3::new(45114.55541387926, 1731.9375, 11730.519364116206);
+    crowd.seek_patrol(341, DT)?;
+    let mut req = crowd.plan_selected(Destination::Rally(at))?.planner();
+    let mut search = PathSearch::default();
+    let mut report = OrderReport::default();
+    let mut max_step = 0f64;
+    let mut checked = 0u64;
+    let mut planned = std::time::Duration::ZERO;
+    let mut reservations = HashSet::new();
+    let mut arrived = 0;
+    let mut worst = 0f64;
+    let mut turns = 0;
+    let mut spacing = Separation::default();
+    let mut max_close = 0;
+    let mut worst_delay = 0_f64;
+    let mut stable = 0;
+    let mut workspaces = (0..4).map(|_| PathSearch::default()).collect::<Vec<_>>();
+    for tick in 1..=135 * 60 {
+        let begin = Instant::now();
+        if let Some(batch) = req.next_batch_with(1024, &mut workspaces) {
+            planned += begin.elapsed();
+            report += crowd.apply_orders(batch, &mut search);
+            if req.remaining() == 0 {
+                eprintln!("{report:?}, planning took {planned:?}");
+                assert_eq!(report.accepted, total);
+                for (_, u) in crowd.world().read::<Unit>().iter() {
+                    let p = u.goal().xz();
+                    assert!(reservations.insert((p.x.to_bits(), p.y.to_bits())));
+                }
+            }
+        }
+        crowd.step(DT)?;
+        arrived = 0;
+        turns = 0;
+        worst = 0.;
+        spacing.clear();
+        for (index, (_, u)) in crowd.world().read::<Unit>().iter().enumerate() {
+            let p = u.position();
+            let from = u.interpolated(0.).xz();
+            let m = crowd.walk_map(u.id()).unwrap();
+            // Stagger voxel probes through the trip. Verify the source
+            // independently of the precomputed outdoor navigation grid.
+            if (index + tick) % 3600 == 0 {
+                let [x, y, z] = (p * 16.).floor().as_i64vec3().to_array();
+                assert!(
+                    !voxels.any_solid([x - 3, y + 7, z - 3], [x + 3, y + 27, z + 3]),
+                    "solid at {p}"
+                );
+                assert!(
+                    voxels.any_solid([x - 2, y - 6, z - 2], [x + 2, y + 3, z + 2]),
+                    "unsupported at {p}"
+                );
+                probes += 1;
+            }
+            assert!(m.straight(from, p.xz()));
+            assert!((m.surface(p.xz()).unwrap().height - p.y).abs() < 1e-6);
+            max_step = max_step.max(p.xz().distance(from));
+            worst_delay = worst_delay.max(p.xz().distance_squared(u.guide().xz()));
+            checked += 1;
+            if tick % 60 == 0 {
+                spacing.probe(p);
+            }
+            let error = u.goal().xz().distance(p.xz());
+            worst = worst.max(error);
+            arrived += usize::from(error < radius);
+            turns += usize::from(u.goal() != u.destination());
+        }
+        max_close = max_close.max(spacing.close);
+        if tick % 600 == 0 {
+            eprintln!(
+                "{}s   {arrived} arrived   {turns} on detours   worst {worst:.3} m   peak close {max_close}   peak lag {:.3}",
+                tick / 60,worst_delay.sqrt()
+            );
+        }
+        if req.remaining() == 0 && arrived == total && turns == 0 {
+            stable += 1;
+            if stable == 240 {
+                break;
+            }
+        } else {
+            stable = 0;
+        }
+    }
+    eprintln!(
+        "{checked} steps, {probes} voxel probes, peak close {max_close}, max {:.5} m/s, arrived {arrived}, turns {turns}, worst {worst:.5} m",
+        max_step / DT
+    );
+    if arrived != total {
+        let mut left = crowd
+            .world()
+            .read::<Unit>()
+            .iter()
+            .filter_map(|(_, u)| {
+                let d = u.position().xz().distance(u.goal().xz());
+                (d >= radius).then_some((d, u.position().xz(), u.guide().xz(), u.goal().xz()))
+            })
+            .collect::<Vec<_>>();
+        left.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (d, at, guide, goal) in left.into_iter().take(3) {
+            eprintln!("miss {d:.4} m at {at:.5} guide {guide:.5} goal {goal:.5}");
+        }
+    }
+    assert!(max_step / DT <= 4.001);
+    assert_eq!(turns, 0);
+    assert_eq!(arrived, total);
+    assert_eq!(stable, 240);
+    assert!(probes >= total);
+    assert!(max_close <= 16);
+    assert!(worst_delay.sqrt() < 16.);
+    assert!(worst < 0.015);
     Ok(())
 }

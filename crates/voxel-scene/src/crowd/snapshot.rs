@@ -2,7 +2,7 @@
 //! storage. A renderer can reuse this compact copy for any number of views.
 use super::{Crowd, Unit};
 use anyhow::{ensure, Result};
-use glam::{DVec3, Vec2};
+use glam::{DVec3, Vec2, Vec3Swizzles};
 use std::sync::Arc;
 use voxel_engine::{
     crowd::{Frame, Instance, Model},
@@ -22,8 +22,17 @@ struct Pose {
     selected: bool,
 }
 
+/// Progress of the selection's current group moves. Counts reflect
+/// actual feet at this tick, including any yielding to a later arrival.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Arrivals {
+    pub assigned: usize,
+    pub arrived: usize,
+}
+
 #[derive(Default)]
 pub struct Snapshot {
+    arrivals: Arrivals,
     models: Arc<[Model]>,
     poses: Vec<Pose>,
 }
@@ -39,14 +48,26 @@ impl Snapshot {
         &self.models
     }
 
+    /// Selected walkers with a live Rally or Translate assignment, and
+    /// how many have finished the route within 12.5 cm of their slot.
+    pub fn arrivals(&self) -> Arrivals {
+        self.arrivals
+    }
+
     /// Capture after simulation, before starting the next tick.
     pub fn capture(&mut self, crowd: &Crowd) {
         self.models = Arc::clone(&crowd.models);
         self.poses.clear();
+        self.arrivals = Arrivals::default();
         let units = crowd.world.read::<Unit>();
         self.poses.reserve(units.len());
         for (_, u) in units.iter() {
             let g = &crowd.groups[u.group as usize];
+            if u.selected() && u.reserved {
+                self.arrivals.assigned += 1;
+                self.arrivals.arrived +=
+                    usize::from(u.settling() && u.shift.xz().length_squared() < 0.125 * 0.125);
+            }
             self.poses.push(Pose {
                 id: u.id(),
                 previous: u.previous,

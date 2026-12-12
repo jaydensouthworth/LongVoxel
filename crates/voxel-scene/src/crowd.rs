@@ -5,10 +5,10 @@ mod ground;
 mod snapshot;
 mod spacing;
 pub use ground::WalkStats;
-pub use snapshot::Snapshot;
+pub use snapshot::{Arrivals, Snapshot};
 mod movement;
 mod orders;
-pub use orders::{Company, Destination, MarchPlan, MarchPlanner, Orders, OrderReport};
+pub use orders::{Company, Destination, MarchPlan, MarchPlanner, OrderReport, Orders};
 mod path;
 mod walk;
 pub use path::PathSearch;
@@ -55,6 +55,10 @@ pub struct Formation {
     /// voxel obstacles. Heights of patrol offsets then come from the map.
     #[serde(default)]
     pub grounded: bool,
+    /// Additional horizontal range for live orders beyond the patrol
+    /// footprint and its built-in 14 m route clearance. In metres per side.
+    #[serde(default)]
+    pub roam_m: f32,
     /// Ground patrols with a shared name match pace to the slowest
     /// planned circuit. Individual move orders use the full speed.
     #[serde(default)]
@@ -390,6 +394,10 @@ fn formation_group(
             && f.stride_m > 0.
             && f.stride_m.recip().is_finite(),
         "invalid speed or stride"
+    );
+    ensure!(
+        f.roam_m.is_finite() && f.roam_m >= 0.,
+        "invalid roaming margin"
     );
     let origin = DVec3::from(root.at);
     let turn = root.rot.as_dquat().normalize();

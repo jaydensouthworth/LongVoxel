@@ -160,6 +160,28 @@ impl PathSearch {
     /// and ends at the requested XZ position with its ground height.
     /// The caller owns the result and can reuse it across requests.
     pub fn route(&mut self, map: &WalkMap, from: DVec2, to: DVec2, out: &mut Vec<DVec3>) -> bool {
+        self.route_to::<false>(map, from, to, out)
+    }
+
+    // A bounded detour is preferable to keeping thousands of live
+    // units waiting. Individual navigation and authored patrols keep
+    // their usual A* cost and smoothing rules.
+    pub(super) fn march(
+        &mut self,
+        map: &WalkMap,
+        from: DVec2,
+        to: DVec2,
+        out: &mut Vec<DVec3>,
+    ) -> bool {
+        self.route_to::<true>(map, from, to, out)
+    }
+    fn route_to<const MARCH: bool>(
+        &mut self,
+        map: &WalkMap,
+        from: DVec2,
+        to: DVec2,
+        out: &mut Vec<DVec3>,
+    ) -> bool {
         out.clear();
         let (Some(start), Some(end), Some(ground)) =
             (map.cell(from), map.cell(to), map.surface(to))
@@ -171,7 +193,7 @@ impl PathSearch {
         }
         if !map.straight(from, to) {
             let mut path = std::mem::take(&mut self.path);
-            if !self.between(map, start, end, &mut path, false, &[]) {
+            if !self.find::<MARCH>(map, start, end, &mut path, MARCH, &[]) {
                 self.path = path;
                 return false;
             }
@@ -207,6 +229,18 @@ impl PathSearch {
         wide: bool,
         traffic: &[u16],
     ) -> bool {
+        self.find::<false>(map, start, end, out, wide, traffic)
+    }
+
+    fn find<const MARCH: bool>(
+        &mut self,
+        map: &WalkMap,
+        start: usize,
+        end: usize,
+        out: &mut Vec<usize>,
+        wide: bool,
+        traffic: &[u16],
+    ) -> bool {
         out.clear();
         if map.edges[start] == 0 || map.components[start] != map.components[end] {
             return false;
@@ -234,7 +268,13 @@ impl PathSearch {
         let estimate = |x: usize, z: usize| {
             let dx = x.abs_diff(ex) as u32;
             let dz = z.abs_diff(ez) as u32;
-            dx.max(dz) * 10 + dx.min(dz) * 4
+            let octile = dx.max(dz) * 10 + dx.min(dz) * 4;
+            // Weighted A* for bulk orders. Use integers for stable ties.
+            if MARCH {
+                octile + octile / 2
+            } else {
+                octile
+            }
         };
         *self.record(start) = Visit {
             stamp,
@@ -258,8 +298,35 @@ impl PathSearch {
                 let mut prev = start;
                 while remaining > 0 {
                     let mut next = remaining - 1;
-                    while next > 0 && map.clear(prev, self.chain[next - 1], wide, traffic) {
-                        next -= 1;
+                    if MARCH {
+                        // Rechecking a clear 100 m lead-in at each half
+                        // metre costs quadratic line tests. Probe by
+                        // doubling and refine the first blocked span.
+                        // Visibility may resume past the blocker. Accept
+                        // only a tested segment, even if a later one
+                        // would have reached farther.
+                        let mut step = 1;
+                        while next > 0 {
+                            let candidate = next.saturating_sub(step);
+                            if !map.clear(prev, self.chain[candidate], wide, traffic) {
+                                let mut blocked = candidate;
+                                while next - blocked > 1 {
+                                    let mid = blocked + (next - blocked) / 2;
+                                    if map.clear(prev, self.chain[mid], wide, traffic) {
+                                        next = mid
+                                    } else {
+                                        blocked = mid
+                                    }
+                                }
+                                break;
+                            }
+                            next = candidate;
+                            step *= 2;
+                        }
+                    } else {
+                        while next > 0 && map.clear(prev, self.chain[next - 1], wide, traffic) {
+                            next -= 1;
+                        }
                     }
                     prev = self.chain[next];
                     out.push(prev);
@@ -316,5 +383,56 @@ impl PathSearch {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3Swizzles;
+
+    #[test]
+    fn mass_orders_clear_the_same_irregular_gates_as_single_walkers() {
+        // Staggered walls with offset gates. Use non-centre endpoints
+        // near a distant, signed world origin so corner tolerances matter.
+        let base = DVec2::new(-185078., 255011.);
+        let map = WalkMap::from_sampler(base, base + DVec2::splat(48.), |p| {
+            let p = p - base;
+            let wall = (p.x / 8.).floor() as i32;
+            let gap = if wall % 2 == 0 { 6. } else { 10. };
+            let clear = (p.x % 8. - 4.).abs() > 0.7 || (p.y % 16. - gap).abs() < 2.1;
+            (10. + p.y * 0.1, clear)
+        })
+        .unwrap();
+        let (mut exact, mut many) = (Vec::new(), Vec::new());
+        let mut search = PathSearch::default();
+        let mut total = 0.;
+        let mut bulk = 0.;
+        for i in 0..72 {
+            let start = base + DVec2::new(1.01, 2. + (i * 37 % 171) as f64 * 0.25);
+            let end = base + DVec2::new(46.77, 1.75 + (i * 67 % 177) as f64 * 0.25);
+            assert!(search.route(&map, start, end, &mut exact));
+            assert!(search.march(&map, start, end, &mut many));
+            let check = |path: &[DVec3]| {
+                let mut from = start;
+                let mut d = 0.;
+                for &p in path {
+                    let to = p.xz();
+                    assert!(map.straight(from, to), "{from:?} -> {to:?}");
+                    assert_eq!(p.y, map.surface(to).unwrap().height);
+                    d += from.distance(to);
+                    from = to;
+                }
+                assert_eq!(from, end);
+                d
+            };
+            let reference = check(&exact);
+            let actual = check(&many);
+            assert!(actual <= 1.5 * reference, "{actual} vs {reference} m");
+            total += reference;
+            bulk += actual;
+        }
+        eprintln!("bulk {bulk:.2} m / regular {total:.2} m");
+        assert!(bulk < 1.2 * total);
     }
 }

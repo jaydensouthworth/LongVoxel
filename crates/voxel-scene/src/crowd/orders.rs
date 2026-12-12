@@ -295,6 +295,7 @@ impl Crowd {
             }
             let diverted = route.points.len() > 1;
             if u.follow(route.points, orders.rejoin).is_ok() {
+                u.reserved = !orders.rejoin;
                 report.accepted += 1;
                 report.diverted += usize::from(diverted);
                 report.relocated += usize::from(route.relocated);
@@ -359,40 +360,68 @@ impl MarchPlanner {
     /// Batches share the same reservations and path search scratch. Varying
     /// the processing budget never changes the chosen slots or routes.
     pub fn next_batch(&mut self, budget: usize) -> Option<Orders> {
+        self.next_batch_with(budget, &mut [])
+    }
+
+    /// Parallel version for a game with a routing pool. One workspace
+    /// per partition. Reserve destinations in ID order, then compute the
+    /// independent detours in parallel on the calling Rayon pool. Passing
+    /// zero workspaces uses the planner's own serial search. Results are
+    /// returned in the same order regardless of worker count.
+    pub fn next_batch_with(&mut self, budget: usize, scratch: &mut [PathSearch]) -> Option<Orders> {
+        use rayon::prelude::*;
         let count = self.remaining().min(budget);
         if count == 0 {
             return None;
         }
-        let mut routes = Vec::with_capacity(count);
-        let mut unreachable = 0;
-        for r in self.pending.by_ref().take(count) {
-            let mut points = Vec::new();
+        let mut assigned = Vec::with_capacity(count);
+        for mut r in self.pending.by_ref().take(count) {
             let mut relocated = false;
             if let Some(i) = r.area {
-                let field = &mut self.fields[i];
-                let Some((target, moved)) = field.target(&r, self.rejoin) else {
-                    unreachable += 1;
+                let Some((target, moved)) = self.fields[i].target(&r, self.rejoin) else {
                     continue;
                 };
-                if !self
-                    .search
-                    .route(&field.map, r.from.xz(), target.xz(), &mut points)
-                {
-                    unreachable += 1;
-                    continue;
-                }
+                r.target = target;
                 relocated = moved;
+            }
+            assigned.push((r, relocated));
+        }
+        let fields = &self.fields;
+        let solve = |r: &Request, relocated: bool, search: &mut PathSearch| {
+            let mut points = Vec::new();
+            if let Some(i) = r.area {
+                if !search.march(&fields[i].map, r.from.xz(), r.target.xz(), &mut points) {
+                    return None;
+                }
             } else {
                 points.push(r.target);
             }
-            routes.push(Route {
+            Some(Route {
                 id: r.id,
                 intent: r.intent,
                 from: r.from,
                 points,
                 relocated,
-            });
-        }
+            })
+        };
+        let routes: Vec<_> = if scratch.len() < 2 || assigned.len() < 16 || fields.is_empty() {
+            let search = scratch.first_mut().unwrap_or(&mut self.search);
+            assigned
+                .iter()
+                .filter_map(|(r, m)| solve(r, *m, search))
+                .collect()
+        } else {
+            let width = assigned.len().div_ceil(scratch.len());
+            let solve = &solve;
+            assigned
+                .par_chunks(width)
+                .zip(scratch.par_iter_mut())
+                .flat_map_iter(|(part, search)| {
+                    part.iter().filter_map(move |(r, m)| solve(r, *m, search))
+                })
+                .collect()
+        };
+        let unreachable = count - routes.len();
         Some(Orders {
             epoch: self.epoch.clone(),
             routes,

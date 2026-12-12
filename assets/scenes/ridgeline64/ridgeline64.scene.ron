@@ -1,6 +1,7 @@
 // Sixteen companies of 4,096 walkers on the wooded ridge. Each pair
 // matches pace for its 48 m out-and-back order. Speed limits range from
 // 1.60 to 2.24 m/s. Long detours on steep slopes slow the whole pair.
+// Sample an extra 112 m around the companies for interactive orders.
 (
     format: 1, name: "ridgeline64", role: Scene, needs: ["alpine"],
     layers: [File("../ridgeline/ridgeline.scene.ron")],
@@ -11,67 +12,67 @@
         }),
         "lake.1": (parts: {
             "Transform": (at: (-193, 0, -147)),
-            "Formation": (march: Some("west.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "lake.2": (parts: {
             "Transform": (at: (-193, 0, -49)),
-            "Formation": (march: Some("west.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "lake.3": (parts: {
             "Transform": (at: (-193, 0, 49)),
-            "Formation": (march: Some("west.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "lake.4": (parts: {
             "Transform": (at: (-193, 0, 147)),
-            "Formation": (march: Some("west.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "indigo.1": (parts: {
             "Transform": (at: (-96, 0, -147)),
-            "Formation": (march: Some("west.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "indigo.2": (parts: {
             "Transform": (at: (-96, 0, -49)),
-            "Formation": (march: Some("west.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "indigo.3": (parts: {
             "Transform": (at: (-96, 0, 49)),
-            "Formation": (march: Some("west.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "indigo.4": (parts: {
             "Transform": (at: (-96, 0, 147)),
-            "Formation": (march: Some("west.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("west.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "ochre.1": (parts: {
             "Transform": (at: (96, 0, -147)),
-            "Formation": (march: Some("east.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "ochre.2": (parts: {
             "Transform": (at: (96, 0, -49)),
-            "Formation": (march: Some("east.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "ochre.3": (parts: {
             "Transform": (at: (96, 0, 49)),
-            "Formation": (march: Some("east.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "ochre.4": (parts: {
             "Transform": (at: (96, 0, 147)),
-            "Formation": (march: Some("east.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "red.1": (parts: {
             "Transform": (at: (193, 0, -147)),
-            "Formation": (march: Some("east.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.1"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "red.2": (parts: {
             "Transform": (at: (193, 0, -49)),
-            "Formation": (march: Some("east.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.2"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "red.3": (parts: {
             "Transform": (at: (193, 0, 49)),
-            "Formation": (march: Some("east.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.3"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
         "red.4": (parts: {
             "Transform": (at: (193, 0, 147)),
-            "Formation": (march: Some("east.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
+            "Formation": (roam_m: 112, march: Some("east.4"), size: (64, 64), spacing_m: (1.28, 1.39)),
         }),
     }),
 )
