@@ -1,6 +1,7 @@
 //! Source-file entry, background conversion, and scene-relative asset registration.
 use super::{Editor, Panel, Scene, ACCENT, WIDTH};
 use super::super::text::Line;
+use super::source;
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -14,6 +15,7 @@ use winit::keyboard::{KeyCode, ModifiersState};
 
 pub(in crate::viewer::editor) struct Import {
     pub(in crate::viewer::editor) path: Line,
+    pub(in crate::viewer::editor) picker: Option<source::Picker>,
     materials: Vec<String>,
     material: usize,
     replace: Option<String>,
@@ -35,6 +37,7 @@ impl Import {
         let material = materials.iter().position(|s| s == "stone").unwrap_or(0);
         Self {
             path: Line::default(),
+            picker: None,
             materials,
             material,
             replace: None,
@@ -83,6 +86,25 @@ impl Import {
         ui.path.text=path.to_str().context("source path contains invalid Unicode")?.into();
         ui.path.select_all();
         Ok(ui)
+    }
+
+    fn browse(&mut self, scene:&Scene)->Result<()> {
+        let filter=match (self.replace.is_some(),self.replacing_media) {
+            (_,Some(media))=>source::Filter::Media(media),
+            (true,None)=>source::Filter::Model,
+            _=>source::Filter::Any,
+        };
+        self.picker=Some(source::Picker::new(scene,&self.path.text,filter)?);
+        Ok(())
+    }
+
+    pub(in crate::viewer::editor) fn choose(&mut self,outcome:source::Outcome) {
+        match outcome {
+            source::Outcome::Stay=>return,
+            source::Outcome::Close=>{},
+            source::Outcome::File(path)=>self.path=Line::new(path,true),
+        }
+        self.picker=None;
     }
 
     fn start(&mut self, scene: &Scene) -> Result<()> {
@@ -240,6 +262,7 @@ impl Editor {
         palette.clear_query();
         let ui = palette.import.get_or_insert_with(|| Import::new(scene));
         ensure!(ui.worker.is_none(), "wait for the current import");
+        ui.picker = None;
         ui.path.text = path
             .to_str()
             .context("source path contains invalid Unicode")?
@@ -256,9 +279,20 @@ impl Editor {
         text: Option<&str>,
         mods: ModifiersState,
     ) -> Option<Result<bool>> {
+        if !self.importing(){return None;}
         let docked = self.docked();
+        if docked { self.repaint_import(); }
         let p = self.palette.as_mut()?;
         let ui = p.import.as_mut()?;
+        if let Some(picker)=&mut ui.picker {
+            let outcome=match picker.key(code,text,mods){
+                Ok(outcome)=>outcome,
+                Err(e)=>return Some(Err(e)),
+            };
+            ui.choose(outcome);
+            self.status(None);
+            return Some(Ok(false));
+        }
         match code {
             KeyCode::Escape if docked => {
                 self.cancel_assets();
@@ -268,6 +302,12 @@ impl Editor {
                 p.import = None;
             }
             _ if ui.worker.is_some() => return Some(Ok(false)),
+            KeyCode::Tab if docked => {
+                if let Err(e) = ui.browse(scene) { return Some(Err(e)); }
+            }
+            KeyCode::Enter | KeyCode::NumpadEnter if docked && ui.path.text.trim().ends_with('/') => {
+                if let Err(e)=ui.browse(scene){return Some(Err(e));}
+            }
             KeyCode::Enter | KeyCode::NumpadEnter => {
                 if let Err(e) = ui.start(scene) {
                     return Some(Err(e));

@@ -412,6 +412,7 @@ pub(super) fn status(
     scene: &Scene,
     notice: Option<&str>,
     group: &super::super::selection::Group,
+    import: Option<&super::super::assets::Import>,
 ) {
     let w = ui.w;
     let h = ui.h;
@@ -441,7 +442,14 @@ pub(super) fn status(
         ui.editor_text(26., y, w - 44., state, 16.);
         return;
     }
-    let (mode, c) = if state.menu.is_some() {
+    let browser = import.and_then(|input| input.picker.as_ref());
+    let (mode, c) = if browser.is_some_and(|picker| picker.typing) {
+        ("FILTER", GOLD)
+    } else if browser.is_some() {
+        ("SOURCE", ACCENT)
+    } else if import.is_some() {
+        ("IMPORT", GOLD)
+    } else if state.menu.is_some() {
         ("MENU", ACCENT)
     } else if let Some(files) = &state.files {
         if files.confirming() {
@@ -528,6 +536,22 @@ pub(super) fn status(
     });
     let content = if w <= 1060. && preview.is_some() && notice.is_none() && state.input.is_none() {
         preview.unwrap()
+    } else if let Some(picker) = browser {
+        if picker.typing {
+            "Enter  Open   Tab  List   ^N ^P  Move   Esc  Clear"
+        } else if picker.page < 6 {
+            "j k  Move   h  Up   l  Open   /  Filter   .  Hidden   Tab  Path"
+        } else {
+            "Enter  Open or choose   /  Filter    PageUp PageDown  Scroll"
+        }
+    } else if let Some(input) = import {
+        if input.busy() {
+            "Reading source   Esc  Cancel"
+        } else if input.media().is_none() {
+            "Enter  Import   Tab  Browse   < >  Material   Esc  Cancel"
+        } else {
+            "Enter  Import   Tab  Browse   Esc  Cancel"
+        }
     } else if let Some(msg) = counted.as_deref() {
         msg
     } else if state.chord == Some(KeyCode::KeyZ) {

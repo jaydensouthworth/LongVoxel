@@ -532,6 +532,10 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
 pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuilding: bool) {
     use winit::keyboard::KeyCode;
     let w = ui.w;
+    if let Some(picker) = &input.picker {
+        super::source::draw(ui, picker);
+        return;
+    }
     let busy = input.busy() || rebuilding;
     ui.bar(true);
     ui.icon(Icon::Import, 22., 20., 16., ACCENT);
@@ -556,7 +560,21 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
     );
 
     let y = if ui.h >= 145. { 61. } else { 52. };
-    let path_w = (w - 32.).max(1.);
+    let path_w = (w - if busy { 32. } else { 147. }).max(1.);
+    if !busy {
+        let x = w - 124.;
+        let hot = ui.target(x, y - 14., 106., 29., Action::ImportKey(KeyCode::Tab));
+        ui.box_at(x, y - 14., 106., 29., if hot { HOVER } else { ACTIVE });
+        ui.center(
+            x,
+            y,
+            106.,
+            Mono,
+            15.,
+            "Browse Tab",
+            if hot { WHITE } else { ACCENT },
+        );
+    }
     ui.box_at(14., y - 14., path_w, 29., BASE);
     ui.border(14., y - 14., path_w, 29., if busy { EDGE } else { ACCENT });
     if busy {
@@ -592,9 +610,9 @@ pub(super) fn import(ui: &mut Ui, input: &super::super::assets::Import, rebuildi
             );
         } else {
             if w > 525. {
-                ui.label(15., line, 126., Mono, 16., "Fallback material", MUTED);
+                ui.label(15., line, 160., Mono, 15., "Fallback material", MUTED);
             }
-            let x = if w > 525. { 148. } else { 14. };
+            let x = if w > 525. { 182. } else { 14. };
             let len = (w - x - 153.).clamp(62., 190.);
             ui.box_at(x, line - 14., len, 28., BASE);
             for (p, txt, key) in [

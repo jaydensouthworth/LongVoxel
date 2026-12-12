@@ -20,6 +20,7 @@ mod menu;
 mod motions;
 mod patrol;
 mod place;
+mod source;
 mod thumbnail;
 mod timeline;
 mod tree;
@@ -105,6 +106,7 @@ enum Action {
     Import,
     Reimport,
     ImportKey(KeyCode),
+    Source(super::assets::source::Op),
     Key(KeyCode),
     Save,
     Undo,
@@ -509,7 +511,24 @@ impl Editor {
         Ok(())
     }
 
+    pub(in crate::viewer::editor) fn repaint_import(&mut self) {
+        self.studio.state.repaint |= (1 << 4) | STATUS;
+    }
+
     fn paint_docks(&mut self, scene: &Scene, camera: &voxel_engine::types::Camera) {
+        let layout = self.studio.state.layout;
+        if let Some(picker) = self
+            .palette
+            .as_mut()
+            .and_then(|p| p.import.as_mut())
+            .and_then(|ui| ui.picker.as_mut())
+        {
+            let changed = picker.poll();
+            picker.layout(source::page(layout.assets.h as f32 / layout.scale as f32));
+            if changed {
+                self.repaint_import();
+            }
+        }
         let selected = self.selected_id();
         let tool = self.tool();
         let brush = self.brush.is_some();
@@ -603,7 +622,14 @@ impl Editor {
             }
             if regions & STATUS != 0 {
                 docks[5].paint(layout.status, s, fonts, hover, |ui| {
-                    chrome::status(ui, state, scene, self.notice.as_deref(), &self.group)
+                    chrome::status(
+                        ui,
+                        state,
+                        scene,
+                        self.notice.as_deref(),
+                        &self.group,
+                        importing,
+                    )
                 });
             }
             if regions & POPUP != 0 {

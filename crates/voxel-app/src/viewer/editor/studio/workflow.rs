@@ -1856,3 +1856,76 @@ fn pilot_capture_and_cut_move_the_play_view_with_one_inverse() -> Result<()> {
     assert!(e.ex(&mut s, None, "pilot first").is_err());
     Ok(())
 }
+
+#[test]
+fn source_picker_filters_and_selects_without_starting_an_import() -> Result<()> {
+    use super::super::assets::source::Op;
+    fn ready(e: &mut Editor) -> Result<String> {
+        let picker = e
+            .palette
+            .as_mut()
+            .and_then(|p| p.import.as_mut())
+            .and_then(|ui| ui.picker.as_mut())
+            .context("missing picker")?;
+        let start = Instant::now();
+        while picker.pending() {
+            ensure!(start.elapsed() < Duration::from_secs(5), "scan timed out");
+            if !picker.poll() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(picker.error.is_none(), "{:?}", picker.error);
+        Ok(picker.label.clone())
+    }
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(&p.scene("yard"), &Registry::core(), &Overrides::default())?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    ex(&mut e, &mut s, "browse")?;
+    // Navigate several times before a single poll. Only the latest
+    // requested folder can supply selectable rows.
+    keys(&mut e, &mut s, &[KeyP, KeyA, KeyS])?;
+    assert_eq!(ready(&mut e)?, "project://assets/scenes");
+    keys(&mut e, &mut s, &[Slash])?;
+    enter(&mut e, &mut s, "yard mesh")?;
+    assert_eq!(ready(&mut e)?, "project://assets/scenes/yard-mesh");
+    e.perform(&mut s, None, Action::Source(Op::Select(0)))?;
+    assert!(ready(&mut e)?.ends_with("/models"));
+    keys(&mut e, &mut s, &[End, Enter])?;
+    let import = e.palette.as_ref().unwrap().import.as_ref().unwrap();
+    assert!(import.picker.is_none());
+    assert!(!import.busy());
+    assert_eq!(
+        import.path.text,
+        "project://assets/scenes/yard-mesh/models/buttress.obj"
+    );
+    keys(&mut e, &mut s, &[Tab])?;
+    assert!(ready(&mut e)?.ends_with("/models"));
+    let picker = e
+        .palette
+        .as_ref()
+        .unwrap()
+        .import
+        .as_ref()
+        .unwrap()
+        .picker
+        .as_ref()
+        .unwrap();
+    assert_eq!(picker.entry(picker.cursor).unwrap().name, "buttress.obj");
+    keys(&mut e, &mut s, &[KeyH])?;
+    assert!(ready(&mut e)?.ends_with("/yard-mesh"));
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(e.importing());
+    keys(&mut e, &mut s, &[Escape])?;
+    assert!(!e.importing());
+    assert!(!s.has_unsaved_changes());
+    Ok(())
+}

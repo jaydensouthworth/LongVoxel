@@ -473,6 +473,15 @@ impl Editor {
                     },
                 )?;
             }
+            Action::Source(op) => {
+                if let Some(input) = self.palette.as_mut().and_then(|p| p.import.as_mut()) {
+                    if let Some(picker) = input.picker.as_mut() {
+                        let outcome = picker.act(op)?;
+                        input.choose(outcome);
+                        self.status(None);
+                    }
+                }
+            }
             Action::ImportKey(key) => {
                 if let Some(changed) = self.import_key(scene, key, None, Mods::empty()) {
                     return changed.map(Into::into);
@@ -680,6 +689,15 @@ impl Editor {
                 self.arm_material(scene, arg)?;
                 self.focus_dock(Focus::Viewport);
                 return Ok(Request::Handled);
+            }
+            "browse" => {
+                if arg.is_empty() {
+                    self.perform(scene, live, Action::Import)?;
+                } else {
+                    self.import_dropped(scene, std::path::Path::new(arg))?;
+                    self.focus_dock(Focus::Assets);
+                }
+                Action::ImportKey(KeyCode::Tab)
             }
             "import" if arg.is_empty() => Action::Import,
             "import" => {
@@ -1415,7 +1433,12 @@ impl Editor {
             .and_then(|p| p.import.as_mut())
             .filter(|i| !i.busy())
         {
-            &mut import.path
+            if let Some(picker) = import.picker.as_mut() {
+                picker.typing = true;
+                &mut picker.search
+            } else {
+                &mut import.path
+            }
         } else {
             return false;
         };
@@ -1460,7 +1483,9 @@ impl Editor {
             return self.perform(scene, live, action).map(Some);
         }
         if self.importing() {
-            if let Some(action @ Action::ImportKey(_)) = self.studio.action(p).cloned() {
+            if let Some(action @ (Action::ImportKey(_) | Action::Source(_))) =
+                self.studio.action(p).cloned()
+            {
                 return Ok(Some(self.perform(scene, live, action)?));
             }
             return Ok(Some(Request::Handled));
@@ -1693,6 +1718,13 @@ impl Editor {
     }
 
     pub fn scroll_docks(&mut self, lines: isize) -> bool {
+        if let Some(import) = self.palette.as_mut().and_then(|p| p.import.as_mut()) {
+            if let Some(picker) = &mut import.picker {
+                picker.step(lines);
+                self.repaint_import();
+            }
+            return self.docked();
+        }
         if let Some(menu) = self.studio.state.menu.as_mut() {
             if lines != 0 {
                 menu.step(lines.signum(), self.studio.state.layout);

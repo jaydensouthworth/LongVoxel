@@ -1,6 +1,7 @@
 //! Scene model palette and a true-voxel surface preview. A click authors one entity.
 mod import;
 mod media;
+pub(super) mod source;
 mod rig;
 pub(super) use media::Media;
 mod placement;

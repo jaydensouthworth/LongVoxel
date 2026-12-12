@@ -133,6 +133,24 @@ scene can still edit the event rows and choose the active clip.
 The [marker example](../assets/scenes/footsteps/) uses events to
 trigger sound during play.
 
+## Finding source files
+
+Press **I** then **Tab**, click **Browse** on the import form, or use
+`:browse` to choose a file in the Assets dock. The browser starts in
+the project's scenes directory. `:browse project://assets` starts in
+another directory. **R** on an imported asset then **Tab** reveals its
+existing source. Replacements only list matching source types.
+
+- **j k** move. **g G** jump to the first or last row. **h** goes up
+  and **l** opens a directory or chooses the current file.
+- **s** goes to scenes, **a** to the active layer, **p** to the project,
+  and **Shift+H** to your home directory. **.** shows hidden files.
+- **/** filters by words. Use the arrow keys or **Ctrl+N/P** to move
+  while typing. **Tab** returns to the list and **Esc** clears the filter.
+- Click a file or press **Enter** to fill the path. Check the fallback
+  material or replacement target, then **Enter** to import. **Esc**
+  in the list restores the previous path.
+
 ## Meshes and audio
 
 Use **I** with a file path or `project://` path. For example, import

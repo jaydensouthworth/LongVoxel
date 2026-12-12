@@ -14,6 +14,7 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("generate ", "Edit the generator or a scatter rule", ""),
     ("sculpt ", "Brush into a voxel layer", ""),
     ("find ", "Jump to an entity by name or ID", "/"),
+    ("browse", "Choose a source file for import", "i Tab"),
     ("new ", "Create a scene root", "n"),
     ("child ", "Create under the selected entity", "N"),
     ("add ", "Add a registered component", ""),
