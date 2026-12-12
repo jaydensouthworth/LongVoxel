@@ -1932,6 +1932,10 @@ impl App {
                     }
                     live.animation.formations = crate::animation::Formations::new(units);
                 }
+                if costs.contains(&voxel_scene::Cost::Markers) {
+                    live.animation.actors.sync_markers(&self.scene)?;
+                    live.animation.meshes.sync_markers(&self.scene)?;
+                }
                 if costs.contains(&voxel_scene::Cost::Sim) {
                     live.sync_scene(&self.scene)?;
                 }

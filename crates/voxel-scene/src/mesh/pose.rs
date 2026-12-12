@@ -221,7 +221,13 @@ impl Asset {
         Ok(())
     }
 
-    fn pose(&self, actor: &Actor, seconds: f64, poses: &mut Poses) -> Result<Bounds> {
+    fn pose(
+        &self,
+        actor: &Actor,
+        seconds: f64,
+        poses: &mut Poses,
+        preview: Option<crate::animation::ClipPreview<'_>>,
+    ) -> Result<Bounds> {
         let transform = actor.root;
         let delta = (DVec3::from(transform.at) - poses.eye).as_vec3();
         ensure!(
@@ -233,7 +239,12 @@ impl Asset {
             transform.rot,
             delta,
         );
-        self.locals(actor, seconds, &mut poses.locals, &mut poses.outgoing)?;
+        if let Some(p) = preview {
+            ensure!(p.time_s.is_finite(), "invalid preview time");
+            self.sample(p.clip, p.time_s, false, &mut poses.locals)?;
+        } else {
+            self.locals(actor, seconds, &mut poses.locals, &mut poses.outgoing)?;
+        }
         if let Some(binding) = &actor.motion {
             let posed = self.joint_at(&binding.path, |i| Ok(poses.locals[i]))?;
             let remove = binding.motion(posed)?.inverse();
@@ -336,6 +347,18 @@ impl Meshes {
     /// Evaluate all enabled actors. The eye must be the same world-space
     /// position as the camera used to render this frame.
     pub fn pose(&self, seconds: f64, eye: DVec3, poses: &mut Poses) -> Result<()> {
+        self.pose_with_preview(seconds, eye, poses, None)
+    }
+
+    /// Sample exactly one actor at a clip-local time. The last key is
+    /// reachable even if the actor normally loops.
+    pub fn pose_with_preview(
+        &self,
+        seconds: f64,
+        eye: DVec3,
+        poses: &mut Poses,
+        preview: Option<crate::animation::ClipPreview<'_>>,
+    ) -> Result<()> {
         poses.clear();
         ensure!(
             seconds.is_finite() && eye.is_finite(),
@@ -348,7 +371,9 @@ impl Meshes {
                 continue;
             }
             let first = poses.frame.joints.len();
-            let bounds = self.assets[a.mesh].pose(a, seconds, poses)?;
+            let override_clip =
+                preview.filter(|p| p.kind == crate::animation::ActorKind::Mesh && p.entity == a.id);
+            let bounds = self.assets[a.mesh].pose(a, seconds, poses, override_clip)?;
             // Distant actors cannot expand a near character's shadow map
             // to the size of an entire planet. Clip very large props too.
             let lo = DVec3::from(bounds.lo).max(eye - DVec3::splat(48.));

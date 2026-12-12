@@ -56,7 +56,9 @@ impl Part for MeshActor {
 }
 
 pub(crate) fn register(reg: &mut Registry) {
-    reg.def::<Mesh>().cost = Cost::Mesh;
+    let mesh = reg.def::<Mesh>();
+    mesh.cost = Cost::Mesh;
+    mesh.field_cost = &[("markers", Cost::Markers)];
     let part = reg.part::<MeshActor>();
     part.cost = Cost::Reupload;
     part.refs = Some(|fields, say| {
@@ -138,6 +140,31 @@ impl Asset {
     pub fn geometry(&self) -> &Geometry {
         &self.geometry
     }
+    pub(crate) fn channels(&self, clip: &str) -> Result<Vec<crate::animation::Channel>> {
+        let data = self.clips.get(clip).context("mesh clip not found")?;
+        Ok(data
+            .channels
+            .iter()
+            .map(|c| {
+                let node = self.node_names[c.node]
+                    .as_deref()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("node {}", c.node));
+                crate::animation::Channel {
+                    name: format!(
+                        "{node}.{}",
+                        match c.property {
+                            gltf::animation::Property::Translation => "pos",
+                            gltf::animation::Property::Rotation => "rot",
+                            gltf::animation::Property::Scale => "scale",
+                            gltf::animation::Property::MorphTargetWeights => "morph",
+                        }
+                    ),
+                    times: c.times.iter().copied().map(f64::from).collect(),
+                }
+            })
+            .collect())
+    }
     pub fn clips(&self) -> impl Iterator<Item = (&str, f64)> {
         self.clips
             .iter()
@@ -212,6 +239,27 @@ fn instances(scene: &Scene) -> Result<Vec<(Id, MeshActor)>> {
 }
 
 impl Meshes {
+    /// Refresh event points without decoding or uploading the GLB again.
+    pub fn sync_markers(&mut self, scene: &Scene) -> Result<()> {
+        let mut updates = Vec::new();
+        for (name, &index) in &self.names {
+            let (_, mut source) = source(scene.stage(), name)?;
+            for (clip, data) in &self.assets[index].clips {
+                let markers = source.markers.remove(clip).unwrap_or_default();
+                updates.push((
+                    index,
+                    clip.clone(),
+                    events::Track::compile(clip, data.seconds, markers)?,
+                ));
+            }
+            ensure!(source.markers.is_empty(), "unknown clip in mesh {name:?}");
+        }
+        for (index, name, track) in updates {
+            self.assets[index].clips.get_mut(&name).unwrap().events = track;
+        }
+        Ok(())
+    }
+
     pub fn assets(&self) -> impl ExactSizeIterator<Item = &Asset> {
         self.assets.iter()
     }

@@ -350,6 +350,8 @@ pub(crate) fn costs_between(old: &Stage, new: &Stage, reg: &Registry) -> BTreeSe
         }
         for (name, fields) in is.iter().flat_map(|rows| rows.iter()) {
             match was.and_then(|rows| rows.get(name)) {
+                Some(before) if kind == crate::animation::Rig::NAME && before != fields
+                    && crate::animation::markers_only(before, fields) => { costs.insert(Cost::Markers); }
                 Some(before) if before != fields => match known {
                     Some(known) => costs.extend(fields_between(before, fields).into_iter().map(|field| known.cost_of(field))),
                     None => drop(costs.insert(whole)),

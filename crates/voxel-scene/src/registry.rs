@@ -86,6 +86,9 @@ pub enum Cost {
     Effects,
     /// Spatial audio sources or clip assignments changed.
     Audio,
+    /// Only the authored event points changed. Geometry, poses, and
+    /// formation routes can stay resident.
+    Markers,
     /// A table goes to the graphics card again.
     Reupload,
     /// An animation rig or the geometry of one of its bones changed.

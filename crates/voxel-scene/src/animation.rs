@@ -2,6 +2,9 @@
 pub(crate) mod events;
 pub(crate) mod playback;
 pub(crate) mod root_motion;
+mod timeline;
+pub use timeline::{Channel, ClipPreview, Timeline};
+pub(crate) use timeline::markers_only;
 pub use root_motion::{MotionChannels, RootDelta, RootMotion};
 use crate::{kinds::Rot, Id, Part, Registry, Scene, WorldTransform};
 use anyhow::{ensure, Context, Result};
@@ -15,7 +18,7 @@ use voxel_engine::place::VoxelModel;
 
 const UNIT: f64 = voxel_engine::VOXEL_SIZE_M as f64;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Rig {
     pub parts: Vec<Bone>,
@@ -24,7 +27,7 @@ pub struct Rig {
 impl Part for Rig {
     const NAME: &'static str = "rig";
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Bone {
     pub name: String,
@@ -40,7 +43,7 @@ pub struct Bone {
     #[serde(default)]
     pub rot: Rot,
 }
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Clip {
     pub seconds: f64,
@@ -50,7 +53,7 @@ pub struct Clip {
     pub markers: Vec<Marker>,
     pub tracks: BTreeMap<String, Vec<Key>>,
 }
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Key {
     pub t: f64,
@@ -412,7 +415,10 @@ impl Scene {
 
 impl CompiledClip {
     fn sample(&self, part: usize, t: f64, looping: bool) -> Local {
-        let keys = &self.tracks[part];
+        Self::sample_keys(&self.tracks[part], t, self.duration, looping)
+    }
+
+    fn sample_keys(keys: &[(f64, DVec3, DQuat)], t: f64, duration: f64, looping: bool) -> Local {
         if keys.is_empty() {
             return (DVec3::ZERO, DQuat::IDENTITY);
         }
@@ -420,6 +426,11 @@ impl CompiledClip {
             return (keys[0].1, keys[0].2);
         }
         let i = keys.partition_point(|(s, _, _)| *s <= t);
+        // Gameplay wraps before the duration. Scrubbing can land on the
+        // exact last authored key, even for a nonmatching loop seam.
+        if i == keys.len() && t == keys[i - 1].0 {
+            return (keys[i - 1].1, keys[i - 1].2);
+        }
         let (a, b, time) = if i == 0 || i == keys.len() {
             if !looping {
                 let k = if i == 0 {
@@ -430,8 +441,8 @@ impl CompiledClip {
                 return (k.1, k.2);
             }
             let mut last = keys[keys.len() - 1];
-            last.0 -= self.duration;
-            (last, keys[0], if i == 0 { t } else { t - self.duration })
+            last.0 -= duration;
+            (last, keys[0], if i == 0 { t } else { t - duration })
         } else {
             (keys[i - 1], keys[i], t)
         };
@@ -670,11 +681,39 @@ impl Animations {
             .map(|m| (m.grid.grid().size, m.grid.voxels()))
     }
     pub fn pose(&self, seconds: f64, pieces: &mut Vec<Piece>) -> Result<()> {
+        self.pose_with_preview(seconds, pieces, None)
+    }
+
+    /// Sample a clip on one actor without restarting the other actors,
+    /// changing the game clock or entering a gameplay crossfade.
+    pub fn pose_with_preview(
+        &self,
+        seconds: f64,
+        pieces: &mut Vec<Piece>,
+        preview: Option<ClipPreview<'_>>,
+    ) -> Result<()> {
         ensure!(seconds.is_finite(), "nonfinite animation clock");
         pieces.clear();
         for a in self.actors.iter().filter(|a| a.enabled) {
-            let rig = self.rigs.get(a.rig).context("actor belongs to another rig table")?;
-            let locals = rig.locals(a, seconds)?;
+            let rig = self
+                .rigs
+                .get(a.rig)
+                .context("actor belongs to another rig table")?;
+            let locals = if let Some(p) =
+                preview.filter(|p| p.kind == ActorKind::Voxel && p.entity == a.id)
+            {
+                let clip = rig
+                    .clips
+                    .get(p.clip)
+                    .context("unknown voxel preview clip")?;
+                ensure!(p.time_s.is_finite(), "invalid preview time");
+                Locals {
+                    target: Sample::Clip(clip, p.time_s.clamp(0., clip.duration), clip.looping),
+                    from: None,
+                }
+            } else {
+                rig.locals(a, seconds)?
+            };
             ensure!(
                 a.root.rot.is_finite()
                     && a.root.rot.length_squared() > 1e-12
