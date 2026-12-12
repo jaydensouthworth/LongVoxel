@@ -3,8 +3,9 @@
 //! other runtime components are needed to play the resulting document.
 use crate::{
     file::{raw, raw_of},
-    kinds::LayerIs,
+    kinds::{LayerDef, LayerIs, PlacementBy},
     package::Staging,
+    registry::ParameterFields,
     Change, Fields, Ground, Layer, Overrides, Project, Registry, Role, Scene, Target,
 };
 use anyhow::{ensure, Context, Result};
@@ -110,48 +111,88 @@ impl Scene {
     }
 
     pub fn generator_parameters(&self) -> Result<GeneratorParameters> {
-        let (name, kind, with) = self.stage().generator()?;
-        let registered = self
-            .registry()
-            .generators
-            .get(kind.as_str())
-            .context("Unknown generator")?;
-        let fields = (registered.fields)(&with)?;
+        self.layer_parameters(self.stage().generator()?.0)
+    }
+
+    fn procedural(&self, layer: &str) -> Result<LayerIs> {
+        self.defs("layer")
+            .find(|(key, _)| *key == layer)
+            .with_context(|| format!("No layer {layer:?}"))?
+            .1
+            .to::<LayerDef>()
+            .map(|l| l.is)
+    }
+
+    fn parameters<'a>(
+        &'a self,
+        layer: &'a mut LayerIs,
+    ) -> Result<(
+        &'a str,
+        &'a mut Box<ron::value::RawValue>,
+        &'a ParameterFields,
+    )> {
+        match layer {
+            LayerIs::Generator { kind, with } => {
+                let registration = self
+                    .registry()
+                    .generators
+                    .get(kind.as_str())
+                    .context("Unknown generator")?;
+                Ok((kind, with, &registration.fields))
+            }
+            LayerIs::Placed {
+                by: PlacementBy::Rule { kind, with },
+                ..
+            } => {
+                let registration = self
+                    .registry()
+                    .rules
+                    .get(kind.as_str())
+                    .context("Unknown placement rule")?;
+                Ok((kind, with, &registration.fields))
+            }
+            _ => anyhow::bail!("Select a procedural layer"),
+        }
+    }
+
+    /// Reflected settings, including typed defaults, for game-defined
+    /// terrain and scatter rules. Manual placements and edit stores
+    /// have no procedural parameters.
+    pub fn layer_parameters(&self, name: &str) -> Result<GeneratorParameters> {
+        let mut layer = self.procedural(name)?;
+        let (kind, with, read) = self.parameters(&mut layer)?;
         Ok(GeneratorParameters {
             layer: name.into(),
-            kind,
-            fields,
+            kind: kind.into(),
+            fields: read(with)?,
         })
     }
 
-    /// The layer owns the complete generator specification. Change a
-    /// single parameter without rewriting other parameters or pinning
-    /// unrelated defaults. The returned edit works with plan_world_change.
     pub fn generator_change(&self, field: &str, value: &str) -> Result<Change> {
-        let (layer, kind, with) = self.stage().generator()?;
-        let registered = self
-            .registry()
-            .generators
-            .get(kind.as_str())
-            .context("Unknown generator")?;
-        let all = (registered.fields)(&with)?;
+        self.layer_parameter_change(self.stage().generator()?.0, field, value)
+    }
+
+    /// Change just one setting, leaving its siblings implicit when they
+    /// were implicit. The complete model list stays bound to a rule.
+    /// Apply with Scene::plan_world_change so generation runs off the UI.
+    pub fn layer_parameter_change(&self, name: &str, field: &str, value: &str) -> Result<Change> {
+        let mut layer = self.procedural(name)?;
+        let (kind, with, read) = self.parameters(&mut layer)?;
+        let all = read(with)?;
         ensure!(
             all.get(field).is_some(),
             "{kind} has no parameter {field:?}"
         );
         let mut written = with.into_rust::<Fields>()?;
         written.set(field, raw(value)?);
-        let updated = raw(&written.text())?;
-        let typed = (registered.fields)(&updated)?;
+        *with = raw(&written.text())?;
+        let typed = read(with)?;
         ensure!(all != typed, "{field} is unchanged");
         Ok(Change::Set {
-            target: Target::Def("layer".into(), layer.into()),
+            target: Target::Def("layer".into(), name.into()),
             kind: String::new(),
             field: "is".into(),
-            value: Some(raw_of(&LayerIs::Generator {
-                kind,
-                with: updated,
-            })?),
+            value: Some(raw_of(&layer)?),
         })
     }
 }

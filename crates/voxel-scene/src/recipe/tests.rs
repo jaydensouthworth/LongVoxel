@@ -263,3 +263,40 @@ fn save_as_carries_scene_local_templates_and_implicit_store_after_source_moves()
     assert!(again.asset_index()?.missing().next().is_none());
     Ok(())
 }
+
+#[test]
+fn array_rules_keep_models_and_restore_implicit_parameters_on_undo() -> Result<()> {
+    let reg = Registry::core();
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(&p.scene("arcade"), &reg, &Overrides::default())?;
+    let rule = |s: &Scene| s.layer_parameters("gallery");
+    let original = rule(&s)?;
+    assert_eq!(original.kind, "core:array");
+    let before = s.stage().defs_of::<LayerDef>()?[1].1.clone();
+    assert!(s.layer_parameter_change("props", "count", "(1,1)").is_err());
+    assert!(s
+        .layer_parameter_change("gallery", "count", "true")
+        .is_err());
+    assert!(s
+        .layer_parameter_change("gallery", "count", "(11,7)")
+        .is_err());
+    let change = s.layer_parameter_change("gallery", "count", "(2,3)")?;
+    let plan = s.plan_world_change(change)?;
+    let (undo, _) = plan.run()?.install(&mut s)?;
+    assert_eq!(
+        rule(&s)?
+            .fields
+            .get("count")
+            .unwrap()
+            .into_rust::<(u32, u32)>()?,
+        (2, 3)
+    );
+    let LayerIs::Placed { models, .. } = &s.stage().defs_of::<LayerDef>()?[1].1.is else {
+        panic!("lost placement")
+    };
+    assert_eq!(models, &["arch"]);
+    s.plan_world_change(undo)?.run()?.install(&mut s)?;
+    assert_eq!(rule(&s)?.fields, original.fields);
+    assert_eq!(s.stage().defs_of::<LayerDef>()?[1].1, before);
+    Ok(())
+}

@@ -335,8 +335,10 @@ pub(crate) struct Subsystem {
 }
 
 /// A registered generator: its parameters' key, and itself.
+pub(crate) type ParameterFields = Box<dyn Fn(&RawValue) -> Result<Fields> + Send + Sync>;
+
 pub(crate) struct Generator {
-    pub fields: Box<dyn Fn(&RawValue) -> Result<Fields> + Send + Sync>,
+    pub fields: ParameterFields,
     pub key: Box<dyn Fn(&RawValue) -> Result<u64> + Send + Sync>,
     pub make: Box<dyn Fn(&RawValue, &Tree, &Build) -> Result<Ground> + Send + Sync>,
 }
@@ -349,6 +351,7 @@ pub(crate) struct ModelMaker {
 }
 
 pub(crate) struct Rule {
+    pub fields: ParameterFields,
     pub key: ParameterKey,
     pub make: Box<dyn Fn(&RawValue, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>> + Send + Sync>,
 }
@@ -547,6 +550,7 @@ impl Registry {
         make: fn(&P, &Ground, &[Arc<dyn Prefab>], &Build) -> Result<Arc<dyn voxel_engine::place::Placements>>,
     ) {
         self.rules.insert(kind, Arc::new(Rule {
+            fields: Box::new(move |with| Fields::of(&read::<P>(kind, with)?)),
             key: Box::new(move |with| {
                 let value = read::<P>(kind, with)?;
                 Ok(match revision {
