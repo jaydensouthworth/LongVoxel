@@ -6,6 +6,8 @@ mod drainage;
 pub use drainage::Drainage;
 mod grid;
 pub use grid::{Cover, Index};
+mod layers;
+pub use layers::{Layers, Pillar};
 mod columns;
 pub use columns::{sample_columns, Column, Columns};
 mod raster;
