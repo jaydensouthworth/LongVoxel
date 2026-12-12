@@ -252,9 +252,12 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #ifdef TRACE_STATS
         stepped = true;
 #endif
-        if (any(lessThan(ip, ivec3(0)))) return h; // out of the tree
-#ifdef PRIMARY_STEP_LIMITS
-        if (t > tLimit) return h;
+#ifndef PRIMARY_STEP_LIMITS
+        if (any(lessThan(ip, ivec3(0)))) return h;
+#else
+        // Mirrored rays only leave through low faces. OR the sign bits
+        // for the same exit decision as the distance bound.
+        if ((ip.x | ip.y | ip.z) < 0 || t > tLimit) return h;
         if (t > tGap0) {
             // Restart from the root beyond the empty interval. The stack
             // for the old position cannot tell us which ancestors to pop.

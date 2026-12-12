@@ -536,3 +536,14 @@ covered 2,000, discarding the first 320 on each path.
 Both trials matched all 19 [image checks](#image-checks) byte for byte.
 The full-rate median gain of about 0.03 ms is small. The quarter-rate
 median gain is only a few microseconds. These are offscreen GPU timings.
+
+## Combining low-face and distance exits
+
+After a primary step, any negative coordinate exits the tree. Combining
+the sign-bit test with the distance bound changed no depth words or
+albedo pixels in the 19 checks. Three paired 1,600-frame flights with
+the same isolated settings reduced full-rate trace median from
+3.834–3.836 to 3.783–3.805 ms, and trace p99 from 5.477–5.496 to
+5.422–5.448 ms. At quarter rate the median fell from 1.379–1.380 to
+1.373–1.375 ms. The quarter-rate p99 ranges overlap. There is no change
+to the exit tests on sway and secondary rays.
