@@ -264,7 +264,25 @@ pub(super) fn tools(ui: &mut Ui, state: &State, tool: Tool, brush: bool) {
     ui.target(0., 0., w, ui.h, Action::Focus(Focus::Viewport));
     let mut x = 10.;
     if w > 560. {
-        ui.pane(focus, "^2", Icon::World, "scene", 112.);
+        if state.preview.is_some() {
+            let hot = ui.target(
+                2.,
+                0.,
+                108.,
+                ui.h,
+                Action::Camera(super::cameras::Command::Pilot),
+            );
+            ui.box_at(2., 1., 108., ui.h - 2., if hot { HOVER } else { ACTIVE });
+            ui.pane(
+                true,
+                "v",
+                Icon::Eye,
+                if hot { "exit" } else { "pilot" },
+                112.,
+            );
+        } else {
+            ui.pane(focus, "^2", Icon::World, "scene", 112.);
+        }
         ui.box_at(111., 10., 1., 20., EDGE);
         x = 122.;
     }

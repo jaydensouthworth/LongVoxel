@@ -1794,3 +1794,65 @@ fn drawing_editing_and_reordering_a_rotated_grounded_route_is_one_scene_change()
     assert_eq!(s.typed::<Formation>(id).unwrap().patrol, route);
     Ok(())
 }
+
+#[test]
+fn pilot_capture_and_cut_move_the_play_view_with_one_inverse() -> Result<()> {
+    let p = Project::find(Path::new(env!("CARGO_MANIFEST_DIR")))?;
+    let mut s = Scene::read(
+        &p.scene("waystation"),
+        &Registry::core(),
+        &Overrides::default(),
+    )?;
+    let mut e = Editor::default();
+    e.toggle(true);
+    e.mount(&s, None)?;
+    e.layout_docks(
+        vk::Extent2D {
+            width: 1760,
+            height: 1050,
+        },
+        1.,
+    );
+    let start = *s.start();
+    let old = s.start_view_id()?;
+    let mut camera = Camera {
+        pos: start.at.into(),
+        yaw: 1.,
+        pitch: 0.,
+        fov_y: 58f32.to_radians(),
+    };
+    e.studio.state.camera = Some(camera);
+    ex(&mut e, &mut s, "new camera Terrace")?;
+    let id = e.selected_id().unwrap();
+    assert_ne!(id, old);
+    assert_eq!(s.start_view_id()?, old);
+    camera.pos.y += 3.25;
+    camera.pitch = -0.7;
+    e.studio.state.camera = Some(camera);
+    ex(&mut e, &mut s, "shot")?;
+    assert_eq!(s.start_view_id()?, id);
+    let new = *s.start();
+    assert_eq!(new.at, camera.pos.to_array());
+    ex(&mut e, &mut s, "undo")?;
+    assert_eq!(s.start_view_id()?, old);
+    assert_eq!(s.typed::<Transform>(id).unwrap().at, start.at);
+    ex(&mut e, &mut s, "redo")?;
+    assert_eq!(*s.start(), new);
+    ex(&mut e, &mut s, "pilot view")?;
+    assert_eq!(e.preview_view(), Some(old));
+    keys(&mut e, &mut s, &[KeyV])?;
+    assert_eq!(e.preview_view(), None);
+    ex(&mut e, &mut s, "pilot Terrace")?;
+    assert_eq!(e.preview_view(), Some(id));
+    ex(&mut e, &mut s, "pilot")?;
+    assert_eq!(e.preview_view(), None);
+    ex(&mut e, &mut s, "select view")?;
+    send(&mut e, &mut s, KeyF, None, Mods::CONTROL | Mods::SHIFT)?;
+    assert_eq!(s.typed::<Transform>(old).unwrap().at, new.at);
+    assert_eq!(s.start_view_id()?, id);
+    ex(&mut e, &mut s, "spawn")?;
+    assert_eq!(s.start_view_id()?, old);
+    assert_eq!(*s.start(), new);
+    assert!(e.ex(&mut s, None, "pilot first").is_err());
+    Ok(())
+}

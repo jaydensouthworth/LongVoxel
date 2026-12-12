@@ -503,7 +503,24 @@ To measure moving-pointer costs on the authored Alpine scene, run `cargo test --
 
 ## Camera lenses and preview
 
-Select a camera in **Entities** and open its **View** component. Click `fov_deg` to set the vertical field of view in degrees, or `exposure` to set its linear brightness multiplier. **Enter** applies one field to the active authoring layer. **Esc** cancels the draft. Use **Ctrl+Z** and **Ctrl+Y** for undo and redo and **Ctrl+S** to save.
+In the docked editor use **Create → Camera** or `:new camera Terrace`
+to capture the current viewport. `:child camera Terrace` creates the
+camera under the selected parent. A green play triangle in the hierarchy
+marks the camera used at the start of Play.
+
+| Command | Action |
+| --- | --- |
+| `:pilot Terrace` | Look through Terrace. Use **V** in the Inspector or click **pilot** above the viewport to return. Moving in the viewport leaves the camera where it was. |
+| `:align` or **Ctrl+Shift+F** | Copy the viewport pose and FOV to the selected camera. Exposure and local scale stay unchanged. |
+| `:spawn` | Make the selected camera the Play camera, preserving both cameras' transforms. |
+| `:shot` | Align and assign the Play camera as one undoable edit. |
+
+Use the **View** component buttons for Pilot, Align and Set as Play.
+Each command accepts a camera name or ID. Type `:pilot ` for a list.
+Pilot a source camera, then type `:align Terrace` to copy that shot.
+While piloting, lens edits update the image immediately.
+
+In the compact viewer, select a camera in **Entities** and open its **View** component. Click `fov_deg` to set the vertical field of view in degrees, or `exposure` to set its linear brightness multiplier. **Enter** applies one field to the active authoring layer. **Esc** cancels the draft. Use **Ctrl+Z** and **Ctrl+Y** for undo and redo and **Ctrl+S** to save.
 
 Click **Preview camera** or press **V** on the View component to look through that camera at its composed world transform. FOV and exposure edits, undo and redo update this view immediately. Click **Return to editor**, press **V** again or leave the component to restore the previous editor pose and the spawn camera’s exposure. Editing the spawn camera also updates the default lens used in free flight.
 

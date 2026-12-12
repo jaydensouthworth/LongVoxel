@@ -44,6 +44,7 @@ impl Value {
 }
 enum Row {
     Section(String),
+    Camera(bool),
     Axes(usize, String, &'static [&'static str]),
     Single(usize),
 }
@@ -158,6 +159,11 @@ impl Inspector {
         self.rows.push(Row::Section(name.into()));
         !self.collapsed.contains(name)
     }
+    pub(super) fn has_camera(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| matches!(row,Row::Section(kind) if kind=="View"))
+    }
     pub fn update(&mut self, scene: &Scene, id: Option<Id>, height: f32) {
         self.page = (((height - TOP - 63.) / ROW).floor() as usize).max(1);
         self.scroll(0);
@@ -209,8 +215,15 @@ impl Inspector {
             }
         }
         for (kind, _) in &rec.parts.0 {
+            if kind == "Spawn" && rec.parts.get("View").is_some() {
+                continue;
+            }
             if kind == "Transform" || !self.section(kind) {
                 continue;
+            }
+            if kind == "View" {
+                self.rows
+                    .push(Row::Camera(rec.parts.get("Spawn").is_some()));
             }
             if let Some(fields) = scene.get(&target, kind) {
                 for (key, v) in &fields.0 {
@@ -706,6 +719,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
     {
         let y = TOP + (i - inspection.offset) as f32 * ROW;
         match line {
+            Row::Camera(start) => super::cameras::buttons(ui, y, *start, state.preview == selected),
             Row::Section(kind) => {
                 let hot = ui.target(6., y, w - 12., 28., Action::Toggle(i));
                 ui.box_at(1., y, w - 1., 27., if hot { HOVER } else { BAR });
@@ -721,7 +735,13 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<I
                 if kind == "Transform" {
                     ui.label(w - 64., y + 13., 50., Mono, 13., "local", MUTED);
                 } else if kind == "View" {
-                    let hot = ui.target(w - 112., y, 78., 27., Action::Preview);
+                    let hot = ui.target(
+                        w - 112.,
+                        y,
+                        78.,
+                        27.,
+                        Action::Camera(super::cameras::Command::Pilot),
+                    );
                     let active = state.preview == selected;
                     ui.icon(
                         Icon::Eye,

@@ -550,15 +550,7 @@ impl Editor {
             }
             Action::AddPart => self.prompt(Prompt::Command, "add ")?,
             Action::RemovePart(kind) => self.prompt(Prompt::Command, &format!("remove {kind}"))?,
-            Action::Preview => {
-                let selected = self.selected_id();
-                let state = &mut self.studio.state;
-                state.preview = if state.preview == selected {
-                    None
-                } else {
-                    selected
-                };
-            }
+            Action::Camera(op) => return self.camera_command(scene, live, op, ""),
             _ => unreachable!(),
         }
         Ok(Request::Handled)
@@ -620,6 +612,15 @@ impl Editor {
             "redo" => Action::Redo,
             "play" => Action::Play,
             "f" | "frame" => Action::Frame,
+            "pilot" | "align" | "spawn" | "shot" => {
+                let op = match head {
+                    "pilot" => cameras::Command::Pilot,
+                    "align" => cameras::Command::Align,
+                    "spawn" => cameras::Command::Spawn,
+                    _ => cameras::Command::Shot,
+                };
+                return self.camera_command(scene, live, op, arg);
+            }
             "" => return Ok(Request::Handled),
             "help" => Action::Prompt(Prompt::Command),
             "delete" => Action::Delete,
@@ -1130,6 +1131,9 @@ impl Editor {
             KeyJ if chord == Some(KeyW) || mods.alt_key() => Action::Focus(Focus::Assets),
             KeyK if chord == Some(KeyW) || mods.alt_key() => Action::Focus(Focus::Viewport),
             Semicolon if shift || text == Some(":") => Action::Prompt(Prompt::Command),
+            KeyF if mods.control_key() && mods.shift_key() => {
+                Action::Camera(cameras::Command::Align)
+            }
             KeyF if mods.control_key() => Action::Prompt(if focus == Focus::Assets {
                 Prompt::Assets
             } else {
@@ -1374,7 +1378,7 @@ impl Editor {
                                 ))
                             }
                             Backspace => Action::Property(controls::Control::Reset(ins.cursor)),
-                            KeyV => Action::Preview,
+                            KeyV => Action::Camera(cameras::Command::Pilot),
                             _ => return Ok(None),
                         }
                     }

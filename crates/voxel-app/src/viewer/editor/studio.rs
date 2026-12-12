@@ -2,6 +2,7 @@
 //! history as the viewport. Docks occupy window pixels outside the view.
 mod arrange;
 mod brush;
+mod cameras;
 mod chrome;
 mod color;
 mod command;
@@ -98,7 +99,7 @@ enum Action {
     Filter(Filter),
     Toggle(usize),
     Enabled,
-    Preview,
+    Camera(cameras::Command),
     AddPart,
     Create,
     Import,
@@ -193,6 +194,15 @@ impl State {
         self.input.as_ref().is_some_and(|i| i.prompt == p)
     }
     fn update(&mut self, scene: &Scene, selected: Option<Id>) {
+        if self.preview.is_some_and(|id| {
+            Some(id) != selected
+                || !scene.row_of(id).is_some_and(|i| {
+                    scene.stage().in_use(i)
+                        && scene.stage().entities()[i].parts.get("View").is_some()
+                })
+        }) {
+            self.preview = None;
+        }
         let l = self.layout;
         let s = l.scale as f32;
         self.tree.update(scene, selected, l.tree.h as f32 / s);

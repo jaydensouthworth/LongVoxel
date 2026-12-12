@@ -393,6 +393,7 @@ impl Editor {
                 .split = true;
                 m.command("Reset layout", ":layout", "layout");
                 m.action("Frame selection", "f", A::Frame).enabled = selected;
+                m.prompt("Look through camera...", ":pilot", "pilot ");
                 m.action(
                     if s.timeline.is_some() {
                         "Close timeline"
@@ -432,6 +433,12 @@ impl Editor {
             }
             Tab::Selection => {
                 m.action("Frame", "f", A::Frame);
+                if s.inspector.has_camera() {
+                    m.command("Pilot camera", "v", "pilot");
+                    m.command("Align to viewport", "^Sh-F", "align");
+                    m.command("Use for Play", ":spawn", "spawn");
+                    m.command("Align and use for Play", ":shot", "shot");
+                }
                 m.prompt("Rename...", "", "rename ");
                 m.action("Duplicate", "^D", A::Duplicate);
                 m.action("Toggle enabled", "", A::Enabled);

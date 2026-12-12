@@ -36,6 +36,14 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("disable", "Disable the selected branch", ""),
     ("grid", "Toggle work plane or :grid y 0 in metres", "\\"),
     ("frame", "Frame the selection", "f"),
+    (
+        "pilot ",
+        "Look through a camera, or return to the scene",
+        "v",
+    ),
+    ("align", "Align selected camera to the viewport", "^Sh-F"),
+    ("spawn", "Set the selected camera as the Play view", ""),
+    ("shot", "Align selected camera and use it for Play", ""),
     ("timeline", "Preview animation on the selected actor", "F8"),
     ("patrol", "Edit the selected formation route", ""),
     ("clip ", "Assign a clip to this actor", "Enter"),
@@ -198,12 +206,17 @@ impl Line {
                     add(name, "Voxel layer", true);
                 }
             }
-            "find" | "select" | "parent" => {
+            "find" | "select" | "parent" | "pilot" | "spawn" | "align" | "shot" => {
                 if head == "parent" && matches("/") {
                     add("/", "Scene root", true);
                 }
                 let mut emitted = 0;
                 for (i, r) in scene.stage().entities().iter().enumerate() {
+                    if matches!(head, "pilot" | "spawn" | "align" | "shot")
+                        && (r.parts.get("View").is_none() || !scene.stage().in_use(i))
+                    {
+                        continue;
+                    }
                     if head == "parent" && Some(i) == selected {
                         continue;
                     }

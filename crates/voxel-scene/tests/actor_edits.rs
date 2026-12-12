@@ -216,3 +216,73 @@ fn measure_formation_edits() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn camera_cut_and_align_are_atomic_through_scaled_parents_and_weak_layers() -> Result<()> {
+    use voxel_scene::{
+        kinds::{Spawn, View},
+        Layer, Stack, Start,
+    };
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../assets/scenes/walker/camera-cuts.scene.ron");
+    let content = r#"(format:1,name:"cuts",role:Scene,layers:[File("walker.scene.ron")],
+        entities:[
+         (id:"rig",parts:{"Transform":(at:(-2000000.,400.,1000000.),scale:1.75,rot:YawPitch(-57.,13.))}),
+         (id:"alt",parent:Some("rig"),parts:{"Transform":(scale:0.5),"View":(exposure:1.75)}),
+         (id:"muted",off:true,parts:{"View":()}),
+        ])"#;
+    let reg = Registry::core();
+    let over = Overrides::default();
+    let mut s = Scene::of(
+        Stack::open_layer(Layer::parse(&path, content)?, &reg, &over)?,
+        &reg,
+        &over,
+    )?;
+    let from = s.id("view").unwrap();
+    let to = s.id("alt").unwrap();
+    let old = *s.start();
+    assert_eq!(s.start_view_id()?, from);
+    assert!(s.start_view_change(s.id("muted").unwrap()).is_err());
+    assert!(s.start_view_change(s.id("rig").unwrap()).is_err());
+    let shot = Start {
+        at: [28.0625, 10.3125, -70000.125],
+        yaw_deg: 78.,
+        pitch_deg: -31.,
+        fov_deg: 76.,
+    };
+    assert!(s
+        .align_view_change(
+            to,
+            Start {
+                fov_deg: 0.,
+                ..shot
+            }
+        )
+        .is_err());
+    let edit = Change::Group(vec![
+        s.align_view_change(to, shot)?,
+        s.start_view_change(to)?,
+    ]);
+    let undo = s.apply(edit)?;
+    assert_eq!(s.start_view_id()?, to);
+    assert_eq!(s.typed::<Transform>(to).unwrap().scale, 0.5);
+    assert_eq!(s.typed::<View>(to).unwrap().exposure, 1.75);
+    assert_eq!(s.env().exposure, 1.75);
+    assert!(s.typed::<Spawn>(from).is_none());
+    let start = *s.start();
+    for (expect, actual) in shot.at.into_iter().zip(start.at) {
+        assert!((expect - actual).abs() < 1e-8);
+    }
+    assert!(
+        (start.yaw_deg - shot.yaw_deg).abs() < 1e-4
+            && (start.pitch_deg - shot.pitch_deg).abs() < 1e-4
+    );
+    assert_eq!(start.fov_deg, shot.fov_deg);
+    let redo = s.apply(undo)?;
+    assert_eq!(*s.start(), old);
+    assert_eq!(s.start_view_id()?, from);
+    assert!(!s.has_unsaved_changes());
+    s.apply(redo)?;
+    assert_eq!(*s.start(), start);
+    Ok(())
+}

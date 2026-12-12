@@ -42,6 +42,7 @@ use crate::Part;
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use ron::value::RawValue;
 use std::collections::{BTreeSet, HashMap};
+mod camera;
 mod component;
 pub use component::{TransformHistory, TransformPreview};
 mod entities;

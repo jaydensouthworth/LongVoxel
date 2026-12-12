@@ -146,7 +146,10 @@ impl Route {
             WHITE,
         );
         let suffix = if n == 1 { "" } else { "s" };
-        let info = format!("{n} point{suffix}   {distance:.1} m   {:.2} m/s", self.speed);
+        let info = format!(
+            "{n} point{suffix}   {distance:.1} m   {:.2} m/s",
+            self.speed
+        );
         ui.label(15., 92., w - 27., Mono, 14., &info, MUTED);
         let y = 118.;
         let table = y + 18.;

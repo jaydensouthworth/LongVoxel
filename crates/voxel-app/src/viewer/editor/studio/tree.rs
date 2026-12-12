@@ -366,6 +366,8 @@ pub(super) fn draw(
         };
         let icon = if !enabled {
             Some(Icon::Close)
+        } else if rec.parts.get("Spawn").is_some() {
+            Some(Icon::Play)
         } else if rec.from.is_some() {
             Some(Icon::Link)
         } else {
