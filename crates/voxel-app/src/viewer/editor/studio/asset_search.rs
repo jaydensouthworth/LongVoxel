@@ -7,6 +7,10 @@ pub(super) struct Key {
 }
 
 impl Key {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub fn new(name: &str, path: &str) -> Self {
         Self {
             name: name.to_lowercase(),

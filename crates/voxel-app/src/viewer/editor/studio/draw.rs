@@ -302,6 +302,20 @@ impl Ui<'_> {
         if room >= count {
             return Cow::Borrowed(text);
         }
+        if path && room >= 6 {
+            let mut used = 2;
+            let mut tail = text.len();
+            for segment in text.rsplit('/') {
+                used += segment.chars().count() + 1;
+                if used > room {
+                    break;
+                }
+                tail = tail.saturating_sub(segment.len() + 1);
+            }
+            if tail > 0 && tail < text.len() {
+                return Cow::Owned(format!("..{}", &text[tail..]));
+            }
+        }
         let dots = if room > 4 { ".." } else { "" };
         let start = if path {
             0

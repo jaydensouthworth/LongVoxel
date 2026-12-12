@@ -473,7 +473,17 @@ impl Editor {
                 m.action("Play", "F5", A::Play).split = true;
             }
             Tab::Assets => {
-                m.action("Search assets...", "/", A::Prompt(Prompt::Assets));
+                m.action(
+                    "Project library",
+                    "P",
+                    A::Project(super::library::Control::Open),
+                );
+                m.action(
+                    "Find in project...",
+                    "^Shift+P",
+                    A::Project(super::library::Control::Search),
+                );
+                m.action("Search scene assets...", "/", A::Prompt(Prompt::Assets));
                 m.action(
                     if s.gallery.list {
                         "Show thumbnails"

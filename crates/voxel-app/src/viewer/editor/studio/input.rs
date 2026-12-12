@@ -99,6 +99,12 @@ impl Editor {
                 Focus::Assets,
                 Input::new(p, self.studio.state.package_mut()?.output.clone(), true),
             ),
+            Prompt::Project => {
+                let panel = &self.studio.state.library;
+                let mut input = Input::new(p, panel.query().to_owned(), true);
+                input.asset_position = Some(panel.position());
+                (Focus::Assets, input)
+            }
             Prompt::References => (
                 Focus::Assets,
                 Input::new(
@@ -182,6 +188,7 @@ impl Editor {
                     panel.log.filter();
                 }
             }
+            Prompt::Project => state.library.search(value),
             Prompt::References => {
                 if let Some(panel) = state.references_mut() {
                     panel.filter(value);
@@ -219,6 +226,10 @@ impl Editor {
             self.filter_dock(input.prompt, &input.original);
             if input.prompt == Prompt::Assets {
                 self.studio.state.gallery.restore = input.asset_position;
+            } else if input.prompt == Prompt::Project {
+                if let Some(position) = input.asset_position {
+                    self.studio.state.library.restore_position(position);
+                }
             }
             self.status(None);
             return Ok(Request::Handled);
@@ -252,7 +263,7 @@ impl Editor {
                             .context("No matching entities")?;
                         self.select_dock_row(scene, live, first)?;
                     }
-                    Prompt::Log | Prompt::References | Prompt::Fields => {}
+                    Prompt::Log | Prompt::References | Prompt::Project | Prompt::Fields => {}
                     Prompt::Output => self
                         .studio
                         .state
@@ -361,7 +372,7 @@ impl Editor {
         Ok(())
     }
 
-    fn open_dock_asset(&mut self, scene: &Scene) -> Result<()> {
+    pub(super) fn open_dock_asset(&mut self, scene: &Scene) -> Result<()> {
         let (kind, name) = self
             .studio
             .state
@@ -611,6 +622,7 @@ impl Editor {
                 self.focus_dock(Focus::Assets);
                 self.studio.state.gallery.filter(filter);
             }
+            Action::Project(control) => return self.library_control(scene, control),
             Action::AssetList => {
                 self.focus_dock(Focus::Assets);
                 let gallery = &mut self.studio.state.gallery;
@@ -671,6 +683,13 @@ impl Editor {
             .split_once(char::is_whitespace)
             .map_or((cmd.trim(), ""), |(a, b)| (a, b.trim()));
         let action = match head {
+            "project" => {
+                let result = self.library_control(scene, library::Control::Open)?;
+                if !arg.is_empty() {
+                    self.studio.state.library.search_project(arg);
+                }
+                return Ok(result);
+            }
             "definitions" | "uses" | "inputs" | "audit" => {
                 return self.find_references(scene, head, arg)
             }
@@ -1227,6 +1246,9 @@ impl Editor {
             }
         }
         if chord != Some(KeyW) {
+            if let Some(action) = self.library_key(key, mods, chord == Some(KeyG), count, repeat) {
+                return self.perform(scene, live, action).map(Some);
+            }
             if let Some(op) = self.diagnostic_key(key, mods, chord == Some(KeyG), count, repeat) {
                 return self.diagnostic(op).map(Some);
             }
@@ -1646,7 +1668,11 @@ impl Editor {
             action,
             Action::Focus(_)
                 | Action::Prompt(
-                    Prompt::Assets | Prompt::Tree | Prompt::References | Prompt::Fields
+                    Prompt::Assets
+                        | Prompt::Tree
+                        | Prompt::References
+                        | Prompt::Project
+                        | Prompt::Fields
                 )
         ) && self.palette.is_some()
         {
@@ -1831,7 +1857,10 @@ impl Editor {
         if let Some(input) = state.input.take() {
             // A property hit is indexed in the currently filtered list.
             // Commit that search on click. Esc still restores the old one.
-            if !matches!(input.prompt, Prompt::Fields | Prompt::Assets) {
+            if !matches!(
+                input.prompt,
+                Prompt::Fields | Prompt::Assets | Prompt::Project
+            ) {
                 self.filter_dock(input.prompt, &input.original);
             }
         }
@@ -2044,6 +2073,10 @@ impl Editor {
                 if state.input.is_none() && !panel.dragging() {
                     panel.scroll(lines);
                 }
+            } else if state.library_open() {
+                state
+                    .library
+                    .wheel(((p[0] - f64::from(l.assets.x)) / l.scale) as f32, lines);
             } else if let Some(panel) = &mut state.detail {
                 panel.scroll(lines, state.package.as_deref_mut());
             } else {

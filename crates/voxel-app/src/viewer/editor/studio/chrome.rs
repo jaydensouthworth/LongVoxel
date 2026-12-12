@@ -508,6 +508,7 @@ pub(super) fn status(
         }
         Focus::Assets if matches!(state.detail, Some(super::Detail::Sources(_))) => "sources",
         Focus::Assets if state.package_open() => "build",
+        Focus::Assets if state.library_open() => "project",
         Focus::Assets if state.references().is_some() => "refs",
         Focus::Assets if state.prefab().is_some() => "prefab",
         Focus::Assets if state.timeline.is_some() => "timeline",
@@ -635,6 +636,16 @@ pub(super) fn status(
             "x  Cancel build    Esc  Hide"
         } else {
             "j k  Scene   Space  Include   Enter  Entry   a  All   o  Output   p  Player   s  Sources   v  Verify   ^Enter  Build"
+        }
+    } else if state.library_open() && state.focus == Focus::Assets {
+        if state.editing(Prompt::Project) {
+            "Enter  Keep    Esc  Cancel    t:model   path:kits   ext:vox   is:source   -name:old"
+        } else {
+            if w > 1390. {
+                "h l  Pane   j k  Move   /  Find   Enter  Open   Space  Pin   [ ]  History   U  Uses   R  Refresh   P  Assets"
+            } else {
+                "h l  Pane   j k  Move   /  Find   Enter  Open   Space  Pin   [ ]  History   P  Assets"
+            }
         }
     } else if state.references().is_some() && state.focus == Focus::Assets {
         if state.editing(Prompt::References) {

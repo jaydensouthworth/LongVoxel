@@ -1,0 +1,465 @@
+//! The project library includes source files before their first import.
+//! Keep all filesystem access and dependency walks off the UI thread.
+use super::super::{asset_search::Key, gallery::Filter, icons::Icon, project};
+use super::{Bookmarks, Id};
+use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+    Arc,
+};
+use voxel_scene::{assets::FileRole, Scene};
+
+pub(super) struct Worker {
+    pub rx: Receiver<Result<Index>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+}
+
+impl Worker {
+    pub fn start(scene: &Scene) -> Result<Self> {
+        let scan = project::Scan::new(scene);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = cancelled.clone();
+        let (tx, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("lv-project-library".into())
+            .spawn(move || {
+                let load = || -> Result<Option<Index>> {
+                    let Some(snapshot) = scan.read(&cancel)? else {
+                        return Ok(None);
+                    };
+                    Ok(Some(Index::scan(snapshot, &cancel)))
+                };
+                if let Some(result) = load().transpose() {
+                    if !cancel.load(Ordering::Relaxed) {
+                        let _ = tx.send(result);
+                    }
+                }
+            })?;
+        Ok(Self { rx, cancelled })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Item {
+    Definition {
+        kind: String,
+        owner: String,
+        filter: Option<Filter>,
+    },
+    Scene(String),
+    Source,
+    Cooked,
+    Layer,
+    File,
+}
+
+pub(super) struct Entry {
+    pub item: Item,
+    pub name: String,
+    pub path: String,
+    pub file: PathBuf,
+    pub kind: String,
+    pub key: Key,
+    pub aliases: String,
+    pub states: String,
+    pub current: bool,
+    pub missing: bool,
+    pub linked: bool,
+    pub uses: usize,
+    pub size: Option<u64>,
+    pub folder: usize,
+}
+
+fn filter(kind: &str) -> Option<Filter> {
+    Some(match kind {
+        "model" => Filter::Models,
+        "template" => Filter::Prefabs,
+        "mesh" => Filter::Meshes,
+        "sound" => Filter::Sounds,
+        "rig" => Filter::Rigs,
+        "material" => Filter::Materials,
+        _ => return None,
+    })
+}
+
+impl Entry {
+    pub fn id(&self) -> Id {
+        let asset = match &self.item {
+            Item::Definition { kind, .. } => Some((kind.clone(), self.name.clone())),
+            _ => None,
+        };
+        Id {
+            path: self.path.clone(),
+            asset,
+        }
+    }
+
+    pub fn icon(&self) -> (Icon, super::super::draw::Color) {
+        use super::super::draw::{ACCENT, BLUE, GOLD, MUTED, PURPLE};
+        match &self.item {
+            Item::Definition {
+                filter: Some(kind), ..
+            } => kind.icon(),
+            Item::Scene(_) => (Icon::World, ACCENT),
+            Item::Layer => (Icon::Layers, PURPLE),
+            Item::Source => (Icon::Import, GOLD),
+            Item::Cooked => (Icon::Cube, BLUE),
+            _ => (Icon::Link, MUTED),
+        }
+    }
+
+    fn update_states(&mut self) {
+        self.states.clear();
+        let state = match self.item {
+            Item::Definition { .. } => "definition asset",
+            Item::Scene(_) => "scene file",
+            Item::Source => "source file",
+            Item::Cooked => "cooked file",
+            Item::Layer => "layer file",
+            Item::File => "file",
+        };
+        self.states.push_str(state);
+        if self.current {
+            self.states.push_str(" current");
+        }
+        if self.missing {
+            self.states.push_str(" missing");
+        }
+        if self.linked {
+            self.states.push_str(" linked");
+        }
+        if self.item == Item::Source && !self.linked {
+            self.states.push_str(" unlinked");
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Folder {
+    pub path: String,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub count: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Index {
+    pub rows: Vec<Entry>,
+    pub folders: Vec<Folder>,
+    pub preferences: Option<PathBuf>,
+    pub bookmarks: Bookmarks,
+    pub warnings: Vec<String>,
+}
+
+fn short(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn file_kind(path: &Path) -> Option<(Item, &'static str, &'static str)> {
+    let file = path.file_name()?.to_str()?.to_ascii_lowercase();
+    if file.ends_with(".import.ron") {
+        return Some((Item::Source, "recipe", "source recipe import"));
+    }
+    if file.ends_with(".scene.ron") {
+        return Some((Item::Layer, "scene", "scene scenes layer"));
+    }
+    if file.ends_with(".layer.ron") || file.ends_with(".defs.ron") {
+        return Some((Item::Layer, "layer", "layer layers"));
+    }
+    Some(match file.rsplit_once('.')?.1 {
+        "vox" => (Item::Source, "VOX", "source vox model voxel"),
+        "obj" => (Item::Source, "OBJ", "source obj model voxel"),
+        "glb" => (Item::Source, "GLB", "source glb mesh"),
+        "wav" => (Item::Source, "WAV", "source wav sound audio"),
+        "lvm" => (Item::Cooked, "LVM", "lvm model voxel"),
+        "mtl" => (Item::File, "MTL", "mtl file"),
+        _ => return None,
+    })
+}
+
+#[derive(Default)]
+struct File {
+    scene: Option<String>,
+    current: bool,
+    uses: usize,
+    layer: bool,
+    linked: bool,
+}
+
+impl Index {
+    fn scan(snapshot: project::Snapshot, cancel: &AtomicBool) -> Self {
+        let project::Snapshot {
+            active,
+            root,
+            project,
+            documents,
+            sources,
+        } = snapshot;
+        let mut index = Self::default();
+        for (id, issue) in sources.failed {
+            index.warnings.push(format!("{id} / {issue}"));
+        }
+        let mut files = BTreeMap::<PathBuf, File>::new();
+        for (id, path) in documents {
+            let file = files.entry(path).or_default();
+            file.current = id == active;
+            file.scene = Some(id);
+        }
+        let mut definitions = HashMap::new();
+        for (owner, scan) in sources.scenes {
+            let current = owner == active;
+            for (path, links) in scan.files {
+                if links
+                    .iter()
+                    .all(|u| u.role.directory() || u.role == FileRole::ImportMetadata)
+                {
+                    continue;
+                }
+                let file = files.entry(path).or_default();
+                file.uses += links.len();
+                file.linked = true;
+                file.current |= current;
+                file.layer |= links
+                    .iter()
+                    .any(|u| matches!(u.role, FileRole::SceneLayer | FileRole::Template));
+            }
+            for (asset, definition) in scan.definitions {
+                let Some(source) = definition.defined_in else {
+                    continue;
+                };
+                let key = (source.clone(), asset.kind.clone(), asset.name.clone());
+                let uses = definition.entities.len();
+                if let Some(&row) = definitions.get(&key) {
+                    let existing: &mut Entry = &mut index.rows[row];
+                    if current {
+                        if let Item::Definition { owner: first, .. } = &mut existing.item {
+                            first.clone_from(&owner);
+                        }
+                        existing.current = true;
+                    }
+                    existing.uses += uses;
+                    continue;
+                }
+                definitions.insert(key, index.rows.len());
+                let path = short(&root, &source);
+                let filter = filter(&asset.kind);
+                let kind = if asset.kind == "template" {
+                    "prefab".into()
+                } else {
+                    asset.kind.clone()
+                };
+                index.rows.push(Entry {
+                    key: Key::new(&asset.name, &path),
+                    name: asset.name,
+                    path,
+                    file: source,
+                    aliases: filter
+                        .map_or_else(|| asset.kind.to_lowercase(), |k| k.aliases().to_owned()),
+                    item: Item::Definition {
+                        kind: asset.kind,
+                        owner: owner.clone(),
+                        filter,
+                    },
+                    kind,
+                    states: String::new(),
+                    current,
+                    missing: false,
+                    linked: true,
+                    uses,
+                    size: None,
+                    folder: 0,
+                });
+            }
+            if cancel.load(Ordering::Relaxed) {
+                return index;
+            }
+        }
+        let mut roots = vec![];
+        if let Some(p) = &project {
+            roots.push(p.scenes_dir.clone());
+            let assets = p.root.join("assets");
+            if assets.is_dir() {
+                roots.push(assets);
+            }
+            let prefs = p.cache_dir.join("editor/project-library.ron");
+            if prefs.is_file() {
+                match Bookmarks::read(&prefs) {
+                    Ok(b) => index.bookmarks = b,
+                    Err(e) => index.warnings.push(format!("Library bookmarks / {e:#}")),
+                }
+            }
+            index.preferences = Some(prefs);
+        } else {
+            roots.push(root.clone());
+        }
+        let mut visited = HashSet::new();
+        while let Some(folder) = roots.pop() {
+            if cancel.load(Ordering::Relaxed) {
+                return index;
+            }
+            if project.as_ref().is_some_and(|p| folder == p.cache_dir)
+                || !visited.insert(folder.clone())
+            {
+                continue;
+            }
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    index
+                        .warnings
+                        .push(format!("{} / {e}", short(&root, &folder)));
+                    continue;
+                }
+            };
+            for item in entries {
+                if cancel.load(Ordering::Relaxed) {
+                    return index;
+                }
+                let (path, ty) = match item.and_then(|e| Ok((e.path(), e.file_type()?))) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        index
+                            .warnings
+                            .push(format!("{} / {e}", short(&root, &folder)));
+                        continue;
+                    }
+                };
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                if name.starts_with('.') || ty.is_symlink() {
+                    continue;
+                }
+                if ty.is_dir() {
+                    if !name.ends_with(".edits")
+                        && !matches!(name.as_ref(), "target" | "node_modules" | "screenshots")
+                    {
+                        roots.push(path);
+                    }
+                } else if ty.is_file() && file_kind(&path).is_some() {
+                    files.entry(path).or_default();
+                }
+            }
+        }
+        for (file, info) in files {
+            if cancel.load(Ordering::Relaxed) {
+                return index;
+            }
+            let (item, kind, aliases) = if let Some(id) = info.scene {
+                (Item::Scene(id), "scene", "scene scenes")
+            } else if info.layer {
+                (Item::Layer, "layer", "layer layers")
+            } else {
+                file_kind(&file).unwrap_or((Item::File, "file", "file"))
+            };
+            let name = file
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let path = short(&root, &file);
+            let size = file.metadata().ok().map(|m| m.len());
+            index.rows.push(Entry {
+                key: Key::new(&name, &path),
+                name,
+                path,
+                file,
+                item,
+                kind: kind.into(),
+                aliases: aliases.into(),
+                states: String::new(),
+                current: info.current,
+                missing: size.is_none(),
+                linked: info.linked,
+                uses: info.uses,
+                size,
+                folder: 0,
+            });
+        }
+        index.organize();
+        index
+    }
+}
+
+impl Index {
+    fn organize(&mut self) {
+        let mut by_path = BTreeSet::new();
+        for row in &self.rows {
+            let mut path = row.path.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent.is_empty() || !by_path.insert(parent) {
+                    break;
+                }
+                path = parent;
+            }
+        }
+        self.folders.push(Folder::default());
+        let mut lookup = HashMap::from([("", 0)]);
+        for path in by_path {
+            let at = self.folders.len();
+            let parent = path.rsplit_once('/').map_or(0, |(p, _)| lookup[p]);
+            self.folders[parent].children.push(at);
+            self.folders.push(Folder {
+                path: path.to_owned(),
+                parent: Some(parent),
+                ..Folder::default()
+            });
+            lookup.insert(path, at);
+        }
+        let locations = self
+            .rows
+            .iter()
+            .map(|row| {
+                row.path
+                    .rsplit_once('/')
+                    .map_or(0, |(path, _)| lookup[path])
+            })
+            .collect::<Vec<_>>();
+        drop(lookup);
+        for (row, folder) in self.rows.iter_mut().zip(locations) {
+            row.folder = folder;
+            self.folders[folder].count += 1;
+            row.update_states();
+        }
+        for at in (1..self.folders.len()).rev() {
+            let parent = self.folders[at].parent.unwrap();
+            self.folders[parent].count += self.folders[at].count;
+        }
+        self.rows.sort_by_cached_key(|row| row.name.to_lowercase());
+    }
+
+    pub fn folder(&self, path: &str) -> usize {
+        self.folders
+            .binary_search_by(|f| f.path.as_str().cmp(path))
+            .unwrap_or(0)
+    }
+
+    pub fn find(&self, id: &Id) -> Option<usize> {
+        let name = id
+            .asset
+            .as_ref()
+            .map_or_else(
+                || id.path.rsplit('/').next().unwrap_or_default(),
+                |(_, name)| name.as_str(),
+            )
+            .to_lowercase();
+        let start = self
+            .rows
+            .partition_point(|entry| entry.key.name() < name.as_str());
+        self.rows[start..]
+            .iter()
+            .take_while(|e| e.key.name() == name)
+            .position(|e| e.id() == *id)
+            .map(|i| i + start)
+    }
+}

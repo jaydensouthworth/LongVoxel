@@ -1,6 +1,7 @@
 //! The window editor. Authored edits go through the same scene and undo
 //! history as the viewport. Docks occupy window pixels outside the view.
 mod arrange;
+mod asset_search;
 mod brush;
 mod cameras;
 mod chrome;
@@ -10,14 +11,13 @@ mod controls;
 mod diagnostics;
 mod draw;
 mod files;
-mod asset_search;
 mod gallery;
-mod scroll;
 mod icons;
 mod input;
 mod inspector;
 mod layers;
 mod layout;
+mod library;
 mod material;
 mod media;
 mod menu;
@@ -26,8 +26,10 @@ mod package;
 mod patrol;
 mod place;
 mod prefab;
+mod project;
 mod references;
 mod region;
+mod scroll;
 mod source;
 mod thumbnail;
 mod timeline;
@@ -67,6 +69,7 @@ enum Prompt {
     Tree,
     Fields,
     Assets,
+    Project,
     References,
     Output,
     Log,
@@ -120,6 +123,7 @@ enum Action {
     Listen(usize),
     Filter(Filter),
     AssetList,
+    Project(library::Control),
     Scroll(scroll::Track),
     InspectAsset(usize),
     Toggle(usize),
@@ -188,6 +192,7 @@ struct State {
     world: Option<world::World>,
     material: Option<material::Draft>,
     gallery: gallery::Gallery,
+    library: library::Library,
     watch: watch::Watch,
     history: diagnostics::History,
     audition: voxel_audio::Audition,
@@ -230,10 +235,12 @@ enum Detail {
     Sources(watch::Panel),
     Diagnostic(Box<diagnostics::Panel>),
     Package,
+    Library,
 }
 impl Detail {
     fn scroll(&mut self, lines: isize, package: Option<&mut package::Panel>) {
         match self {
+            Self::Library => {} // Independent folder and result areas handle the wheel.
             Self::Prefab(p) => p.scroll(lines),
             Self::References(p) => p.scroll(lines),
             Self::Sources(p) => p.scroll(lines),
@@ -248,6 +255,7 @@ impl Detail {
 
     fn draw(&self, ui: &mut draw::Ui, state: &State, scene: &Scene) {
         match self {
+            Self::Library => state.library.draw(ui, state),
             Self::Prefab(p) => p.draw(ui, state, scene),
             Self::References(p) => p.draw(ui, state, scene),
             Self::Sources(p) => p.draw(ui, state, scene),
@@ -306,6 +314,9 @@ impl State {
                 Some(Detail::References(panel)) => panel.layout(l.assets.h as f32 / s),
                 Some(Detail::Sources(panel)) => panel.layout(l.assets.h as f32 / s),
                 Some(Detail::Diagnostic(_)) => {}
+                Some(Detail::Library) => self
+                    .library
+                    .layout(l.assets.w as f32 / s, l.assets.h as f32 / s),
                 Some(Detail::Package) => {
                     if let Some(panel) = &mut self.package {
                         panel.layout(l.assets.h as f32 / s);
@@ -669,6 +680,11 @@ impl Editor {
         let selected = self.selected_id();
         if self.studio.state.package.as_mut().is_some_and(|p| p.poll()) {
             self.studio.state.repaint |= STATUS | (1 << 4);
+        }
+        let state = &mut self.studio.state;
+        let visible = state.library_open();
+        if state.library.poll(scene, visible) {
+            state.dirty = true;
         }
         if let Some(Detail::References(panel)) = &mut self.studio.state.detail {
             if panel.poll() {

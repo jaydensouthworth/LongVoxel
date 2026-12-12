@@ -14,7 +14,7 @@ use voxel_scene::{
 };
 use winit::keyboard::{KeyCode::*, ModifiersState as Mods};
 
-fn send(
+pub(super) fn send(
     e: &mut Editor,
     s: &mut Scene,
     code: KeyCode,
@@ -31,19 +31,19 @@ fn send(
     Ok(())
 }
 
-fn keys(e: &mut Editor, s: &mut Scene, codes: &[KeyCode]) -> Result<()> {
+pub(super) fn keys(e: &mut Editor, s: &mut Scene, codes: &[KeyCode]) -> Result<()> {
     for &key in codes {
         send(e, s, key, None, Mods::empty())?;
     }
     Ok(())
 }
 
-fn enter(e: &mut Editor, s: &mut Scene, text: &str) -> Result<()> {
+pub(super) fn enter(e: &mut Editor, s: &mut Scene, text: &str) -> Result<()> {
     send(e, s, KeyX, Some(text), Mods::empty())?;
     keys(e, s, &[Enter])
 }
 
-fn ex(e: &mut Editor, s: &mut Scene, cmd: &str) -> Result<()> {
+pub(super) fn ex(e: &mut Editor, s: &mut Scene, cmd: &str) -> Result<()> {
     send(e, s, Semicolon, Some(":"), Mods::SHIFT)?;
     enter(e, s, cmd)
 }
@@ -468,7 +468,7 @@ fn switching_documents_protects_edits_and_restores_focus() -> Result<()> {
     Ok(())
 }
 
-fn starter(template: &str) -> Result<(std::path::PathBuf, Scene, Editor, vk::Rect2D, Camera)> {
+pub(super) fn starter(template: &str) -> Result<(std::path::PathBuf, Scene, Editor, vk::Rect2D, Camera)> {
     let dir = std::env::temp_dir().join(format!("lv-start-{}", voxel_scene::IdText::mint()));
     std::fs::create_dir(&dir)?;
     std::fs::write(

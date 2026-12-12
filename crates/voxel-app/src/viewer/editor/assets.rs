@@ -16,7 +16,7 @@ use glam::DVec3;
 use voxel_engine::source::PrefabGrid;
 use voxel_scene::{
     file::Record,
-    kinds::{LayerDef, LayerIs, ModelDef, Placed, PlacementBy, Transform},
+    kinds::{LayerDef, LayerIs, Placed, PlacementBy, Transform},
     Change, Fields, IdText, Part,
 };
 use winit::keyboard::{KeyCode, ModifiersState};
@@ -62,14 +62,8 @@ pub(super) struct Palette {
     queried: Option<Query>,
 }
 impl Palette {
-    fn open(scene: &Scene) -> Result<Self> {
-        let names = scene
-            .stage()
-            .defs_of::<ModelDef>()?
-            .into_iter()
-            .map(|(name, _)| name.to_owned())
-            .collect();
-        let layers: Vec<_> = scene
+    fn placement_layers(scene: &Scene) -> Result<Vec<String>> {
+        Ok(scene
             .stage()
             .defs_of::<LayerDef>()?
             .into_iter()
@@ -83,7 +77,14 @@ impl Palette {
                 )
                 .then(|| name.to_owned())
             })
-            .collect();
+            .collect())
+    }
+
+    fn open(scene: &Scene) -> Result<Self> {
+        // The picker needs names only. Decoding every generator or source
+        // path here made even placing a single prefab scale with all models.
+        let names = scene.defs("model").map(|(name, _)| name.to_owned()).collect();
+        let layers = Self::placement_layers(scene)?;
         let layer = layers.len().saturating_sub(1);
         let target = &scene.stack().layers()[scene.stack().target()];
         let source = target
@@ -632,7 +633,7 @@ impl Editor {
         };
         self.apply_and_select(scene, change, Some(id))?;
         if settings.repeat {
-            let layers = Palette::open(scene)?.layers;
+            let layers = Palette::placement_layers(scene)?;
             if let Some(p) = &mut self.palette {
                 p.layers = layers;
                 // A placement changed the scene revision, but not its

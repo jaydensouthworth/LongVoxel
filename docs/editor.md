@@ -286,6 +286,35 @@ a filter and **Esc** while typing to recover the previous filter, selection
 and scroll position. Outside the text field **Esc** clears an active filter.
 The list shows the defining layer. A shortened name keeps its suffix visible.
 
+## Project library
+
+**Shift+P** switches between scene assets and Project. **Ctrl+Shift+P**
+starts a project-wide search. The command `:project t:scene` shows all
+scenes. **Ctrl+Shift+F** still aligns a selected camera. The scene view
+remains live and the inspector stays available.
+
+The library scans the project's `assets/` and configured scene folders on a
+worker. It merges referenced files outside those folders, skips links
+during directory traversal, and includes unsaved definitions and unloaded
+regions. A shared definition is listed once. Broken scenes report issues
+while the other scenes remain accessible. **Shift+R** refreshes the index
+after external changes. Use `:audit` for the dependency report.
+
+| Task | Controls |
+| --- | --- |
+| Search | **/**, then terms like `path:"market square" ext:vox -arch_02`. **Enter** keeps the search. **Esc** cancels while typing, then clears an active filter. |
+| Narrow the list | Use `t:model`, `t:prefab`, `t:sound`, `t:scene`, `is:definition`, `is:current`, `is:source`, `is:unlinked` or `is:missing`. Both folders and names are searchable. |
+| Navigate | **h/l** move between folders and items. Use **j/k**, **gg**, **G**, counts and **Page Up/Down**. **Enter** on a folder includes its subfolders. **Backspace** goes up. **o** locates a result in its folder. **[** and **]** restore the previous or next location. |
+| Keep items handy | **Space** toggles a pin. Recent holds 40 items. Both are local to the project's editor cache and leave scene files unchanged. **y** copies the file path. |
+| Use a result | **Enter** or the row action starts placement, opens a document, fills in the import dialog, or follows references. **s** reveals a current asset in the scene gallery. **Shift+U** finds users. Opening another scene offers to save unsaved changes. |
+
+To exercise large lists on CPU run
+`cargo test -p voxel-app --bin voxel large_project_search -- --ignored --nocapture`.
+It generates 20,000 extra model definitions and 12,000 source files in a
+temporary project, checks matches while typing and deleting query prefixes,
+and prints the scan and filter times. For definition updates and undo use
+`cargo test -p voxel-scene --lib large_asset_table -- --ignored --nocapture`.
+
 ## Following asset references
 
 Select a card in Assets and press **Shift+U**, or right-click it and

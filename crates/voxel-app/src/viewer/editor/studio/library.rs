@@ -1,0 +1,395 @@
+//! Browse both authored definitions and files yet to be imported. The panel
+//! survives dock switches, so visiting a source never loses the search.
+mod index;
+mod input;
+#[cfg(test)]
+mod tests;
+mod view;
+use super::{
+    asset_search::{Query, Results},
+    Detail, State,
+};
+use anyhow::{Context, Result};
+use index::{Entry, Index, Item, Worker};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError;
+use voxel_scene::Scene;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialOrd, Ord, PartialEq, Eq)]
+struct Id {
+    path: String,
+    asset: Option<(String, String)>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Bookmarks {
+    pinned: BTreeSet<Id>,
+    recent: Vec<Id>,
+}
+
+impl Bookmarks {
+    fn read(path: &Path) -> Result<Self> {
+        Ok(ron::from_str(&std::fs::read_to_string(path)?)?)
+    }
+
+    fn save(&self, path: &Path) -> Result<()> {
+        let parent = path.parent().context("Missing cache directory")?;
+        std::fs::create_dir_all(parent)?;
+        let buf = ron::to_string(self)?;
+        let tmp = path.with_extension(format!("ron.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, buf)?;
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(tmp);
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) enum Scope {
+    #[default]
+    All,
+    Pinned,
+    Recent,
+    Folder(String),
+}
+
+#[derive(Clone, Default)]
+struct Location {
+    scope: Scope,
+    query: String,
+    selected: usize,
+    offset: usize,
+    left: bool,
+    side_cursor: usize,
+    side_offset: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Control {
+    Open,
+    Search,
+    Step(isize),
+    Side(bool),
+    Local,
+    Back,
+    Forward,
+    Parent,
+    Folder(usize),
+    Select(usize),
+    Choose(usize),
+    Enter,
+    Reveal,
+    References,
+    Pin,
+    Refresh,
+    Copy,
+    Locate,
+    Warnings,
+}
+
+#[derive(Default)]
+pub(super) struct Library {
+    index: Index,
+    worker: Option<Worker>,
+    revision: Option<(u64, u64)>,
+    source: Option<PathBuf>,
+    error: Option<String>,
+    view: Location,
+    before: Vec<Location>,
+    after: Vec<Location>,
+    result: Vec<usize>,
+    ranks: Results,
+    pins: HashSet<usize>,
+    recent: Vec<usize>,
+    page: usize,
+    side_page: usize,
+    side: Vec<Scope>,
+    side_width: f32,
+    details_width: f32,
+    row_height: f32,
+}
+
+impl State {
+    pub(super) fn library_open(&self) -> bool {
+        self.playing.is_none() && matches!(self.detail, Some(Detail::Library))
+    }
+}
+
+impl Library {
+    pub(super) fn query(&self) -> &str {
+        &self.view.query
+    }
+
+    pub(super) fn position(&self) -> (usize, usize) {
+        (self.view.selected, self.view.offset)
+    }
+
+    pub(super) fn restore_position(&mut self, (row, offset): (usize, usize)) {
+        self.view.selected = row.min(self.result.len().saturating_sub(1));
+        self.view.offset = offset;
+        self.scroll(false, 0);
+    }
+
+    fn start(&mut self, scene: &Scene, force: bool) -> Result<()> {
+        let file = scene.root_file();
+        let version = (scene.definitions_revision(), scene.inspection_revision());
+        if self.source.as_deref() != Some(file) {
+            *self = Self::default();
+            self.source = Some(file.into());
+        }
+        if force || self.revision != Some(version) {
+            self.worker = Some(Worker::start(scene)?);
+            self.revision = Some(version);
+            self.error = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll(&mut self, scene: &Scene, visible: bool) -> bool {
+        if visible
+            && self
+                .revision
+                .is_some_and(|r| r.0 != scene.definitions_revision())
+        {
+            if let Err(e) = self.start(scene, false) {
+                self.error = Some(e.to_string());
+                self.revision = None;
+            }
+            return true;
+        }
+        let Some(worker) = &self.worker else {
+            return false;
+        };
+        let result = match worker.rx.try_recv() {
+            Ok(index) => index,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("Project worker stopped")),
+            Err(TryRecvError::Empty) => return false,
+        };
+        self.worker = None;
+        match result {
+            Ok(mut index) => {
+                let keep = self.selected().map(Entry::id);
+                // A star can change while a refresh is in progress. Retain
+                // the freshest in-memory preferences for this document.
+                if self.index.preferences.is_some() && self.index.preferences == index.preferences {
+                    index.bookmarks = std::mem::take(&mut self.index.bookmarks);
+                }
+                self.index = index;
+                self.sync_marks();
+                if matches!(&self.view.scope, Scope::Folder(path) if self.index.folder(path) == 0) {
+                    self.view.scope = Scope::All;
+                }
+                self.populate(keep.as_ref());
+            }
+            Err(err) => self.error = Some(format!("{err:#}")),
+        }
+        visible
+    }
+
+    fn sync_marks(&mut self) {
+        let index = &self.index;
+        self.pins = index
+            .bookmarks
+            .pinned
+            .iter()
+            .filter_map(|id| index.find(id))
+            .collect();
+        self.recent = index
+            .bookmarks
+            .recent
+            .iter()
+            .filter_map(|id| index.find(id))
+            .collect();
+    }
+
+    fn persist(&mut self) {
+        self.sync_marks();
+        if let Some(path) = self.index.preferences.as_ref() {
+            if let Err(e) = self.index.bookmarks.save(path) {
+                self.error = Some(format!("Cannot save project bookmarks / {e}"));
+            }
+        }
+    }
+
+    fn mark(&mut self, pin: bool) {
+        let Some(id) = self.selected().map(Entry::id) else {
+            return;
+        };
+        let b = &mut self.index.bookmarks;
+        if pin {
+            if !b.pinned.remove(&id) {
+                b.pinned.insert(id.clone());
+            }
+        } else {
+            b.recent.retain(|v| *v != id);
+            b.recent.insert(0, id.clone());
+            b.recent.truncate(40);
+        }
+        self.persist();
+        if matches!(self.view.scope, Scope::Pinned | Scope::Recent) {
+            self.populate(Some(&id));
+        }
+    }
+
+    fn selected(&self) -> Option<&Entry> {
+        self.result
+            .get(self.view.selected)
+            .map(|&i| &self.index.rows[i])
+    }
+
+    fn folder(&self) -> usize {
+        if let Scope::Folder(path) = &self.view.scope {
+            self.index.folder(path)
+        } else {
+            0
+        }
+    }
+
+    fn scope(&self, folder: usize) -> Scope {
+        if folder == 0 {
+            Scope::All
+        } else {
+            Scope::Folder(self.index.folders[folder].path.clone())
+        }
+    }
+
+    fn populate(&mut self, keep: Option<&Id>) {
+        self.side.clear();
+        self.side.extend([Scope::All, Scope::Pinned, Scope::Recent]);
+        if let Some(folder) = self.index.folders.get(self.folder()) {
+            if let Some(parent) = folder.parent {
+                self.side.push(self.scope(parent));
+            }
+            for &sub in &folder.children {
+                self.side.push(self.scope(sub));
+            }
+        }
+        self.filter();
+        if let Some(at) = keep
+            .and_then(|id| self.index.find(id))
+            .and_then(|k| self.result.iter().position(|&i| i == k))
+        {
+            self.view.selected = at;
+        }
+        self.bound();
+    }
+
+    fn filter(&mut self) {
+        let query = Query::parse(&self.view.query);
+        let match_one = |i: usize| {
+            let e = &self.index.rows[i];
+            match &self.view.scope {
+                Scope::Pinned if !self.pins.contains(&i) => return None,
+                Scope::Folder(path)
+                    if !e
+                        .path
+                        .strip_prefix(path)
+                        .is_some_and(|p| p.starts_with('/')) =>
+                {
+                    return None
+                }
+                _ => {}
+            }
+            query
+                .rank(&e.key, &e.aliases, &e.states, true)
+                .map(|rank| (i, rank))
+        };
+        if self.view.scope == Scope::Recent {
+            self.ranks.collect(
+                &mut self.result,
+                self.recent.iter().copied().filter_map(match_one),
+            );
+        } else {
+            self.ranks.collect(
+                &mut self.result,
+                (0..self.index.rows.len()).filter_map(match_one),
+            );
+        }
+    }
+
+    pub(super) fn search(&mut self, value: &str) {
+        if self.view.query == value {
+            return;
+        }
+        self.view.query = value.into();
+        self.view.left = false;
+        self.view.selected = 0;
+        self.view.offset = 0;
+        self.filter();
+    }
+
+    pub(super) fn search_project(&mut self, text: &str) {
+        self.navigate(Scope::All, false);
+        self.search(text);
+    }
+
+    fn navigate(&mut self, scope: Scope, keep_query: bool) {
+        let mut next = Location {
+            scope,
+            ..Location::default()
+        };
+        if keep_query {
+            next.query.clone_from(&self.view.query);
+        }
+        if self.view.scope != next.scope || self.view.query != next.query {
+            if self.before.len() >= 80 {
+                self.before.remove(0);
+            }
+            self.before.push(std::mem::replace(&mut self.view, next));
+            self.after.clear();
+            self.populate(None);
+        }
+        self.view.left = false;
+    }
+
+    fn history(&mut self, back: bool) {
+        let (from, to) = if back {
+            (&mut self.before, &mut self.after)
+        } else {
+            (&mut self.after, &mut self.before)
+        };
+        if let Some(view) = from.pop() {
+            to.push(std::mem::replace(&mut self.view, view));
+            self.populate(None);
+        }
+    }
+
+    pub(super) fn scroll(&mut self, side: bool, n: isize) {
+        let v = &mut self.view;
+        if side {
+            v.side_offset = v
+                .side_offset
+                .saturating_add_signed(n)
+                .min(self.side.len().saturating_sub(self.side_page));
+        } else {
+            v.offset = v
+                .offset
+                .saturating_add_signed(n)
+                .min(self.result.len().saturating_sub(self.page));
+        }
+    }
+
+    fn bound(&mut self) {
+        let v = &mut self.view;
+        v.selected = v.selected.min(self.result.len().saturating_sub(1));
+        v.side_cursor = v.side_cursor.min(self.side.len().saturating_sub(1));
+        v.offset = v.offset.clamp(
+            (v.selected + 1).saturating_sub(self.page.max(1)),
+            v.selected,
+        );
+        v.side_offset = v.side_offset.clamp(
+            (v.side_cursor + 1).saturating_sub(self.side_page.max(1)),
+            v.side_cursor,
+        );
+        self.scroll(false, 0);
+        self.scroll(true, 0);
+    }
+
+    pub(super) fn wheel(&mut self, x: f32, n: isize) {
+        self.scroll(x < self.side_width, n)
+    }
+}

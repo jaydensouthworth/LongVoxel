@@ -8,6 +8,8 @@ pub(super) enum Pane {
     Inspector,
     World,
     Assets,
+    Folders,
+    Library,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,7 +65,7 @@ impl State {
     fn track_y(&self, track: Track, y: f64) -> f64 {
         let rect = match track.pane {
             Pane::Tree => self.layout.tree,
-            Pane::Assets => self.layout.assets,
+            Pane::Assets | Pane::Folders | Pane::Library => self.layout.assets,
             Pane::World | Pane::Inspector => self.layout.inspector,
         };
         (y - f64::from(rect.y)) / self.layout.scale - track.top as f64
@@ -84,6 +86,8 @@ impl State {
             match track.pane {
                 Pane::Tree => self.tree.scroll(lines),
                 Pane::Assets => self.gallery.scroll(lines),
+                Pane::Folders => self.library.scroll(true, lines),
+                Pane::Library => self.library.scroll(false, lines),
                 Pane::World => {
                     if let Some(world) = self.world.as_mut() {
                         world.scroll(lines);

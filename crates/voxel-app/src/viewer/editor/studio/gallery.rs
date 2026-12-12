@@ -326,6 +326,17 @@ impl Gallery {
     pub fn step(&mut self, n: isize) {
         self.choose(self.selected.saturating_add_signed(n));
     }
+    pub fn find_exact(&mut self, filter: Filter, name: &str) -> bool {
+        if let Some(i) = self.items.iter().position(|&i| {
+            let entry = &self.index[i];
+            entry.item.0 == filter && entry.item.1 == name
+        }) {
+            self.choose(i);
+            true
+        } else {
+            false
+        }
+    }
     pub fn find(&mut self, name: &str) -> bool {
         if let Some(i) = self.items.iter().position(|&i| {
             self.index[i].item.0 != Filter::Materials && self.index[i].item.1 == name
@@ -363,6 +374,29 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
         118.,
     );
     let mut x = 123.;
+    if w > 389. {
+        let hot = ui.target(
+            x,
+            5.,
+            99.,
+            30.,
+            Action::Project(super::library::Control::Open),
+        );
+        if hot {
+            ui.box_at(x, 6., 99., 28., HOVER);
+        }
+        ui.label(
+            x + 8.,
+            20.,
+            67.,
+            Mono,
+            15.,
+            "project",
+            if hot { WHITE } else { BLUE },
+        );
+        ui.label(x + 81., 20., 15., Mono, 14., "P", DIM);
+        x += 101.;
+    }
     if w > 252. {
         let hot = ui.target(x, 5., 33., 30., Action::AssetList);
         if hot || gallery.list {
@@ -378,7 +412,7 @@ pub(super) fn draw(ui: &mut Ui, state: &State, scene: &Scene, selected: Option<v
         x += 39.;
     }
     if let Some((set, _)) = &gallery.set {
-        let width = (w - 242.).clamp(60., 318.);
+        let width = (w - x - 123.).clamp(38., 318.);
         let hot = ui.target(x, 6., width, 28., Action::Filter(Filter::Models));
         if hot {
             ui.box_at(x, 7., width, 26., HOVER);

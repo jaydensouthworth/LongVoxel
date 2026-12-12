@@ -206,6 +206,16 @@ impl Editor {
         self.status(None);
         Ok(Request::Handled)
     }
+    pub(super) fn definition_users(
+        &mut self,
+        scene: &Scene,
+        owner: String,
+        kind: &str,
+        name: &str,
+    ) -> Result<Request> {
+        self.start_references(scene, Query::Users(owner, Asset::new(kind, name)))
+    }
+
     pub(super) fn find_references(
         &mut self,
         scene: &Scene,

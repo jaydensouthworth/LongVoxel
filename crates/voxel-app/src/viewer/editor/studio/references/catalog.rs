@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use voxel_scene::assets::{Asset, AssetIndex, FileRole, Impact, ProjectAssets};
-use voxel_scene::{IdText, Project, Scene};
+use voxel_scene::{IdText, Scene};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Query {
@@ -342,79 +342,25 @@ impl Drop for Worker {
 
 impl Worker {
     pub fn new(scene: &Scene, query: Query) -> Result<Self> {
-        let active_file = scene.root_file().to_path_buf();
-        let active_name = scene.stage().name.clone();
-        let plan = scene.plan_asset_index();
-        let registry = scene.registry().clone();
+        let scan = super::super::project::Scan::new(scene);
         let (send, requests) = mpsc::channel::<Query>();
         let (results, recv) = mpsc::channel::<Result<Page>>();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let cancel = stop.clone();
         std::thread::Builder::new()
             .name("lv-asset-index".into())
-            .spawn(move || {
-                let scan = || -> Result<Option<Catalog>> {
-                    let mut sources = ProjectAssets::default();
-                    let mut active = active_name;
-                    let p = Project::find(&active_file);
-                    let mut entries = BTreeMap::new();
-                    let root = match p {
-                        Ok(p) => {
-                            match p.scene_files() {
-                                Ok(files) => entries = files,
-                                Err(e) => {
-                                    sources.failed.insert("project".into(), format!("{e:#}"));
-                                }
-                            }
-                            let path = active_file.canonicalize()?;
-                            if let Some((name, _)) = entries
-                                .iter()
-                                .find(|(_, f)| f.canonicalize().as_ref().ok() == Some(&path))
-                            {
-                                active = name.to_owned();
-                                entries.remove(&active);
-                            } else if entries.contains_key(&active) {
-                                active.insert(0, '*');
-                            }
-                            p.root
-                        }
-                        Err(e) => {
-                            sources.failed.insert("project".into(), format!("{e:#}"));
-                            active_file.parent().unwrap_or(Path::new(".")).to_owned()
-                        }
-                    };
-                    let read =
-                        |sources: &mut ProjectAssets, id: String, result: Result<AssetIndex>| {
-                            match result {
-                                Ok(index) => {
-                                    sources.scenes.insert(id, index);
-                                }
-                                Err(e) => {
-                                    sources.failed.insert(id, format!("{e:#}"));
-                                }
-                            }
-                        };
-                    read(&mut sources, active.clone(), plan.run());
-                    for (name, path) in entries {
-                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                            return Ok(None);
-                        }
-                        read(&mut sources, name, AssetIndex::read(&path, &registry));
-                    }
-                    Ok(Some(Catalog::new(active, root, sources)))
-                };
-                match scan() {
-                    Ok(Some(catalog)) => {
-                        for q in requests {
-                            if results.send(catalog.page(q)).is_err() {
-                                break;
-                            }
+            .spawn(move || match scan.read(&cancel) {
+                Ok(Some(snapshot)) => {
+                    let catalog = Catalog::new(snapshot.active, snapshot.root, snapshot.sources);
+                    for q in requests {
+                        if results.send(catalog.page(q)).is_err() {
+                            break;
                         }
                     }
-                    Ok(None) => {}
-                    Err(e) => {
-                        let _ = results.send(Err(e));
-                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = results.send(Err(e));
                 }
             })?;
         send.send(query).context("Asset worker stopped")?;

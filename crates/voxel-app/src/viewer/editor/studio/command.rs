@@ -133,6 +133,11 @@ const COMMANDS: &[(&str, &str, &str)] = &[
     ("scene", "Focus the viewport", "^2"),
     ("inspector", "Focus selected components", "^3"),
     ("assets", "Browse scene assets", "^4"),
+    (
+        "project",
+        "Search the whole project   t:model  path:  is:source",
+        "^Shift+P",
+    ),
     ("layout", "Restore the default pane sizes", ""),
 ];
 
