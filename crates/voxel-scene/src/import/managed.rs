@@ -9,12 +9,22 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use voxel_engine::{material::MaterialRegistry, source::PrefabGrid};
 
+enum ModelInput {
+    File {
+        path: PathBuf,
+        fallback: String,
+    },
+    Stamp {
+        filename: PathBuf,
+        voxels: crate::VoxelStamp,
+    },
+}
+
 pub struct ModelImport {
     layer: PathBuf,
     previous: Option<(String, PathBuf)>,
     names: HashSet<String>,
-    source: PathBuf,
-    fallback: String,
+    source: ModelInput,
     palette: MaterialRegistry,
     block: i64,
     voxel_m: f64,
@@ -141,25 +151,33 @@ pub(super) fn reserve(
 
 impl ModelImport {
     pub fn run(self) -> Result<PreparedImport> {
-        let source = ImportSource::snapshot(&self.source, &self.fallback)?;
-        let model = source_model(
-            &source.source,
-            &self.palette,
-            self.block,
-            self.voxel_m,
-            &self.fallback,
-        )
-        .with_context(|| format!("importing {}", self.source.display()))?;
-        ensure!(
-            source == ImportSource::snapshot(&self.source, &self.fallback)?,
-            "source changed during import, retry"
-        );
+        let (path, source, model) = match &self.source {
+            ModelInput::File { path, fallback } => {
+                let source = ImportSource::snapshot(path, fallback)?;
+                let model = source_model(
+                    &source.source,
+                    &self.palette,
+                    self.block,
+                    self.voxel_m,
+                    fallback,
+                )
+                .with_context(|| format!("importing {}", path.display()))?;
+                ensure!(
+                    source == ImportSource::snapshot(path, fallback)?,
+                    "source changed during import, retry"
+                );
+                (path, Some(source), std::sync::Arc::new(model))
+            }
+            ModelInput::Stamp { filename, voxels } => {
+                (filename, None, voxels.remap(&self.palette, self.block)?)
+            }
+        };
         let grid = model.grid();
         let mut bytes = Vec::new();
         model.write_lvm(&self.palette, &mut bytes)?;
         drop(model);
-        if let Some((name, old)) = &self.previous {
-            if ImportSource::read(old).ok().flatten().as_ref() == Some(&source)
+        if let (Some((name, old)), Some(source)) = (&self.previous, &source) {
+            if ImportSource::read(old).ok().flatten().as_ref() == Some(source)
                 && fs::metadata(old).is_ok_and(|m| m.len() == bytes.len() as u64)
                 && fs::read(old).is_ok_and(|old| old == bytes)
             {
@@ -173,7 +191,7 @@ impl ModelImport {
         }
         let (name, relative) = reserve(
             &self.layer,
-            &self.source,
+            path,
             self.previous.as_ref(),
             &self.names,
             "model.lvm",
@@ -186,7 +204,9 @@ impl ModelImport {
             grid,
         };
         crate::write::write_bytes(&path, &bytes)?;
-        source.write(&prepared.plan.layer, &path)?;
+        if let Some(source) = source {
+            source.write(&prepared.plan.layer, &path)?;
+        }
         Ok(prepared)
     }
 }
@@ -245,6 +265,39 @@ impl Scene {
         fallback: &str,
         replace: Option<&str>,
     ) -> Result<ModelImport> {
+        let path = self
+            .import_layer()?
+            .parent()
+            .context("layer has no directory")?
+            .join(source);
+        self.model_plan(
+            ModelInput::File {
+                path,
+                fallback: fallback.to_owned(),
+            },
+            replace,
+        )
+    }
+
+    /// Publish a hand-sculpted selection as a native model. Its immutable
+    /// LVM is the source of truth. There is no external reimport link.
+    pub fn plan_stamp_model(&self, name: &str, voxels: &crate::VoxelStamp) -> Result<ModelImport> {
+        ensure!(!name.trim().is_empty(), "Enter a model name");
+        ensure!(
+            voxels.occupied() > 0,
+            "A model needs at least one solid voxel"
+        );
+        let filename = PathBuf::from(format!("{}.lvm", safe_name(name)));
+        self.model_plan(
+            ModelInput::Stamp {
+                filename,
+                voxels: voxels.clone(),
+            },
+            None,
+        )
+    }
+
+    fn model_plan(&self, source: ModelInput, replace: Option<&str>) -> Result<ModelImport> {
         let layer = self.import_layer()?;
         let previous = match replace {
             Some(name) => Some((name.to_owned(), self.replaceable_model(name)?)),
@@ -257,11 +310,7 @@ impl Scene {
             }
         }
         Ok(ModelImport {
-            source: layer
-                .parent()
-                .context("layer has no directory")?
-                .join(source),
-            fallback: fallback.to_owned(),
+            source,
             layer: layer.to_owned(),
             previous,
             names,
@@ -332,7 +381,9 @@ impl Scene {
         let relative = job.relative.as_ref().unwrap();
         let path = plan.layer.parent().unwrap().join(relative);
         ensure!(
-            path.is_file() && path.with_extension("source.ron").is_file(),
+            path.is_file()
+                && (matches!(&plan.source, ModelInput::Stamp { .. })
+                    || path.with_extension("source.ron").is_file()),
             "prepared model files disappeared"
         );
         let from = ModelRef::File(relative.clone());

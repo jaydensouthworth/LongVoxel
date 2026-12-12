@@ -554,3 +554,97 @@ fn variants_inherit_world_brush_stores_and_entities_with_private_overlays() -> R
     }
     Ok(())
 }
+
+#[test]
+fn region_capture_paste_and_model_export_survive_reopen_and_undo() -> Result<()> {
+    use crate::VoxelStamp;
+    use voxel_engine::place::AxisRotation;
+    let scratch = Scratch::new()?;
+    let p = &scratch.0;
+    let reg = Registry::core();
+    let file = p.create_scene(&reg, "core:flat", "Garden")?;
+    let mut s = Scene::read(&file, &reg, &Default::default())?;
+    let box_edit = |lo, hi, m: &str| Change::Voxels {
+        layer: "edits".into(),
+        brush: Shape::Box { lo, hi },
+        material: m.into(),
+    };
+    let lo = [-11, -39, 13];
+    let hi = [4, 6, 20];
+    let stale = s.plan_copy_voxels(lo, hi)?;
+    s.apply(box_edit([-2, 0, 14], [1, 6, 16], "clay"))?;
+    assert!(stale.run().is_err());
+    s.apply(box_edit([-3, -37, 18], [-2, 1, 19], "air"))?;
+    let stamp = s.plan_copy_voxels(lo, hi)?.run()?;
+    assert_eq!(stamp.size(), [16, 46, 8]);
+    let grid = stamp.model(&s)?;
+    let voxel = |i: usize| [i as i64 % 16, i as i64 / 16 % 46, i as i64 / (16 * 46)];
+    let origin = s.voxels()?;
+    for (i, &m) in grid.voxels().iter().enumerate() {
+        let a = voxel(i);
+        let pos = std::array::from_fn(|k| lo[k] + a[k]);
+        let value = if pos[1] < -8
+            && !((-3..=-2).contains(&pos[0]) && pos[1] >= -37 && (18..=19).contains(&pos[2]))
+        {
+            s.material("carbon").unwrap()
+        } else {
+            origin.voxel(pos)
+        };
+        assert_eq!(m, value, "wrong material at {pos:?}");
+    }
+    let turn = AxisRotation::from_axes([-3, 2, 1]).unwrap();
+    let rotated = stamp.rotated(turn)?;
+    assert_eq!(rotated.size(), [8, 46, 16]);
+    let at = [-32_000_011, 300, 32_000_017];
+    let end = [at[0] + 7, at[1] + 45, at[2] + 15];
+    s.apply(box_edit(at, end, "jade"))?;
+    s.save()?;
+    let jade = s.material("jade").unwrap();
+    for air in [false, true] {
+        let undo = s.apply(rotated.paste("edits", at, air))?;
+        let check = |s: &Scene| {
+            let visible = s.voxels().unwrap();
+            for (i, &mat) in grid.voxels().iter().enumerate() {
+                let [x, y, z] = voxel(i);
+                let target = [at[0] + 7 - z, at[1] + y, at[2] + x];
+                assert_eq!(
+                    visible.voxel(target),
+                    if air || mat != 0 { mat } else { jade }
+                );
+            }
+        };
+        check(&s);
+        let redo = s.apply(undo)?;
+        assert!(!s.has_unsaved_changes());
+        assert_eq!(s.voxels()?.voxel(at), jade);
+        let undo = s.apply(redo)?;
+        check(&s);
+        s.apply(undo)?;
+    }
+    assert!(VoxelStamp::dimensions([0; 3], [500; 3]).is_err());
+    assert!(VoxelStamp::dimensions([i64::MIN; 3], [0; 3]).is_err());
+    assert!(VoxelStamp::dimensions(hi, lo).is_err());
+    let invalid = [i64::MAX; 3];
+    assert!(s.apply(stamp.paste("edits", invalid, false)).is_err());
+    assert!(!s.has_unsaved_changes());
+    let exported = s.commit_model_import(s.plan_stamp_model("Lintel", &stamp)?.run()?)?;
+    assert_eq!(exported.name, "Lintel");
+    assert_eq!(s.bake_model("Lintel")?.voxels(), grid.voxels());
+    assert!(s.model_source("Lintel")?.is_none());
+    let redo = s.apply(exported.undo.unwrap())?;
+    assert!(s.bake_model("Lintel").is_err());
+    s.apply(redo)?;
+    s.apply(rotated.paste("edits", at, true))?;
+    s.save()?;
+    let reopened = Scene::read(&file, &reg, &Default::default())?;
+    assert_eq!(reopened.bake_model("Lintel")?.voxels(), grid.voxels());
+    assert_eq!(
+        reopened
+            .plan_copy_voxels(at, end)?
+            .run()?
+            .model(&reopened)?
+            .voxels(),
+        rotated.model(&reopened)?.voxels()
+    );
+    Ok(())
+}

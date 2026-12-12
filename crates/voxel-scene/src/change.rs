@@ -92,6 +92,8 @@ pub enum Change {
     SetOff { target: Target, off: bool },
     /// Fill a shape in absolute fine voxels. Material names include "air".
     Voxels { layer: String, brush: voxel_engine::edit::Shape, material: String },
+    /// Paste an exact fine-grid selection as one stroke.
+    Paste { layer: String, lo: [i64; 3], stamp: crate::VoxelStamp, include_air: bool },
     /// The sparse overrides and shape order displaced by a voxel change.
     RestoreVoxels(crate::brush::VoxelRestore),
     /// Several changes as one: all of them, or none.
@@ -252,7 +254,7 @@ impl Scene {
     pub fn apply(&mut self, change: Change) -> Result<Change> {
         match change {
             Change::Group(ref items) if items.is_empty() => return Ok(change),
-            Change::Voxels { .. } | Change::RestoreVoxels(_) => return self.apply_brush(change),
+            Change::Voxels { .. } | Change::Paste { .. } | Change::RestoreVoxels(_) => return self.apply_brush(change),
             Change::Group(items) if items.iter().any(Change::has_brush) => return self.apply_brush_group(items),
             _ => {}
         }
@@ -349,7 +351,7 @@ impl Scene {
                 }
             }
             Change::Restore(restore) => self.put_back(restore)?,
-            Change::Voxels { .. } | Change::RestoreVoxels(_) => unreachable!("brushes use the authored voxel layer"),
+            Change::Voxels { .. } | Change::Paste { .. } | Change::RestoreVoxels(_) => unreachable!("brushes use the authored voxel layer"),
             Change::Add(record) => {
                 record.id.id()?;
                 ensure!(!self.has_entity(layer, &record.id.0), "there is an entity \"{}\" already", record.id);

@@ -35,6 +35,8 @@ mod edit_store;
 pub use edit_store::{SessionEdits, SessionVoxelRead};
 mod brush;
 pub use brush::VoxelRestore;
+mod stamp;
+pub use stamp::{StampCapture, VoxelStamp, MAX_STAMP_CELLS};
 pub mod effects;
 pub mod file;
 pub mod key;

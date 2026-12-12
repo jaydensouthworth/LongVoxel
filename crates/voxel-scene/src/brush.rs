@@ -19,7 +19,7 @@ pub struct VoxelRestore {
 impl Change {
     pub(crate) fn has_brush(&self) -> bool {
         match self {
-            Self::Voxels { .. } | Self::RestoreVoxels(_) => true,
+            Self::Voxels { .. } | Self::Paste { .. } | Self::RestoreVoxels(_) => true,
             Self::Group(children) => children.iter().any(Self::has_brush),
             _ => false,
         }
@@ -30,6 +30,7 @@ impl Scene {
     pub(crate) fn apply_brush(&mut self, change: Change) -> Result<Change> {
         let (name, shape) = match &change {
             Change::Voxels { layer, brush, .. } => (layer.clone(), *brush),
+            Change::Paste { layer, lo, stamp, .. } => (layer.clone(), stamp.bounds(*lo)),
             Change::RestoreVoxels(saved) => (saved.layer.clone(), saved.patch.brush()),
             _ => unreachable!(),
         };
@@ -54,6 +55,14 @@ impl Scene {
                 source.edit(|l| {
                     let was = l.capture(shape)?;
                     l.fill(shape, mat);
+                    Ok::<_, anyhow::Error>((was, source.revision()))
+                })?
+            }
+            Change::Paste { lo, stamp, include_air, .. } => {
+                ensure!(include_air || stamp.occupied() != 0, "No solid voxels in this stamp");
+                let model = stamp.model(self)?;
+                source.edit(|l| {
+                    let was = l.paste(lo, stamp.size(), model.voxels(), include_air)?;
                     Ok::<_, anyhow::Error>((was, source.revision()))
                 })?
             }

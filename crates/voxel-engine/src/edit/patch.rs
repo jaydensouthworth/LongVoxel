@@ -160,8 +160,8 @@ impl EditLayer {
         Ok(())
     }
 
-    fn write_captured(&mut self, patch: &EditPatch) -> Result<()> {
-        for chunk in &patch.chunks {
+    fn write_chunks(&mut self, chunks: &[PatchChunk]) -> Result<()> {
+        for chunk in chunks {
             let key = chunk.origin.map(|n| n.div_euclid(CHUNK));
             let mut set = [0; 256];
             let mut count = 0;
@@ -201,6 +201,78 @@ impl EditLayer {
         self.archive_status()
     }
 
+    /// Paste an x-fastest grid of fine voxel materials as one edit.
+    /// Omit zeroes to stamp a silhouette, or include them to carve voids.
+    /// Capture the whole target box for exact, in-order undo. Touch the
+    /// spatial index once per chunk, including for multi-material rows.
+    pub fn paste(
+        &mut self,
+        lo: [i64; 3],
+        size: [u32; 3],
+        cells: &[u8],
+        include_air: bool,
+    ) -> Result<EditPatch> {
+        let [w, h, d] = size.map(|s| s as usize);
+        ensure!(
+            !size.contains(&0)
+                && w.checked_mul(h).and_then(|n| n.checked_mul(d)) == Some(cells.len()),
+            "stamp dimensions do not match material data"
+        );
+        let hi = std::array::from_fn(|a| lo[a].saturating_add(i64::from(size[a]) - 1));
+        let shape = Shape::Box { lo, hi };
+        shape.validate()?;
+        self.archive_status()?;
+        let before = self.capture(shape)?;
+        let start = lo.map(|v| v.div_euclid(CHUNK) * CHUNK);
+        let mut chunk = PatchChunk {
+            origin: start,
+            rows: Vec::with_capacity(256),
+            materials: Vec::with_capacity(4096),
+        };
+        for z in (start[2]..=hi[2]).step_by(CHUNK as usize) {
+            for y in (start[1]..=hi[1]).step_by(CHUNK as usize) {
+                for x in (start[0]..=hi[0]).step_by(CHUNK as usize) {
+                    chunk.origin = [x, y, z];
+                    chunk.rows.clear();
+                    chunk.materials.clear();
+                    let first = lo[0].max(x);
+                    let n = (hi[0].min(x + CHUNK - 1) - first + 1) as usize;
+                    for k in lo[2].max(z)..=hi[2].min(z + CHUNK - 1) {
+                        for j in lo[1].max(y)..=hi[1].min(y + CHUNK - 1) {
+                            let index = (first - lo[0]) as usize
+                                + w * ((j - lo[1]) as usize + h * (k - lo[2]) as usize);
+                            let row = &cells[index..index + n];
+                            let bits = if include_air {
+                                chunk.materials.extend_from_slice(row);
+                                u16::MAX >> (16 - n)
+                            } else {
+                                let mut bits = 0u16;
+                                for (i, &m) in row.iter().enumerate() {
+                                    if m != 0 {
+                                        bits |= 1 << i;
+                                        chunk.materials.push(m);
+                                    }
+                                }
+                                bits
+                            };
+                            if bits != 0 {
+                                let row = ((k - z) * CHUNK + (j - y)) as u8;
+                                chunk.rows.push((row, bits << (first - x)));
+                            }
+                        }
+                    }
+                    if let Some(&m) = chunk.materials.first() {
+                        if chunk.materials.iter().all(|&v| v == m) {
+                            chunk.materials.truncate(1);
+                        }
+                        self.write_chunks(std::slice::from_ref(&chunk))?;
+                    }
+                }
+            }
+        }
+        Ok(before)
+    }
+
     /// Restore sparse overrides and the original sequence of any shapes
     /// they had covered. Adjacent writes, even in the same chunk, survive.
     pub fn restore(&mut self, patch: &EditPatch) -> EditPatch {
@@ -211,7 +283,7 @@ impl EditLayer {
     pub fn try_restore(&mut self, patch: &EditPatch) -> Result<EditPatch> {
         let before = self.capture(patch.brush)?;
         self.clear_captured(&before)?;
-        self.write_captured(patch)?;
+        self.write_chunks(&patch.chunks)?;
         if patch.shapes != before.shapes {
             let next_seq = self.next_seq;
             let mut shapes = self.stored_shapes();
@@ -236,6 +308,55 @@ impl EditLayer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_paste_matches_individual_writes_and_preserves_prior_shapes() -> Result<()> {
+        let lo = [-33, -2, 15];
+        let size = [51, 29, 19];
+        let cells = (0..size.iter().product::<u32>())
+            .map(|i| if i % 5 < 2 { 0 } else { 1 + (i % 255) as u8 })
+            .collect::<Vec<_>>();
+        for include_air in [false, true] {
+            let mut original = EditLayer::default();
+            original.fill(
+                Shape::Box {
+                    lo: [-100, -50, -200],
+                    hi: [210, 30, 310],
+                },
+                5,
+            );
+            original.set([-32, 0, 24], 0);
+            original.set([-34, -2, 15], 119);
+            for i in -31..20 {
+                original.set([i, 4, 16], (40 + i) as u8);
+            }
+            let copy =
+                || EditLayer::from_records(&original.stored_shapes(), &original.stored_regions());
+            let mut layer = copy()?;
+            let mut expected = copy()?;
+            let undo = layer.paste(lo, size, &cells, include_air)?;
+            for (i, &m) in cells.iter().enumerate() {
+                if include_air || m != 0 {
+                    let i = i as i64;
+                    expected.set(
+                        [lo[0] + i % 51, lo[1] + i / 51 % 29, lo[2] + i / (51 * 29)],
+                        m,
+                    );
+                }
+            }
+            assert_eq!(layer.stored_regions(), expected.stored_regions());
+            assert_eq!(layer.stored_shapes(), expected.stored_shapes());
+            let redo = layer.try_restore(&undo)?;
+            assert_eq!(layer.stored_regions(), original.stored_regions());
+            assert_eq!(layer.stored_shapes(), original.stored_shapes());
+            layer.try_restore(&redo)?;
+            assert_eq!(layer.stored_regions(), expected.stored_regions());
+            assert!(layer.paste([i64::MAX; 3], size, &cells, false).is_err());
+            assert!(layer.paste(lo, size, &cells[1..], false).is_err());
+            assert_eq!(layer.stored_regions(), expected.stored_regions());
+        }
+        Ok(())
+    }
 
     #[test]
     fn mixed_strokes_restore_exact_sparse_rows_and_leave_neighbours_alone() {

@@ -71,7 +71,7 @@ impl Scene {
         fn affects_voxels(change: &Change) -> bool {
             match change {
                 Change::Group(list) => list.iter().any(affects_voxels),
-                Change::Voxels { .. } | Change::RestoreVoxels(_) => true,
+                Change::Voxels { .. } | Change::Paste { .. } | Change::RestoreVoxels(_) => true,
                 _ => false,
             }
         }
