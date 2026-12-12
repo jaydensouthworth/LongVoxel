@@ -164,6 +164,10 @@ impl Poses {
     pub fn bounds(&self, id: Id) -> Option<Bounds> {
         self.instances.iter().find(|i| i.id == id).map(|i| i.bounds)
     }
+    /// Iterate the whole pose in one pass, in absolute metres.
+    pub fn actor_bounds(&self) -> impl ExactSizeIterator<Item = (Id, Bounds)> + '_ {
+        self.instances.iter().map(|i| (i.id, i.bounds))
+    }
     pub fn clear(&mut self) {
         self.frame.shadow = None;
         self.frame.joints.clear();

@@ -198,6 +198,29 @@ impl Camera {
         let up = right.cross(forward).normalize();
         Mat3::from_cols(right, up, forward)
     }
+
+    /// Direction through a viewport position in pixels, measured from
+    /// the top left. The forward coefficient is one, so scaling by
+    /// depth gives a point on a camera plane. Both edges are valid.
+    pub fn viewport_direction(&self, viewport: [u32; 2], pixel: [f64; 2]) -> Option<DVec3> {
+        let [w, h] = viewport.map(f64::from);
+        if w == 0.0 || h == 0.0 || !self.pos.is_finite()
+            || !(self.fov_y > 0.0 && self.fov_y < std::f32::consts::PI)
+            || !(0.0..=w).contains(&pixel[0]) || !(0.0..=h).contains(&pixel[1]) {
+            return None;
+        }
+        let tan = f64::from(self.fov_y * 0.5).tan();
+        let basis = self.basis();
+        let x = (2.0 * pixel[0] - w) / h * tan;
+        let y = (1.0 - 2.0 * pixel[1] / h) * tan;
+        let dir = basis.z_axis.as_dvec3() + x * basis.x_axis.as_dvec3() + y * basis.y_axis.as_dvec3();
+        dir.is_finite().then_some(dir)
+    }
+
+    /// Unit direction for a pick ray from the camera through a pixel.
+    pub fn viewport_ray(&self, viewport: [u32; 2], pixel: [f64; 2]) -> Option<DVec3> {
+        self.viewport_direction(viewport, pixel)?.try_normalize()
+    }
 }
 
 /// What the application decides per frame; everything else in

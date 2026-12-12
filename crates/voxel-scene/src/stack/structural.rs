@@ -7,6 +7,10 @@ use super::*;
 pub(crate) struct Rows(Vec<usize>);
 
 impl Rows {
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().copied()
+    }
+
     pub fn new(slots: impl Iterator<Item = usize>) -> Self {
         let positions: Vec<_> = slots.collect();
         debug_assert!(positions.windows(2).all(|w| w[0] < w[1]));

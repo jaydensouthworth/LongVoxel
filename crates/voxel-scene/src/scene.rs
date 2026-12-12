@@ -162,6 +162,7 @@ pub struct Scene {
     /// What they come to: the truth everything below is made from, and
     /// made again from when a layer changes.
     pub(crate) stage: Stage,
+    pub(crate) spatial: OnceCell<crate::spatial::SpatialIndex>,
     pub(crate) inspection_revision: u64,
     /// The stage's rows as a world of entities (`world.rs`).
     pub(crate) entities: voxel_ecs::ecs::World,
@@ -415,6 +416,7 @@ impl Scene {
             hand_targets: made.hand_targets,
             reg: reg.clone(),
             inspection_revision: 1,
+            spatial: OnceCell::new(),
             entities: made.entities,
             world: made.world,
             sim: made.sim,
@@ -655,6 +657,7 @@ impl Scene {
         }
         self.hand_targets = made.hand_targets;
         self.stage = stage;
+        self.spatial.take();
         self.inspection_revision = self.inspection_revision.wrapping_add(1);
         self.entities = made.entities;
         self.world = made.world;
@@ -964,6 +967,10 @@ impl Scene {
     /// kinds give it, as one. None: it has no part that has a size.
     pub fn bounds(&self, id: &str) -> Option<Bounds> {
         let row = self.stage.row(id)?;
+        self.component_bounds(row)
+    }
+
+    pub(crate) fn component_bounds(&self, row: usize) -> Option<Bounds> {
         let at = self.stage.placed(row);
         self.stage.entities[row]
             .parts

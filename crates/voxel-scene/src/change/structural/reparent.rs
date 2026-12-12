@@ -227,7 +227,7 @@ impl Scene {
         } else {
             self.entities.remove::<Transform>(e);
         }
-        for Updated { row, pose, active } in members {
+        for &Updated { row, pose, active } in &members {
             let e = self
                 .entities
                 .by_id(self.stage.id(row))
@@ -255,5 +255,6 @@ impl Scene {
                 self.touched.insert(Cost::Boxes);
             }
         }
+        self.refresh_spatial(members.iter().map(|m| m.row));
     }
 }

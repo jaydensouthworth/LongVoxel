@@ -700,6 +700,7 @@ impl Scene {
             self.remake_lights()?;
         }
         self.touched.extend(costs);
+        self.refresh_spatial(moved);
         self.inspection_revision = self.inspection_revision.wrapping_add(1);
         Ok(())
     }

@@ -52,6 +52,7 @@ pub mod registry;
 pub mod scene;
 pub mod session;
 pub mod sim;
+pub mod spatial;
 pub mod stack;
 #[cfg(test)]
 mod tests;

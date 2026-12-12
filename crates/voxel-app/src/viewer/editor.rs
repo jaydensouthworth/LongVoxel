@@ -123,12 +123,10 @@ fn ray(camera: &Camera, view: Rect, pixel: [f64; 2]) -> Option<DVec3> {
     if !view.holds(pixel) {
         return None;
     }
-    let tan = f64::from(camera.fov_y * 0.5).tan();
-    let basis = camera.basis();
-    let x = (2.0 * (pixel[0] - f64::from(view.x)) - f64::from(view.w)) / f64::from(view.h) * tan;
-    let y = (1. - 2. * (pixel[1] - f64::from(view.y)) / f64::from(view.h)) * tan;
-    (basis.z_axis.as_dvec3() + x * basis.x_axis.as_dvec3() + y * basis.y_axis.as_dvec3())
-        .try_normalize()
+    camera.viewport_ray(
+        [view.w, view.h],
+        [pixel[0] - f64::from(view.x), pixel[1] - f64::from(view.y)],
+    )
 }
 
 fn screen_bounds(camera: &Camera, view: Rect, bounds: Bounds) -> Option<Rect> {

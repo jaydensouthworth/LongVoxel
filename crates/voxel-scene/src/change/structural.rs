@@ -203,6 +203,7 @@ impl Scene {
         let saved = insert.publish(self.stack.layer_mut(layer)?);
         self.splice_lights(true, lights);
         self.publish_list_delta(placements);
+        self.refresh_spatial(slots.iter());
         Ok(Some(saved))
     }
 
@@ -282,6 +283,9 @@ impl Scene {
         self.splice_lights(false, lights);
         self.publish_list_delta(placements);
         for &row in &rows {
+            if let Some(index) = self.spatial.get_mut() {
+                index.remove(self.stage.id(row));
+            }
             let e = self
                 .entities
                 .by_id(self.stage.id(row))
@@ -477,7 +481,7 @@ impl Scene {
         self.splice_lights(active, lights);
         self.publish_list_delta(placements);
         self.stage.entities[row].off = resolved;
-        for r in changed {
+        for &r in &changed {
             self.stage.in_use[r] = active;
             let e = self
                 .entities
@@ -489,6 +493,7 @@ impl Scene {
                 self.entities.insert(e, crate::world::Off);
             }
         }
+        self.refresh_spatial(changed);
         let after = component::saved_over(name, &self.stack.layers()[layer].over.entities);
         let rows = if before == after {
             vec![]
