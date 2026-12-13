@@ -53,6 +53,20 @@ impl Traffic {
     /// possible. A narrow route queues people in their order of approach.
     /// The same step array and iteration count always produce the same result.
     pub fn resolve(&mut self, steps: &mut [Step], iterations: usize) {
+        self.resolve_with_clearance(steps, iterations, &[]);
+    }
+
+    /// As [Self::resolve], with each walker’s total available travel
+    /// (left, right) to the edges of its corridor in metres. These are
+    /// positive distances, independent of this tick's speed limits. If
+    /// both walkers supply them, use a side they can actually pass on.
+    /// Trailing obstacles or walkers with unknown clearance can be omitted.
+    pub fn resolve_with_clearance(
+        &mut self,
+        steps: &mut [Step],
+        iterations: usize,
+        space: &[Vec2],
+    ) {
         if steps.is_empty() {
             return;
         }
@@ -128,9 +142,44 @@ impl Traffic {
                     let margin = (range - across.abs()).max(0.);
                     let right = a.high.y.max(0.) + b.high.y.max(0.);
                     let left = (-a.low.y).max(0.) + (-b.low.y).max(0.);
-                    let pass_left =
+                    let mut pass_left =
                         across < -range * 0.26 || (across < 0.02 && right < 0.01 && left > 0.04);
-                    let slide = (0.22 * margin).min(0.095) * if pass_left { -1. } else { 1. };
+                    let mut retreat = false;
+                    if (i as usize) < space.len()
+                        && a.inverse_mass > 0.
+                        && b.inverse_mass > 0.
+                        && a.forward.dot(b.forward) < -0.66
+                        && a.forward.dot(d) < 0.
+                        && b.forward.dot(d) > 0.
+                    {
+                        // Two routes can be slightly offset. A positive gap on
+                        // the right does not imply enough room for both bodies.
+                        // Project the full available motion onto their common
+                        // lateral axis. Use current positions, not the proposed
+                        // steps, since the limits were measured before motion.
+                        let axis = (a.forward - b.forward) * 0.5;
+                        let gap = axis.perp_dot(a.at - b.at);
+                        let available =
+                            (space[i as usize] + space[j as usize]) * axis.length_squared();
+                        let need = range * axis.length();
+                        let clear_left = available.x - gap >= need;
+                        let clear_right = available.y + gap >= need;
+                        if clear_left != clear_right {
+                            pass_left = clear_left;
+                            retreat = if clear_left { gap > 0. } else { gap < 0. };
+                        }
+                    }
+                    // Reverse a little to give shoulders space to move past
+                    // the centre line, then let the contact solver take over.
+                    if retreat {
+                        a.travel.x = a.low.x;
+                        b.travel.x = b.low.x;
+                    }
+                    let slide = (if retreat {
+                        0.095
+                    } else {
+                        (0.22 * margin).min(0.095)
+                    }) * if pass_left { -1. } else { 1. };
                     if a.inverse_mass > 0.
                         && a.forward.dot(d) < 0.
                         && (b.inverse_mass == 0. || a.forward.dot(b.forward) < -0.36)
@@ -265,6 +314,41 @@ mod tests {
                 assert!(pair[0].at.distance(pair[1].at) > 0.619);
             }
             assert!(pair.iter().all(|b| b.forward.x * b.at.x > 2.));
+        }
+    }
+    #[test]
+    fn offset_right_banks_leave_too_little_room_for_two_loads() {
+        for reverse in [false, true] {
+            for at_wall in [false, true] {
+                let mut pair = [walk(-0.45, 1.), walk(0.45, -1.)];
+                let mut traffic = Traffic::default();
+                if reverse {
+                    pair.reverse();
+                }
+                for p in &mut pair {
+                    p.radius = 0.43;
+                    p.at.y = p.forward.x * if at_wall { 0.24 } else { 0.0 };
+                }
+                for _ in 0..70 {
+                    let margins = pair.map(|p| {
+                        let y = p.forward.x * p.at.y;
+                        Vec2::new(0.71 + y, 0.24 - y)
+                    });
+                    for (p, limits) in pair.iter_mut().zip(margins) {
+                        p.low.y = (-0.086f32).max(-limits.x);
+                        p.high.y = 0.086f32.min(limits.y);
+                        p.travel = Vec2::new(0.112, -0.148 * (p.at.y * p.forward.x + 0.039));
+                        p.high.x = p.travel.x;
+                    }
+                    traffic.resolve_with_clearance(&mut pair, 3, &margins);
+                    for p in &mut pair {
+                        p.at = p.world();
+                        assert!((-0.711..=0.241).contains(&(p.at.y * p.forward.x)));
+                    }
+                    assert!(pair[0].at.distance(pair[1].at) > 0.849, "{pair:?}");
+                }
+                assert!(pair.iter().all(|b| b.forward.x * b.at.x > 3.), "{pair:?}");
+            }
         }
     }
     #[test]
