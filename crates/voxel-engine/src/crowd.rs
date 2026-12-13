@@ -3,6 +3,9 @@
 //! same mesh. A shared animation costs only one instance record per
 //! character. Nearby actors can additionally stream individual poses.
 mod atlas;
+mod components;
+pub use components::Assembly;
+pub(crate) use components::{Parts, Sections};
 mod fine;
 mod surface;
 use crate::types::Camera;
@@ -140,6 +143,7 @@ pub struct Model {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
     fine: Option<fine::Level>,
+    pub(crate) sections: Vec<Sections>,
     joints: Vec<Joint>,
     atlas: Vec<u32>,
     phases: usize,
@@ -267,6 +271,7 @@ impl Model {
             vertices,
             indices,
             fine: None,
+            sections: Vec::new(),
             joints,
             center_y,
             radius,
@@ -303,10 +308,12 @@ impl Model {
 
     /// Contribute space for this many individual poses per frame to
     /// the model table's shared pool. Call before installing the models.
-    /// Budget 48 bytes per part per frame, with two frames in flight.
+    /// Budget 48 bytes per part per frame (64 with component libraries),
+    /// with two frames in flight.
     /// Other models may use spare space. Positions should stay within
     /// the baked bounds expanded by `margin_m` for frustum culling.
     pub fn reserve_poses(&mut self, count: usize, margin_m: f32) -> Result<()> {
+        ensure!(self.sections.is_empty(), "reserve poses on the figure");
         ensure!(
             margin_m.is_finite() && margin_m >= 0.,
             "invalid pose margin"
@@ -344,7 +351,11 @@ impl Model {
     pub(crate) fn buffers(&self) -> [&[u8]; 4] {
         [
             bytemuck::cast_slice(&self.joints),
-            bytemuck::cast_slice(&self.atlas),
+            if self.atlas.is_empty() {
+                bytemuck::bytes_of(&0u32)
+            } else {
+                bytemuck::cast_slice(&self.atlas)
+            },
             bytemuck::cast_slice(&self.vertices),
             bytemuck::cast_slice(&self.indices),
         ]
@@ -367,6 +378,10 @@ impl Model {
         (self.indices.len() - self.fine_start() as usize) / 3
     }
 
+    pub fn has_refinement(&self) -> bool {
+        self.fine.is_some()
+    }
+
     pub(crate) fn fine_start(&self) -> u32 {
         self.fine.as_ref().map_or(0, |level| level.start)
     }
@@ -383,7 +398,7 @@ impl Model {
         size_of_val(self.vertices.as_slice())
             + size_of_val(self.indices.as_slice())
             + size_of_val(self.joints.as_slice())
-            + size_of_val(self.atlas.as_slice())
+            + size_of_val(self.atlas.as_slice()).max(4)
     }
 
     /// Conservative axis-aligned bounds about the vertical axis, in metres.
@@ -442,6 +457,8 @@ struct Batch {
     refined: Vec<DrawUnit>,
     geometry: Vec<DrawUnit>,
     distant: Vec<DrawUnit>,
+    assembled: Vec<DrawUnit>,
+    pieces: Vec<Parts>,
 }
 
 /// Reuse across frames. Only instances intersecting the camera frustum
@@ -450,6 +467,7 @@ struct Batch {
 pub struct Frame {
     batches: Vec<Batch>,
     poses: Vec<PartTransform>,
+    attached: usize,
     culled: usize,
     // Bytes 44..64 of CrowdPass. Height, eye-relative actor anchor and radius.
     pub(crate) sight: [f32; 5],
@@ -458,20 +476,25 @@ pub struct Frame {
 impl Frame {
     /// Number of individual part transforms used this frame.
     pub fn posed_parts(&self) -> usize {
-        self.poses.len()
+        self.poses.len() + self.attached
     }
 
     pub(crate) fn pose_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.poses)
     }
 
-    pub(crate) fn buffers(&self) -> impl ExactSizeIterator<Item = (usize, [&[u8]; 3])> {
+    pub(crate) fn components(&self) -> impl ExactSizeIterator<Item = &[Parts]> {
+        self.batches.iter().map(|b| b.pieces.as_slice())
+    }
+
+    pub(crate) fn buffers(&self) -> impl ExactSizeIterator<Item = (usize, [&[u8]; 4])> {
         self.batches.iter().map(|batch| {
             (
                 batch.posed_stride,
                 [
                     bytemuck::cast_slice(&batch.refined),
                     bytemuck::cast_slice(&batch.geometry),
+                    bytemuck::cast_slice(&batch.assembled),
                     bytemuck::cast_slice(&batch.distant),
                 ],
             )
@@ -485,7 +508,15 @@ impl Frame {
             .iter()
             .zip(models)
             .map(|(b, m)| {
-                b.geometry.len() * m.base_triangles() + b.refined.len() * m.triangle_count()
+                b.geometry.len() * m.base_triangles()
+                    + b.refined.len() * m.triangle_count()
+                    + b.pieces
+                        .iter()
+                        .zip(&m.sections)
+                        .map(|(draws, parts)| {
+                            (draws[0].len() * parts[0].len() + draws[1].len() * parts[1].len()) / 3
+                        })
+                        .sum::<usize>()
             })
             .sum()
     }
@@ -495,7 +526,7 @@ impl Frame {
             geometry: self
                 .batches
                 .iter()
-                .map(|b| b.geometry.len() + b.refined.len())
+                .map(|b| b.geometry.len() + b.refined.len() + b.assembled.len())
                 .sum(),
             distant: self.batches.iter().map(|b| b.distant.len()).sum(),
             culled: self.culled,
@@ -507,9 +538,15 @@ impl Frame {
             b.geometry.clear();
             b.refined.clear();
             b.posed_stride = 0;
+            b.assembled.clear();
+            for group in &mut b.pieces {
+                group[0].clear();
+                group[1].clear();
+            }
             b.distant.clear();
         }
         self.poses.clear();
+        self.attached = 0;
         self.culled = 0;
         self.sight = [0.; 5];
     }
@@ -533,6 +570,13 @@ impl Frame {
         );
         self.clear();
         self.batches.resize_with(models.len(), Batch::default);
+        for (batch, model) in self.batches.iter_mut().zip(models) {
+            if batch.pieces.len() != model.sections.len() {
+                batch
+                    .pieces
+                    .resize_with(model.sections.len(), Default::default);
+            }
+        }
         let basis = camera.basis();
         let y = (camera.fov_y * 0.5).tan();
         let x = y * w as f32 / h as f32;
@@ -656,7 +700,25 @@ impl Collector<'_> {
         palette: u16,
         pose: Option<impl FnOnce(&mut [PartTransform])>,
     ) -> bool {
+        let Some((draw, depth, radius)) =
+            self.project(model, unit, gradient, palette, pose.is_some())
+        else {
+            return false;
+        };
+        self.queue(model, draw, depth, radius, pose)
+    }
+
+    #[inline]
+    fn project(
+        &mut self,
+        model: usize,
+        unit: Instance,
+        gradient: Vec2,
+        palette: u16,
+        posed: bool,
+    ) -> Option<(DrawUnit, f32, f32)> {
         let m = &self.models[model];
+        assert!(m.sections.is_empty(), "a library is not a standalone model");
         assert!(
             palette == 0 || palette <= m.palettes(),
             "unknown crowd palette"
@@ -665,30 +727,60 @@ impl Collector<'_> {
         let center = delta + Vec3A::Y * m.center_y;
         let z = self.forward.dot(center);
         let screen = Vec2::new(self.right.dot(center), self.up.dot(center)).abs();
-        let radius = m.fine.as_ref().map_or(m.radius, |l| l.radius)
-            + if pose.is_some() { m.pose_margin } else { 0. };
+        let radius =
+            m.fine.as_ref().map_or(m.radius, |l| l.radius) + if posed { m.pose_margin } else { 0. };
         let limit = self.tan * z + self.margin * radius;
         if z < -radius || screen.cmpgt(limit).any() {
             self.frame.culled += 1;
-            return false;
+            return None;
         }
         let phase = if unit.phase.is_sign_negative() {
             unit.phase.rem_euclid(1.).abs()
         } else {
             unit.phase
         };
-        let mut motion = phase.to_bits();
+        let [src, dst] = unit.uniform;
+        let draw = DrawUnit {
+            position: delta.into(),
+            motion: phase.to_bits(),
+            facing: unit.facing.to_array(),
+            style: u32::from(src)
+                | u32::from(dst) << 8
+                | (u32::from(unit.selected) << 16)
+                | (u32::from(palette) << 17),
+            gradient: pack_gradient(gradient),
+        };
+        Some((draw, z, radius))
+    }
+
+    #[inline]
+    fn detailed(&self, m: &Model, z: f32) -> bool {
+        z < m.height.max(m.width) * self.detail + m.radius
+    }
+
+    #[inline]
+    fn queue(
+        &mut self,
+        model: usize,
+        mut draw: DrawUnit,
+        z: f32,
+        radius: f32,
+        pose: Option<impl FnOnce(&mut [PartTransform])>,
+    ) -> bool {
+        let m = &self.models[model];
+        let phase = f32::from_bits(draw.motion);
+        let detailed = self.detailed(m, z);
         let batch = &mut self.frame.batches[model];
-        let instances = if z < m.height.max(m.width) * self.detail + m.radius {
+        let instances = if detailed {
             if let Some(write) = pose {
                 let start = self.frame.poses.len();
                 let end = start + m.part_count();
-                if end <= self.live_parts {
+                if end + self.frame.attached <= self.live_parts {
                     batch.posed_stride = m.part_count();
                     self.frame.poses.resize(end, PartTransform::default());
                     write(&mut self.frame.poses[start..end]);
                     let sample = (phase * 128.).round() as u32 & 127;
-                    motion = LIVE | (sample << 24) | start as u32;
+                    draw.motion = LIVE | (sample << 24) | start as u32;
                 }
             }
             if m.fine
@@ -702,18 +794,9 @@ impl Collector<'_> {
         } else {
             &mut batch.distant
         };
-        let [src, dst] = unit.uniform;
-        instances.push(DrawUnit {
-            position: delta.into(),
-            motion,
-            facing: unit.facing.to_array(),
-            style: u32::from(src)
-                | u32::from(dst) << 8
-                | (u32::from(unit.selected) << 16)
-                | (u32::from(palette) << 17),
-            gradient: pack_gradient(gradient),
-        });
-        motion & LIVE != 0
+        let live = draw.motion & LIVE != 0;
+        instances.push(draw);
+        live
     }
 }
 

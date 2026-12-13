@@ -116,7 +116,28 @@ struct Range {
     first: u32,
     refined: u32,
     detail: u32,
+    assembled: u32,
     distant: u32,
+}
+
+struct Slice {
+    indices: std::ops::Range<u32>,
+    first: u32,
+    count: u32,
+}
+impl Slice {
+    fn draw(&self, d: &ash::Device, cb: vk::CommandBuffer) {
+        unsafe {
+            d.cmd_draw_indexed(
+                cb,
+                self.indices.len() as u32,
+                self.count,
+                self.indices.start,
+                0,
+                self.first,
+            )
+        };
+    }
 }
 
 struct Resident {
@@ -133,6 +154,8 @@ struct Resident {
     phases: u32,
     extent: [f32; 2],
     ranges: [Range; 2],
+    sections: Vec<crate::crowd::Sections>,
+    slices: [[Vec<Slice>; 2]; 2],
 }
 
 impl Resident {
@@ -228,6 +251,8 @@ impl Resident {
             phases: source.view_phases() as u32,
             extent: [source.half_size().x, source.half_size().y],
             ranges: Default::default(),
+            sections: source.sections.clone(),
+            slices: Default::default(),
         })
     }
 }
@@ -235,6 +260,10 @@ impl Resident {
 pub(super) struct CrowdDraw {
     capacity: usize,
     live_parts: usize,
+    stride: usize,
+    offset: [u32; 2],
+    // Address of the first assembled figure, centre and probe extents.
+    roots: Vec<[u32; 4]>,
     instances: Buffer,
     sun: Buffer,
     contact: Option<SunMap>,
@@ -255,7 +284,9 @@ impl CrowdDraw {
             .checked_mul(2 * size_of::<DrawUnit>())
             .context("crowd size overflow")?;
         let live_parts = live_capacity(sources)?;
-        let pose_bytes = 2 * live_parts * size_of::<PartTransform>();
+        let placement = sources.iter().any(|m| !m.sections.is_empty());
+        let stride = live_parts * (size_of::<PartTransform>() + if placement { 16 } else { 0 });
+        let pose_bytes = 2 * stride;
         ensure!(
             unit_bytes.max(pose_bytes) <= gpu.props.limits.max_storage_buffer_range as usize,
             "crowd instances or poses exceed device limit"
@@ -367,6 +398,9 @@ impl CrowdDraw {
             Ok(pipelines) => Ok(Self {
                 capacity,
                 live_parts,
+                stride,
+                offset: [0; 2],
+                roots: vec![[0; 4]; sources.len()],
                 instances,
                 sun,
                 contact,
@@ -430,7 +464,9 @@ impl CrowdDraw {
             .instances
             .mapped_slice_mut()
             .context("crowd buffer is not mapped")?;
-        for (model, (stride, [refined, near, far])) in self.models.iter_mut().zip(frame.buffers()) {
+        for (i, (model, (stride, [refined, near, assembled, far]))) in
+            self.models.iter_mut().zip(frame.buffers()).enumerate()
+        {
             ensure!(
                 stride == 0 || stride == model.parts as usize,
                 "crowd pose does not match the installed skeleton"
@@ -442,18 +478,69 @@ impl CrowdDraw {
             model.ranges[parity] = Range {
                 first: first as u32,
                 refined: (refined.len() / bytes) as u32,
-                detail: ((refined.len() + near.len()) / bytes) as u32,
+                detail: ((refined.len() + near.len() + assembled.len()) / bytes) as u32,
+                assembled: (assembled.len() / bytes) as u32,
                 distant: (far.len() / bytes) as u32,
             };
-            for data in [refined, near, far] {
+            self.roots[i] = [
+                (first + (refined.len() + near.len()) / bytes) as u32,
+                model.center_y.to_bits(),
+                model.extent[0].to_bits(),
+                model.extent[1].to_bits(),
+            ];
+            for data in [refined, near, assembled, far] {
                 let start = first * bytes;
                 dst[start..start + data.len()].copy_from_slice(data);
                 first += data.len() / bytes;
             }
         }
         let poses = frame.pose_bytes();
-        let at = 2 * self.capacity * bytes + parity * self.live_parts * size_of::<PartTransform>();
+        let at = 2 * self.capacity * bytes + parity * self.stride;
         dst[at..at + poses.len()].copy_from_slice(poses);
+        // First the ordinary live pose stream (3 vec4 per joint). Then
+        // the chosen pieces grouped by surface, one additional vec4 each
+        // to refer to the full figure's instance and lighting. Hidden
+        // and unused components never enter either stream.
+        self.offset[parity] = ((parity * self.stride + poses.len()) / 16) as u32;
+        let start = at + poses.len();
+        let mut n = 0;
+        for (model, groups) in self.models.iter_mut().zip(frame.components()) {
+            let lists = &mut model.slices[parity];
+            for list in lists.iter_mut() {
+                list.clear();
+            }
+            if groups.is_empty() {
+                continue;
+            }
+            ensure!(
+                groups.len() == model.sections.len(),
+                "incompatible component library"
+            );
+            for (parts, draws) in model.sections.iter().zip(groups) {
+                for level in 0..2 {
+                    let placements = &draws[level];
+                    if placements.is_empty() {
+                        continue;
+                    }
+                    ensure!(!parts[level].is_empty(), "missing component geometry");
+                    lists[level].push(Slice {
+                        indices: parts[level].clone(),
+                        first: n,
+                        count: placements.len() as u32,
+                    });
+                    for selected in placements {
+                        let offset = start + n as usize * 64;
+                        let mut data = self.roots[selected.source];
+                        data[0] += selected.instance;
+                        dst[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&data));
+                        dst[offset + 16..offset + 64]
+                            .copy_from_slice(bytemuck::bytes_of(&selected.transform));
+                        n += 1;
+                    }
+                }
+            }
+        }
+        debug_assert!(start + n as usize * 64 <= at + self.stride);
         self.visible[parity] = true;
         self.sight[parity] = frame.sight;
         Ok(())
@@ -476,7 +563,7 @@ impl CrowdDraw {
         let mut active = false;
         for m in &self.models {
             let range = m.ranges[parity];
-            if range.refined == 0 {
+            if range.refined == 0 && m.slices[parity][1].is_empty() {
                 continue;
             }
             unsafe {
@@ -485,7 +572,11 @@ impl CrowdDraw {
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, *pipeline);
                     active = true;
                 }
-                let shape = m.params((parity * self.live_parts) as u32);
+                let shape = m.params(if m.sections.is_empty() {
+                    (parity * self.stride / 16) as u32
+                } else {
+                    self.offset[parity]
+                });
                 d.cmd_push_constants(cb, layout, STAGES, 16, bytemuck::bytes_of(&shape));
                 d.cmd_bind_descriptor_sets(
                     cb,
@@ -497,14 +588,19 @@ impl CrowdDraw {
                 );
                 d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
                 d.cmd_bind_index_buffer(cb, m.buffer.raw, m.index_offset, vk::IndexType::UINT32);
-                d.cmd_draw_indexed(
-                    cb,
-                    m.count - m.fine_start,
-                    range.refined,
-                    m.fine_start,
-                    0,
-                    range.first,
-                );
+                if range.refined > 0 {
+                    d.cmd_draw_indexed(
+                        cb,
+                        m.count - m.fine_start,
+                        range.refined,
+                        m.fine_start,
+                        0,
+                        range.first,
+                    );
+                }
+                for draw in &m.slices[parity][1] {
+                    draw.draw(d, cb);
+                }
             }
         }
         if active {
@@ -536,14 +632,20 @@ impl CrowdDraw {
                     first,
                     refined,
                     detail,
+                    assembled,
                     distant,
                 } = m.ranges[parity];
-                if detail + distant == 0 {
+                let slices = &m.slices[parity];
+                if detail + distant == 0 && slices.iter().all(Vec::is_empty) {
                     continue;
                 }
                 // Graphics uses gl_InstanceIndex for units. The compute
                 // pass instead needs the first instance of each dispatch.
-                let shape = m.params((parity * self.live_parts) as u32);
+                let shape = m.params(if m.sections.is_empty() {
+                    (parity * self.stride / 16) as u32
+                } else {
+                    self.offset[parity]
+                });
                 d.cmd_push_constants(cb, layout, STAGES, 16, bytemuck::bytes_of(&shape));
                 d.cmd_bind_descriptor_sets(
                     cb,
@@ -553,11 +655,12 @@ impl CrowdDraw {
                     &[m.set],
                     &[],
                 );
-                if bodies.sun_up[parity] {
+                if bodies.sun_up[parity] && detail + distant > 0 {
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipelines.ground);
                     d.cmd_draw(cb, 4, detail + distant, 0, first);
                 }
-                if detail > 0 {
+                let regular = detail - assembled;
+                if regular > 0 || !m.sections.is_empty() {
                     let ordinary = self.pipelines.detail.get(lit);
                     d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
                     d.cmd_bind_index_buffer(
@@ -566,29 +669,39 @@ impl CrowdDraw {
                         m.index_offset,
                         vk::IndexType::UINT32,
                     );
-                    if refined != 0 {
+                    if refined != 0 || !slices[1].is_empty() {
                         let receive = match &self.pipelines.contact {
                             Some((_, lit_pass)) if bodies.sun_up[parity] => lit_pass.get(lit),
                             _ => ordinary,
                         };
                         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, receive);
-                        d.cmd_draw_indexed(
-                            cb,
-                            m.count - m.fine_start,
-                            refined,
-                            m.fine_start,
-                            0,
-                            first,
-                        );
+                        if refined != 0 {
+                            d.cmd_draw_indexed(
+                                cb,
+                                m.count - m.fine_start,
+                                refined,
+                                m.fine_start,
+                                0,
+                                first,
+                            );
+                        }
+                        for draw in &slices[1] {
+                            draw.draw(d, cb);
+                        }
                     }
-                    if detail > refined {
+                    if regular > refined || !slices[0].is_empty() {
                         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, ordinary);
                         let base = if m.fine_start == 0 {
                             m.count
                         } else {
                             m.fine_start
                         };
-                        d.cmd_draw_indexed(cb, base, detail - refined, 0, 0, first + refined);
+                        if regular > refined {
+                            d.cmd_draw_indexed(cb, base, regular - refined, 0, 0, first + refined);
+                        }
+                        for draw in &slices[0] {
+                            draw.draw(d, cb);
+                        }
                     }
                 }
                 if distant > 0 {

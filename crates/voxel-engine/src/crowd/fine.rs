@@ -122,6 +122,10 @@ impl Model {
         error_m: f32,
         build: impl FnOnce(&mut FineSurface) -> Result<()>,
     ) -> Result<()> {
+        ensure!(
+            self.sections.is_empty(),
+            "refine before separating components"
+        );
         ensure!(self.fine.is_none(), "model already has a fine surface");
         ensure!(
             error_m.is_finite() && error_m > 0.,

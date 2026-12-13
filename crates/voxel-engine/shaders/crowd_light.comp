@@ -65,10 +65,10 @@ void main() {
             sunlight[sunlight.length()/2 + index] = mask;
         }
     }
-    if (pc.sun.y<=0. || vertexSun(center)) return;
+    if (pc.sun.y<=0. || vertexSun(center,cp.extent)) return;
 
     vec3 uvw = vec3(id&1u, float(id>>2u)/7., (id>>1u)&1u);
-    float v = sunVisibility(center + (uvw*2.-1.)*sunExtent());
+    float v = sunVisibility(center + (uvw*2.-1.)*sunExtent(cp.extent));
     lit[id] = uint(v)<<id;
     barrier();
     if (id==0u) {

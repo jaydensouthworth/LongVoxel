@@ -250,6 +250,35 @@ Inspect `Frame::posed_parts()` to size the pool. For additional cosmetic
 detail use `Collector::eye()` and `pixels_per_metre(at)`. The collector
 uses the rendering camera, including during a free flight.
 
+### Interchangeable parts
+
+Build a second `Model` containing each component once. Give it the same paint
+mode and palette indices as the silhouette. Finish any close detail with
+`refine`, then call `into_components()?`. Install both models in the table.
+Only the silhouette needs a pose reservation.
+
+```rust
+let applied = collector.assemble(rig, library, actor, gradient, palette, 3, |parts| {
+    parts.place(body, chest_transform);
+    parts.place(hat, head_transform);
+    if let Some((item, grip)) = carried {
+        parts.place(item, grip);
+    }
+});
+```
+
+The part number is its original index in the library. Each placement can
+have its own low corner and scale, including two uses of the same part.
+A single actor owns the shadow, lighting and instance slot. Draws group
+the placements by part and level of detail. In a table with a library,
+allow 64 bytes per live part per frame for transforms and instance
+addresses. The library discards its atlas images.
+
+Supply an upper bound on placements (three above). If the pool cannot
+fit that many, the whole figure uses the baked silhouette. The silhouette
+also supplies the view at a distance, so choose one with similar shape and
+allow enough extra reach in `reserve_poses` to cover the largest outfit.
+
 In a timed viewer run `LV_DUMP_LATENCY=frames.csv` records the mesh,
 atlas and culled counts, submitted mesh triangles and posed parts for
 the **draw** column. Join to the **gpu_frame** column to correlate the

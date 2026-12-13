@@ -414,48 +414,53 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
         translation: Vec3::new(-0.25, 0.5, -0.25),
         rotation: glam::Quat::IDENTITY,
     };
-    let mut model = Model::bake_sculpted(
-        &[Part {
-            dims: [8, 16, 8],
-            cells: &[223; 1024],
-            voxel_size_m: 1. / 16.,
-        }],
-        &[pose; SAMPLES],
-        1,
-        &[0.6],
-    )?;
-    // A finer patch with a canted upper half. The palette and the
-    // overhead shadow must work on all three surfaces.
-    model.refine(0.013, |near| {
-        let grid = Part {
-            dims: [4, 8, 4],
-            cells: &[223; 128],
-            voxel_size_m: 0.125,
-        };
-        near.stamp(0, grid, 0.24, [&[], &[4], &[]], |[x, y, z]| {
-            Vec3::new(
-                x as f32,
-                y as f32,
-                z as f32 + 0.025 * y.saturating_sub(4) as f32,
-            ) * 0.125
-        })
-    })?;
-    let blue = model.add_palette(&[[223, 224]])?;
-    for (id, albedo) in [
-        (223, Vec3::new(0.65, 0.08, 0.05)),
-        (224, Vec3::new(0.07, 0.09, 0.73)),
-    ] {
-        model.set_paint(
-            id,
-            Paint {
-                albedo,
-                roughness: 0.8,
-                f0: 0.03,
-                wrap: 0.05,
-            },
+    let make = || -> Result<(Model, u16)> {
+        let mut model = Model::bake_sculpted(
+            &[Part {
+                dims: [8, 16, 8],
+                cells: &[223; 1024],
+                voxel_size_m: 1. / 16.,
+            }],
+            &[pose; SAMPLES],
+            1,
+            &[0.6],
         )?;
-    }
-    let models = [model];
+        // A finer patch with a canted upper half. The palette and the
+        // overhead shadow must work on all three surfaces.
+        model.refine(0.013, |near| {
+            let grid = Part {
+                dims: [4, 8, 4],
+                cells: &[223; 128],
+                voxel_size_m: 0.125,
+            };
+            near.stamp(0, grid, 0.24, [&[], &[4], &[]], |[x, y, z]| {
+                Vec3::new(
+                    x as f32,
+                    y as f32,
+                    z as f32 + 0.025 * y.saturating_sub(4) as f32,
+                ) * 0.125
+            })
+        })?;
+        let blue = model.add_palette(&[[223, 224]])?;
+        for (id, albedo) in [
+            (223, Vec3::new(0.65, 0.08, 0.05)),
+            (224, Vec3::new(0.07, 0.09, 0.73)),
+        ] {
+            model.set_paint(
+                id,
+                Paint {
+                    albedo,
+                    roughness: 0.8,
+                    f0: 0.03,
+                    wrap: 0.05,
+                },
+            )?;
+        }
+        Ok((model, blue))
+    };
+    let (mut model, blue) = make()?;
+    model.reserve_poses(1, 0.)?;
+    let models = [model, make()?.0.into_components()?];
     let mut r = HeadlessRenderer::new(&mut gpu, SMALL[0], SMALL[1])?;
     let terrain = world(&scene, &mut gpu, &mut r)?;
     let mut sky = scene.env();
@@ -477,18 +482,15 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
                 fov_y: 38f32.to_radians(),
             };
             let mut f = Frame::default();
-            f.begin(&models, camera, SMALL)?.push_with_palette(
-                0,
-                Instance {
-                    at,
-                    facing: Vec2::X,
-                    phase: 0.,
-                    uniform: [0; 2],
-                    selected: false,
-                },
-                Vec2::ZERO,
-                palette,
-            );
+            let actor = Instance {
+                at,
+                facing: Vec2::X,
+                phase: 0.,
+                uniform: [0; 2],
+                selected: false,
+            };
+            f.begin(&models, camera, SMALL)?
+                .push_with_palette(0, actor, Vec2::ZERO, palette);
             assert_eq!(f.counts().geometry, usize::from(range < 20.));
             assert_eq!(
                 f.geometry_triangles(&models),
@@ -501,6 +503,41 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
                 }
             );
             let pixels = draw(&mut r, &gpu, camera, Some(&f), name)?;
+            // The interchangeable piece must give the same silhouette,
+            // lighting, colour and depth as the monolithic version.
+            let posed = f.begin(&models, camera, SMALL)?.assemble(
+                0,
+                1,
+                actor,
+                Vec2::ZERO,
+                palette,
+                1,
+                |assembly| {
+                    assembly.place(0, pose.into());
+                },
+            );
+            assert_eq!(posed, range < 20.);
+            let worn = draw(&mut r, &gpu, camera, Some(&f), &format!("worn-{name}"))?;
+            // The sheltered ground and ceiling are still accumulating
+            // indirect light. Compare the union of the two painted masks.
+            let painted = |p: &[u8]| {
+                let [a, b] = if palette == 0 { [0, 2] } else { [2, 0] };
+                p[a] as u16 > 2 * u16::from(p[b].max(p[1]))
+            };
+            let mut area = 0;
+            let mut worst = 0;
+            for (a, b) in pixels.chunks_exact(4).zip(worn.chunks_exact(4)) {
+                if painted(a) || painted(b) {
+                    area += 1;
+                    for k in 0..3 {
+                        worst = worst.max(a[k].abs_diff(b[k]));
+                    }
+                }
+            }
+            assert!(
+                area >= 80 && worst <= 1,
+                "{range}m {name} area {area}, largest difference {worst}"
+            );
             let mut rgb = [0u32; 3];
             for y in 202..205 {
                 for x in 319..322 {

@@ -19,7 +19,7 @@ layout(location=4) out float occlusion;
 layout(location=5) flat out float coverage;
 layout(location=6) out float visibility;
 #include "crowd_cover.glsl"
-layout(std430, set=1,binding=4) readonly buffer LivePoses {mat3x4 live[];};
+layout(std430, set=1,binding=4) readonly buffer LivePoses {vec4 live[];};
 
 float layer(uint bits, vec2 at) {
     vec4 v = vec4((uvec4(bits) >> uvec4(0,1,2,3)) & 1u);
@@ -27,13 +27,13 @@ float layer(uint bits, vec2 at) {
     return mix(x.x,x.y,at.y);
 }
 
-float unitSun(vec3 center) {
+float unitSun(vec3 center, vec2 extent, uint actor) {
     if (pc.sun.y<=0. || (!hasPaint() && dot(normal,pc.sun.xyz)<=0.)) return 0.;
-    if (vertexSun(center)) return sunVisibility(relative);
-    vec3 t = clamp((relative-center)/sunExtent() * 0.5 + 0.5,0.,1.);
+    if (vertexSun(center,extent)) return sunVisibility(relative);
+    vec3 t = clamp((relative-center)/sunExtent(extent) * 0.5 + 0.5,0.,1.);
     float y = t.y*7.;
     uint low = min(uint(y),6u);
-    uint bits = sunlight[gl_InstanceIndex] >> (low*4u);
+    uint bits = sunlight[actor] >> (low*4u);
     return mix(layer(bits,t.xz),layer(bits>>4u,t.xz),y-float(low));
 }
 
@@ -60,7 +60,19 @@ float sightCoverage(vec3 root) {
 }
 
 void main() {
-    Unit u = units[gl_InstanceIndex];
+    // One draw per chosen component. A placement refers back to the
+    // figure's shared root, palette and sun samples. Ordinary poses
+    // remain three vec4s, with no indirection.
+    bool component = cp.phases==0u;
+    uint index = uint(gl_InstanceIndex);
+    uint offset = cp.first + index*4u;
+    vec3 shape = vec3(cp.centerY,cp.extent);
+    if (component) {
+        vec4 record = live[offset];
+        index = floatBitsToUint(record.x);
+        shape = record.yzw;
+    }
+    Unit u = units[index];
     uint part = (face>>16u)&255u;
     vec3 n = vec3(0), at;
     uint axis = (face>>9u)&3u;
@@ -72,8 +84,9 @@ void main() {
         n[(axis+1u)%3u] = uv.x;
         n[(axis+2u)%3u] = uv.y;
     }
-    if ((u.motion & 0x80000000u) != 0u) {
-        mat3x4 pose = live[cp.first + (u.motion & 0xffffffu) + part];
+    if (component || (u.motion & 0x80000000u) != 0u) {
+        uint k = component ? offset+1u : cp.first + ((u.motion & 0xffffffu) + part)*3u;
+        mat3x4 pose = mat3x4(live[k],live[k+1u],live[k+2u]);
         mat3 axes = mat3(pose);
         at = axes * position + vec3(pose[0].w, pose[1].w, pose[2].w);
         // Inverse transpose for scaled orthogonal axes. A hidden
@@ -98,12 +111,12 @@ void main() {
 #else
     // Ease out as details become smaller than a pixel. The distant
     // depth image stores the average silhouette without corner terms.
-    float projected = max(cp.extent.x,cp.extent.y)*cp.target.y/pc.params.x;
+    float projected = max(shape.y,shape.z)*cp.target.y/pc.params.x;
     float depth = dot(relative,pc.forward.xyz);
     float fade = 1. - smoothstep(projected/128.,projected/38.,depth);
     occlusion = float((face>>11u)&31u)*(0.72/31.)*fade;
-    visibility = unitSun(u.position+vec3(0.,cp.centerY,0.));
-    sky = skyAt((relative.y-u.position.y-cp.centerY) / cp.extent.y);
+    visibility = unitSun(u.position+vec3(0.,shape.x,0.),shape.yz,index);
+    sky = skyAt((relative.y-u.position.y-shape.x) / shape.z,index);
     gl_Position = projectPoint(relative);
     material = face&255u;
     style = u.style;

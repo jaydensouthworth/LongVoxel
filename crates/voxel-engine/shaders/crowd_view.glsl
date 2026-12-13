@@ -51,7 +51,7 @@ void main() {
     // Test on the caster, not on the floor behind it.
     relative -= toward * (dot(normal,relative-u.position) / incidence);
 #else
-    sky = skyAt((relative.y-center.y) / cp.extent.y);
+    sky = skyAt((relative.y-center.y) / cp.extent.y,uint(gl_InstanceIndex));
 #endif
     visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY,0));
     gl_Position = projectPoint(relative);
