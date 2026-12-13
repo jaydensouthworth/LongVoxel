@@ -117,6 +117,8 @@ impl TiledSearch {
     /// `estimate` gives a least-cost route. A higher estimate allows
     /// faster, potentially suboptimal routes. Return None if no route
     /// exists or if the expansion budget runs out (see [Self::limited]).
+    /// The budget counts distinct expanded cells, including when using
+    /// an estimate above the minimum step cost.
     pub fn find(
         &mut self,
         start: u32,
@@ -209,7 +211,8 @@ impl Frontier {
                 path.reverse();
                 return Ok(Some(path));
             }
-            if *cells.at(at).0 != accrued {
+            let (best, _) = cells.at(at);
+            if *best != accrued {
                 continue;
             }
             if budget == 0 {
@@ -217,6 +220,13 @@ impl Frontier {
                 return Ok(None);
             }
             budget -= 1;
+            // Finalise each cell once. An admissible step estimate is
+            // consistent here. A weighted estimate can otherwise reopen
+            // the same cul-de-sac until it consumes the whole budget.
+            // Zero is a permanent lower bound on all non-negative costs,
+            // so it closes the cell without another tile or flag. The
+            // predecessor stays intact until the search is reset.
+            *best = 0;
             let x = at % w;
             let y = at / w;
             for b in y.saturating_sub(1)..=(y + 1).min(h - 1) {
@@ -300,6 +310,29 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn weighted_search_can_detour_away_from_the_goal_on_a_finite_budget() -> Result<()> {
+        // A long wall, with one passage at the far south end. A greedy
+        // estimate first sends many steps towards a blocked section.
+        let (w, h) = (79u32, 61u32);
+        let mut search = TiledSearch::new([w, h])?;
+        let start = 26 * w + 4;
+        let end = 26 * w + 72;
+        let gate = (h - 1) * w + 50;
+        let pass = |_, j| (j % w != 50 || j == gate).then_some(10 + (j * 47 % 307) % 5);
+        let path = search.find(start, end, 16, (w * h) as usize, pass)?;
+        assert!(
+            !search.limited(),
+            "budget lost after touching {} cells",
+            search.visited()
+        );
+        let path = path.unwrap();
+        assert!(path.contains(&gate));
+        assert_eq!(path.first(), Some(&start));
+        assert_eq!(path.last(), Some(&end));
+        Ok(())
+    }
+
     #[test]
     fn replay_with_a_different_obstacle_field() -> Result<()> {
         let mut r = RasterSearch::default();
