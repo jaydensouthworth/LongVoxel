@@ -1275,16 +1275,18 @@ pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialReg
     };
     use std::sync::atomic::Ordering::Relaxed;
     let (c0, s0) = (CLASSIFY_CALLS.load(Relaxed), SAMPLE_CALLS.load(Relaxed));
-    let done = AtomicBool::new(false);
+    let (finished, watch) = std::sync::mpsc::channel::<()>();
     let stop = AtomicBool::new(false);
     let too_large: std::sync::Mutex<Option<BuildTooLarge>> = std::sync::Mutex::new(None);
     let root = std::thread::scope(|sc| {
         // heartbeat so a long build is never silent - and the watch on
         // the machine's memory
         sc.spawn(|| {
+            use std::sync::mpsc::RecvTimeoutError;
+            let watch = watch;
             let mut last = std::time::Instant::now();
-            while !done.load(Relaxed) {
-                std::thread::sleep(std::time::Duration::from_millis(100));
+            let tick = std::time::Duration::from_millis(100);
+            while let Err(RecvTimeoutError::Timeout) = watch.recv_timeout(tick) {
                 if let Some((available, total)) = memory_left() {
                     if available < memory_floor(total) && !stop.swap(true, Relaxed) {
                         *too_large.lock().unwrap() =
@@ -1302,9 +1304,10 @@ pub fn try_build_world(src: &dyn VoxelSource, p: &BuildParams, reg: &MaterialReg
                 }
             }
         });
-        let root = build_node(src, p, reg, [0, 0, 0], size, u32::MAX, Some(&stop));
-        done.store(true, Relaxed);
-        root
+        // Drop the sender before scope joins, on success or panic.
+        // A short build also wakes the monitor without waiting a tick.
+        let _finish_on_drop = finished;
+        build_node(src, p, reg, [0, 0, 0], size, u32::MAX, Some(&stop))
     });
     if let Some(e) = too_large.lock().unwrap().take() {
         return Err(e);
@@ -1627,6 +1630,20 @@ pub fn empty_when_refined(
 mod leaf_material_tests {
     use super::*;
     use crate::material::Material;
+
+    #[test]
+    #[should_panic(expected = "bad column")]
+    fn a_failing_generator_can_unwind_past_the_memory_monitor() {
+        struct Fault;
+        impl VoxelSource for Fault {
+            fn classify(&self, _: [i64; 3], _: i64) -> RegionClass { RegionClass::Mixed }
+            fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                panic!("bad column")
+            }
+        }
+        let params = BuildParams { depth: 1, anchor_vox: [0.0; 3], gen_angle: 0.0, prefabs: None };
+        build_world(&Fault, &params, &MaterialRegistry::new());
+    }
 
     struct TwoCells([u8; 2]);
 
