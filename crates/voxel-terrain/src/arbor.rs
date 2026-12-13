@@ -32,6 +32,50 @@ struct Tuft {
 pub struct Arbor {
     limbs: Vec<Limb>,
     tufts: Vec<Tuft>,
+    bins: Option<Projection>,
+}
+
+// A column through the extremity of one bough should not check the
+// limbs and leaf clusters on the other side of the tree. Index the
+// projection once, in local metres, for all uses of the model.
+const SIDE: usize = 16;
+struct Projection {
+    low: Vec2,
+    step: Vec2,
+    bins: Vec<Bin>,
+}
+#[derive(Default)]
+struct Bin {
+    limbs: Vec<usize>,
+    tufts: Vec<usize>,
+}
+impl Projection {
+    fn tile(&self, p: Vec2) -> usize {
+        let t = ((p - self.low) * self.step)
+            .clamp(Vec2::ZERO, Vec2::splat((SIDE - 1) as f32))
+            .as_uvec2();
+        t.x as usize + t.y as usize * SIDE
+    }
+
+    fn insert(&mut self, lo: Vec2, hi: Vec2, mut add: impl FnMut(&mut Bin)) {
+        // Pad for the last ulp of a segment ending on a bin edge.
+        let a = self.tile(lo - 0.0001);
+        let b = self.tile(hi + 0.0001);
+        for row in a / SIDE..=b / SIDE {
+            for col in a % SIDE..=b % SIDE {
+                add(&mut self.bins[row * SIDE + col]);
+            }
+        }
+    }
+}
+
+#[inline]
+fn candidates<'a, T>(
+    values: &'a [T],
+    selected: Option<&'a [usize]>,
+) -> impl Iterator<Item = &'a T> {
+    let n = selected.map_or(values.len(), |s| s.len());
+    (0..n).map(move |i| &values[selected.map_or(i, |s| s[i])])
 }
 
 /// Mix model-space cells. Discontinuities are intentional on the
@@ -57,6 +101,7 @@ impl Arbor {
         );
         let delta = b - a;
         let inv = 1. / delta.xz().length_squared().max(1e-10);
+        self.bins = None;
         self.limbs.push(Limb {
             root: a,
             delta,
@@ -68,6 +113,7 @@ impl Arbor {
     /// boundary of the foliage, stay inside the given radii.
     pub fn tuft(&mut self, center: Vec3, radii: Vec3, salt: u32) {
         assert!(center.is_finite() && radii.is_finite() && radii.min_element() > 0.);
+        self.bins = None;
         self.tufts.push(Tuft {
             center,
             radii,
@@ -75,6 +121,47 @@ impl Arbor {
             salt,
         });
     }
+    /// Index the horizontal reach of each part of a frequently reused
+    /// tree. This does not change paint order or resolution. Adding a
+    /// limb or tuft discards the index until the next call.
+    pub fn prepare(&mut self) {
+        let limb_box = |l: &Limb| {
+            let a = l.root.xz();
+            let b = a + l.delta.xz();
+            let r = l.radius.max_element();
+            (a.min(b) - r, a.max(b) + r)
+        };
+        let leaf_box = |t: &Tuft| (t.center.xz() - t.radii.xz(), t.center.xz() + t.radii.xz());
+        let mut low = Vec2::splat(f32::INFINITY);
+        let mut high = Vec2::splat(f32::NEG_INFINITY);
+        for (a, b) in self
+            .limbs
+            .iter()
+            .map(limb_box)
+            .chain(self.tufts.iter().map(leaf_box))
+        {
+            low = low.min(a);
+            high = high.max(b);
+        }
+        if !low.is_finite() || !high.is_finite() {
+            return;
+        }
+        let mut index = Projection {
+            low,
+            step: (SIDE as f32) / (high - low).max(Vec2::splat(0.01)),
+            bins: (0..SIDE * SIDE).map(|_| Bin::default()).collect(),
+        };
+        for (i, limb) in self.limbs.iter().enumerate() {
+            let (a, b) = limb_box(limb);
+            index.insert(a, b, |bin| bin.limbs.push(i));
+        }
+        for (i, tuft) in self.tufts.iter().enumerate() {
+            let (a, b) = leaf_box(tuft);
+            index.insert(a, b, |bin| bin.tufts.push(i));
+        }
+        self.bins = Some(index);
+    }
+
     /// Write one column. `xz` is relative to the foot in model metres,
     /// with rotation and scale already removed. `base` is the foot's
     /// Y in voxels. `scale` maps model metres back to world metres.
@@ -91,7 +178,8 @@ impl Arbor {
         debug_assert!(palette.wood != 0 && !palette.leaves.contains(&0));
         let n = scale / VOXEL_SIZE_M;
         let at = |v: f32| base + (n * v).round() as i32;
-        for l in &self.limbs {
+        let bin = self.bins.as_ref().map(|b| &b.bins[b.tile(xz)]);
+        for l in candidates(&self.limbs, bin.map(|b| b.limbs.as_slice())) {
             let a = xz - l.root.xz();
             let d = l.delta.xz();
             let along = a.dot(d) * l.inv;
@@ -140,7 +228,7 @@ impl Arbor {
         }
         let p = (xz * 5.).floor().as_ivec2();
         let key = (p.x as u32).wrapping_mul(0x9e3779b9) ^ (p.y as u32).wrapping_mul(0xd1b54a35);
-        for t in &self.tufts {
+        for t in candidates(&self.tufts, bin.map(|b| b.tufts.as_slice())) {
             let rr = ((xz - t.center.xz()) * t.inv).length_squared();
             if rr >= 1. {
                 continue;
@@ -149,8 +237,17 @@ impl Arbor {
             let bottom = at(t.center.y - extent);
             let top = at(t.center.y + extent);
             if step >= 16 {
-                if rr < 0.76 {
-                    c.fill(bottom, top, palette.leaves[4]);
+                // Use the same model-space clumps and expected porosity
+                // as the finer shells. A solid, flat-coloured ellipsoid
+                // otherwise switches on at the metre cut.
+                let s = mix(t.salt ^ key);
+                let gap = (s & 1023) as f32 * (0.41 / 1023.);
+                if rr + gap < 1. {
+                    let v = (1. - rr - gap).sqrt() * t.radii.y;
+                    let middle = at(t.center.y);
+                    let light = ((s >> 30) as usize) + 2;
+                    c.fill(at(t.center.y - v), middle, palette.leaves[light - 1]);
+                    c.fill(middle, at(t.center.y + v), palette.leaves[light + 1]);
                 }
                 continue;
             }
@@ -206,6 +303,58 @@ mod tests {
         l.sample(y, 1, &mut m, &mut [0.; 3]);
         m
     }
+    #[test]
+    fn indexing_preserves_every_sample_and_new_growth() {
+        let mut tree = Arbor::default();
+        tree.limb(vec3(0., -0.3, 0.), Vec3::Y * 5., 0.37, 0.098);
+        for i in 0..18 {
+            let (u, v) = (2.4 * i as f32).sin_cos();
+            let start = Vec3::Y * (1. + i as f32 * 0.22);
+            let end = start + vec3(u, 0.54, v) * 1.8;
+            tree.limb(start, end, 0.13, 0.065);
+            tree.tuft(end, vec3(0.93, 0.82, 1.25), i * 79);
+        }
+        let probes = |tree: &Arbor| {
+            let mut l = Layers::default();
+            let mut answers = Vec::new();
+            for step in [1, 4, 16] {
+                for x in -10..=10 {
+                    for z in -10..=10 {
+                        l.build(x * 4, z * 4, 1, |u, v, c| {
+                            tree.paint(
+                                Vec2::new(u as f32, v as f32) * 0.095,
+                                0,
+                                1.,
+                                step,
+                                Foliage {
+                                    wood: 99,
+                                    leaves: [1, 2, 3, 4, 5, 6, 7, 8],
+                                },
+                                c,
+                            )
+                        });
+                        for y in (-8..120).step_by(4 * step as usize) {
+                            let mut mats = [0; 64];
+                            let bits = l.sample(y, step, &mut mats, &mut [0.; 3]);
+                            answers.push((bits, mats));
+                        }
+                    }
+                }
+            }
+            answers
+        };
+        let raw = probes(&tree);
+        tree.prepare();
+        assert!(tree.bins.is_some());
+        assert_eq!(probes(&tree), raw);
+        tree.tuft(Vec3::ZERO, Vec3::splat(0.33), 43);
+        assert!(tree.bins.is_none());
+        assert_ne!(probes(&tree), raw);
+        tree.prepare();
+        tree.limb(Vec3::ZERO, Vec3::X * 4., 0.15, 0.12);
+        assert!(tree.bins.is_none());
+    }
+
     #[test]
     fn a_plumb_stem_actually_tapers() {
         let mut stem = Arbor::default();
