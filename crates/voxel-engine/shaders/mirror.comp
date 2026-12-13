@@ -271,8 +271,7 @@ void main() {
             float p = blank ? min(1.0, 6.0 / cover) : min(1.0, 3.0 / cover) * lcRefineScale();
             if (blank && reqLastTotal > uint(pc.light.y)) p *= pc.light.y / float(reqLastTotal);
             if (rand01(rng) < p) {
-                uint idx = atomicAdd(reqCount, 1u);
-                if (!blank) atomicAdd(reqRefine, 1u);
+                uint idx = lcEnqueue(slot, blank);
                 if (idx < uint(pc.light.y)) {
                     LightReq q;
                     q.posS = vec4(volumetric ? cellMid : (tree == 1u ? cellMid + h.normal * (0.5 * cs) : hp), s);

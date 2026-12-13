@@ -40,6 +40,9 @@ pub const EMISSION_CACHE_BYTES: u64 = 4 * LC_SLOTS;
 const REQ_CAPACITY: u32 = 1 << 19;
 const REQ_STRIDE: u64 = 48;
 const REQ_HEADER: u64 = 16;
+// One bit per cache slot, shared by primary, transmitted and reflected
+// hits in worlds with diffuse bounces. Zeroed alongside the queue count.
+const REQ_BITS: u64 = LC_SLOTS / 8;
 /// Per-parity slot in the frame-uniform buffer (>= any device's
 /// minUniformBufferOffsetAlignment).
 const UBO_SLOT: u64 = 4096;
@@ -605,7 +608,7 @@ impl TraceRenderer {
             )?;
             let req_buf = gpu.create_buffer(
                 "light-requests",
-                REQ_HEADER + REQ_CAPACITY as u64 * REQ_STRIDE,
+                REQ_HEADER + REQ_BITS + REQ_CAPACITY as u64 * REQ_STRIDE,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
@@ -2125,7 +2128,7 @@ impl TraceRenderer {
                     );
                 }
                 d.cmd_fill_buffer(cb, self.lc_buf.raw, 0, vk::WHOLE_SIZE, 0);
-                d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER, 0);
+                d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER + REQ_BITS, 0);
                 // This frame clears its own hole queue below.
                 d.cmd_fill_buffer(cb, self.holes[1 - parity].raw, 0, 16, 0);
                 d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
@@ -2405,6 +2408,9 @@ impl TraceRenderer {
                     &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&mem)),
                 );
                 d.cmd_fill_buffer(cb, self.req_buf.raw, 0, 4, 0);
+                if self.indirect_materials & 2 != 0 {
+                    d.cmd_fill_buffer(cb, self.req_buf.raw, REQ_HEADER, REQ_BITS, 0);
+                }
                 transfer_to_compute();
             }
             stamp(5);

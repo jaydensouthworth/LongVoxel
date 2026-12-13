@@ -278,8 +278,23 @@ layout(std430, binding = 13) buffer LightReqs {
     uint reqRefine;    // of those, refinement samples (drives the odds below)
     uint reqScaleBits; // float: odds multiplier for refinement requests, 0 = unset
     uint reqLastTotal; // last frame's reqCount
+    uint reqClaims[1u << (LC_SLOTS_LOG2 - 5u)];
     LightReq reqs[];
 };
+
+// Close walls and pavers frequently cover many traced pixels. Multiple
+// request writers for a single cache texel would race to replace the
+// same running average with one sample each. Reserve just one entry
+// before launching the more expensive diffuse path. Count the original
+// refinement attempts to leave the lottery unchanged.
+uint lcEnqueue(uint slot, bool blank) {
+    if (!blank) atomicAdd(reqRefine, 1u);
+    if ((pc.localLights.z & 2u) != 0u) {
+        uint mask = 1u << (slot & 31u);
+        if ((atomicOr(reqClaims[slot >> 5u], mask) & mask) != 0u) return LC_NONE;
+    }
+    return atomicAdd(reqCount, 1u);
+}
 
 // Odds multiplier that keeps refinement demand near the per-frame budget.
 float lcRefineScale() {
