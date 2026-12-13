@@ -10,6 +10,24 @@ struct Span {
     mat: u8,
 }
 
+/// Reusable scratch space for querying one column of a procedural
+/// generator without sampling a whole horizontal patch.
+#[derive(Default)]
+pub struct ColumnProbe {
+    spans: Vec<Span>,
+}
+
+impl ColumnProbe {
+    /// Begin an empty column, retaining the previous allocation.
+    pub fn begin(&mut self) -> Pillar<'_> {
+        self.spans.clear();
+        Pillar {
+            spans: &mut self.spans,
+            start: 0,
+        }
+    }
+}
+
 /// Editor for one vertical line. All heights are signed voxel coordinates.
 /// Air (material zero) cuts through earlier material.
 pub struct Pillar<'a> {
@@ -20,6 +38,27 @@ impl Pillar<'_> {
     #[inline]
     pub fn top(&self) -> Option<i32> {
         (self.spans.len() > self.start).then(|| self.spans.last().unwrap().hi)
+    }
+
+    /// Highest exposed solid top in the inclusive range `lo..=hi`
+    /// with at least `clearance` empty cells above it. Returns the first
+    /// air coordinate and the supporting material. Does not count seams
+    /// between two touching solids as surfaces.
+    pub fn support(&self, lo: i32, hi: i32, clearance: u32) -> Option<(i32, u8)> {
+        let v = &self.spans[self.start..];
+        let end = v.partition_point(|s| s.hi <= hi);
+        for i in (0..end).rev() {
+            let s = v[i];
+            if s.hi < lo {
+                break;
+            }
+            if v.get(i + 1)
+                .is_none_or(|next| next.lo > s.hi && next.lo.abs_diff(s.hi) >= clearance)
+            {
+                return Some((s.hi, s.mat));
+            }
+        }
+        None
     }
 
     /// Paint [lo, hi), preserving everything outside. Ascending,
@@ -181,6 +220,30 @@ impl Layers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn clearance_between_layers_and_across_queries() {
+        let mut probe = ColumnProbe::default();
+        let mut p = probe.begin();
+        p.fill(-44, -37, 2);
+        p.fill(-37, -36, 3);
+        p.fill(-8, 42, 9);
+        p.fill(0, 29, 0);
+        assert_eq!(p.support(-42, -37, 0), None);
+        assert_eq!(p.support(-36, -36, 28), Some((-36, 3)));
+        assert_eq!(p.support(-36, -36, 29), None);
+        assert_eq!(p.support(-36, 40, 29), Some((0, 9)));
+        assert_eq!(p.support(-36, 42, 50), Some((42, 9)));
+        assert_eq!(p.support(-1, -2, 1), None);
+        assert!(probe.begin().support(-50, 60, 1).is_none());
+
+        // Previously painted neighbours share a buffer but are not in this column.
+        Layers::default().build(0, 0, 1, |x, _, c| {
+            assert_eq!(c.support(0, 4, 1), None);
+            c.fill(-2, 1 + x as i32, 4);
+            assert_eq!(c.support(0, 4, 1), Some((1 + x as i32, 4)));
+        });
+    }
+
     #[test]
     fn compare_subtraction_and_overhangs_against_dense_cells() {
         let mut data = Layers::default();
