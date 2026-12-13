@@ -379,7 +379,15 @@ impl App {
         }
         let made = phase.elapsed();
         std::mem::swap(self.world.as_mut().unwrap(), world);
-        self.rebuild.take().unwrap().destroy(gpu);
+        let retired = *self.rebuild.take().unwrap();
+        if reuse {
+            let rebuild::Pending::Starting { world, .. } = retired else {
+                unreachable!()
+            };
+            world.recycle(gpu);
+        } else {
+            retired.destroy(gpu);
+        }
         self.unapplied.clear();
         self.deferred_input.clear();
         self.before_vista = None;

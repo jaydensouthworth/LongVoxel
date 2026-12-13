@@ -29,8 +29,13 @@ impl WorldUpload {
         node_cap: u32,
         mat_cap: u32,
     ) -> Result<Self> {
-        let total = data(&world).iter().map(|bytes| bytes.len() as u64).sum();
         let target = GpuWorld::allocate(gpu, &world, node_cap, mat_cap)?;
+        Self::into_buffers(gpu, world, target)
+    }
+
+    pub(super) fn into_buffers(gpu: &Buffers, world: World, mut target: GpuWorld) -> Result<Self> {
+        let total = data(&world).iter().map(|bytes| bytes.len() as u64).sum();
+        target.material_pairs = world.material_pairs || crate::world::material_pairs_enabled();
         let sizes = [target.nodes.size, target.mats.size, target.normals.size];
         if sizes
             .into_iter()
@@ -186,6 +191,14 @@ fn chunked_copy_matches_all_three_source_arrays() -> Result<()> {
         WorldUpload::cancel_request(&mut gpu);
         assert!(WorldUpload::poll(&mut gpu).is_err());
     }
+    // The next scene has different packing and a smaller payload. A
+    // retained tree must be completely overwritten, metadata included.
+    let mut first = make(count + 25);
+    first.material_pairs = true;
+    let initial = GpuWorld::new(&mut gpu, &first, 0, 0)?;
+    let original = initial.nodes.raw;
+    let retained = gpu.memory_available().is_some_and(|b| b >= 1 << 30);
+    initial.recycle(&mut gpu);
     WorldUpload::request(&mut gpu, make(count), 0, 0)?;
     let mut pending = loop {
         if let Some(upload) = WorldUpload::poll(&mut gpu)? {
@@ -193,6 +206,13 @@ fn chunked_copy_matches_all_three_source_arrays() -> Result<()> {
         }
         std::thread::yield_now();
     };
+    assert_eq!(
+        pending.target.material_pairs,
+        crate::world::material_pairs_enabled()
+    );
+    if retained && pending.target.node_cap == count as u32 + 25 {
+        assert_eq!(pending.target.nodes.raw, original);
+    }
     let mut frame = 0;
     while !pending.ready() {
         let budget = [3_000_001, 4, 1_111_110, UPLOAD_SEGMENT * 2][frame % 4];
@@ -248,7 +268,17 @@ fn chunked_copy_matches_all_three_source_arrays() -> Result<()> {
         }
         Ok(())
     })();
-    target.retire(&mut gpu);
+    target.recycle(&mut gpu);
+    // Refuse a cached allocation that would truncate future stream edits.
+    WorldUpload::request(&mut gpu, make(100), count as u32 + 200, 0)?;
+    let larger = loop {
+        if let Some(upload) = WorldUpload::poll(&mut gpu)? {
+            break upload;
+        }
+        std::thread::yield_now();
+    };
+    assert!(larger.target.node_cap >= count as u32 + 200);
+    larger.target.retire(&mut gpu);
     // Dropping the GPU must drain both a retired world and an
     // unclaimed reservation before it destroys the allocator.
     WorldUpload::request(&mut gpu, make(1023), 0, 0)?;

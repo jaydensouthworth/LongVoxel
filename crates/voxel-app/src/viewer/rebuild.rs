@@ -408,9 +408,10 @@ impl App {
                         staged.check(&self.scene)?;
                         gpu.memory_available().map(Budget::replacement)
                     }
-                    Candidate::Open(..) | Candidate::Game(..) => gpu
-                        .memory_available()
-                        .map(|free| Budget::new(free, self.cfg.width, self.cfg.height)),
+                    Candidate::Open(..) | Candidate::Game(..) => {
+                        WorldUpload::replacement_budget(gpu)
+                            .map(|free| Budget::new(free, self.cfg.width, self.cfg.height))
+                    }
                 };
                 let [nodes, mats] = world_budget::capacities(
                     &result.world,
