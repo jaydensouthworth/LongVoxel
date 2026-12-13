@@ -35,9 +35,18 @@ pub const META_MATERIAL_PAIR: u32 = 1 << 29;
 /// Opt-in storage format for memory-constrained worlds. Immutable for one process
 /// so initial builds, background refinements and edit packets agree on the layout.
 pub fn material_pairs_enabled() -> bool {
-    static ENABLED: std::sync::LazyLock<bool> =
-        std::sync::LazyLock::new(|| std::env::var("LV_MATERIAL_PAIRS").as_deref() == Ok("1"));
-    *ENABLED
+    material_pairs_default(false)
+}
+
+/// Let a host opt in before loading its first material registry or
+/// world. The first call fixes the format for the process. An explicit
+/// LV_MATERIAL_PAIRS setting overrides the host's preference.
+pub fn material_pairs_default(prefer: bool) -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| match std::env::var_os("LV_MATERIAL_PAIRS") {
+        Some(value) => value == "1",
+        None => prefer,
+    })
 }
 
 /// Bytes in the material buffer owned by this leaf. Inline leaves use none.
@@ -424,8 +433,17 @@ pub(crate) fn sample_cut(
     origin: [i64; 3],
     size: i64,
 ) -> Option<BNode> {
-    let cell = size / 4;
     SAMPLE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    sample(src, reg, origin, size)
+}
+
+fn sample(
+    src: &dyn VoxelSource,
+    reg: &MaterialRegistry,
+    origin: [i64; 3],
+    size: i64,
+) -> Option<BNode> {
+    let cell = size / 4;
     let mut mats = [0u8; 64];
     let mut normal = [0.0f32, 1.0, 0.0];
     let mask = src.sample_block(origin, cell, &mut mats, &mut normal);
@@ -459,48 +477,48 @@ pub(crate) fn sample_cut(
             });
         }
     }
-    let mut compact = Vec::with_capacity(mask.count_ones() as usize);
+    // Gather on the stack. Many exposed blocks are one material (no
+    // payload), and a two-material block needs only the packed bytes.
+    let mut compact = [0u8; 64 + 8];
+    let mut len = 0;
+    let mut sway_mask = 0u64;
     let mut acc = [0f32; 3];
     let mut foliage = 0u32;
     let (mut clear, mut clear_mat) = (0u32, 0u8);
-    for bit in 0..64 {
-        if mask & (1u64 << bit) != 0 {
-            let c = albedo_f(reg, mats[bit]);
-            acc[0] += c[0];
-            acc[1] += c[1];
-            acc[2] += c[2];
-            let class = class_of(reg, mats[bit]);
-            foliage += (class & CLASS_FOLIAGE) as u32;
-            if class & CLASS_CLEAR != 0 {
-                clear += 1;
-                clear_mat = mats[bit];
-            }
-            compact.push(mats[bit]);
+    let mut left = mask;
+    while left != 0 {
+        let bit = left.trailing_zeros() as usize;
+        left &= left - 1;
+        let material = mats[bit];
+        let c = albedo_f(reg, material);
+        acc[0] += c[0];
+        acc[1] += c[1];
+        acc[2] += c[2];
+        let class = class_of(reg, material);
+        foliage += (class & CLASS_FOLIAGE) as u32;
+        if class & CLASS_CLEAR != 0 {
+            clear += 1;
+            clear_mat = material;
         }
+        // Only true voxels move in the wind.
+        if cell == 1 && reg.sways(material) {
+            sway_mask |= 1u64 << bit;
+        }
+        compact[len] = material;
+        len += 1;
     }
-    let n = compact.len() as f32;
+    let n = len as f32;
     let mostly_clear = clear as f32 * 2.0 > n;
-    // which of its voxels move in the wind (true voxels only: a coarser
-    // cell is many, and stands still)
-    let mut sway_mask = 0u64;
-    if cell == 1 {
-        for bit in 0..64 {
-            if mask & (1u64 << bit) != 0 && reg.sways(mats[bit]) {
-                sway_mask |= 1u64 << bit;
-            }
-        }
-    }
-    if sway_mask != 0 {
-        compact.extend_from_slice(&sway_mask.to_le_bytes());
-    }
-    let inline = if sway_mask == 0 && compact.iter().all(|&m| m == compact[0]) {
-        let material = compact[0];
-        compact = Vec::new();
-        Some(material)
+    let (inline, pair, compact) = if sway_mask != 0 {
+        compact[len..len + 8].copy_from_slice(&sway_mask.to_le_bytes());
+        (None, false, compact[..len + 8].to_vec())
+    } else if compact[..len].iter().all(|&m| m == compact[0]) {
+        (Some(compact[0]), false, Vec::new())
+    } else if let Some(words) = material_pairs_enabled().then(|| pack_material_pair(&compact[..len])).flatten() {
+        (None, true, words)
     } else {
-        None
+        (None, false, compact[..len].to_vec())
     };
-    let pair = sway_mask == 0 && inline.is_none() && material_pairs_enabled() && pack_material_pair(&mut compact);
     Some(BNode::Leaf {
         mask,
         inline,
@@ -532,6 +550,19 @@ pub(crate) fn subdivide(
 ) -> Option<BNode> {
     let cell = size / 4;
     let may_hold = src.child_mask(origin, size);
+    if may_hold == 0 {
+        return None;
+    }
+    // The last 64 children are true voxel blocks. There is no LOD or
+    // classify decision left. Count once per parent, and still honour a
+    // source which can link whole prefabs at the finest size.
+    let exact = cell == 4 && p.prefabs.as_ref().is_none_or(|table| table.block != cell);
+    if exact {
+        if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
+        SAMPLE_CALLS.fetch_add(u64::from(may_hold.count_ones()), std::sync::atomic::Ordering::Relaxed);
+    }
     let build_child = |i: usize| -> Option<BNode> {
         if may_hold >> i & 1 == 0 {
             return None;
@@ -542,6 +573,9 @@ pub(crate) fn subdivide(
             origin[1] + cy * cell,
             origin[2] + cz * cell,
         ];
+        if exact {
+            return sample(src, reg, o, cell);
+        }
         // an unlimited budget stays unlimited
         let child_budget = if budget == u32::MAX { u32::MAX } else { budget - 1 };
         build_node(src, p, reg, o, cell, child_budget, stop)
@@ -549,14 +583,16 @@ pub(crate) fn subdivide(
     // Parallel fan-out wherever a child subtree is big enough to be worth a
     // task. LOD concentrates nearly all work in the few nodes around the
     // anchor, so fanning out only near the root leaves most cores idle.
-    let results: Vec<Option<BNode>> = if size >= PAR_MIN_SIZE && budget == u32::MAX {
+    let held_to = Some((p, origin, size));
+    if size >= PAR_MIN_SIZE && budget == u32::MAX {
         use rayon::prelude::*;
-        (0..64usize).into_par_iter().map(build_child).collect()
+        let results: Vec<_> = (0..64usize).into_par_iter().map(build_child).collect();
+        assemble(reg, results, held_to)
     } else {
-        (0..64usize).map(build_child).collect()
-    };
-
-    assemble(reg, results, Some((p, origin, size)))
+        // Consume each child immediately. In sparse terrain allocating
+        // a full second array of 64 BNodes dwarfed the surviving records.
+        assemble(reg, (0..64usize).map(build_child), held_to)
+    }
 }
 
 /// Cells of a 4x4x4 mask lying on each face: -x, +x, -y, +y, -z, +z.
@@ -572,7 +608,7 @@ pub(crate) const FACE_CELLS: [u64; 6] = [
 /// One interior node from its 64 child regions' results.
 /// (`held_to`: the anchor and angle the block is built for, and where it
 /// is - what a block made one of its parts has to be fine enough for.)
-fn assemble(reg: &MaterialRegistry, results: Vec<Option<BNode>>, held_to: Option<(&BuildParams, [i64; 3], i64)>) -> Option<BNode> {
+fn assemble(reg: &MaterialRegistry, results: impl IntoIterator<Item = Option<BNode>>, held_to: Option<(&BuildParams, [i64; 3], i64)>) -> Option<BNode> {
     let mut mask = 0u64;
     let mut children = Vec::new();
     let mut acc = [0f32; 3];
@@ -699,12 +735,12 @@ pub(crate) fn meta_of(avg: [f32; 3], flags: u32, class: u8, res: u8) -> u32 {
 
 // Each group is one GPU load: two material IDs followed by sixteen selection
 // bits. Refuse payloads that do not save space, including the alignment budget.
-fn pack_material_pair(mats: &mut Vec<u8>) -> bool {
+fn pack_material_pair(mats: &[u8]) -> Option<Vec<u8>> {
     let groups = mats.len().div_ceil(16);
-    if 4 * groups + 3 >= mats.len() { return false; }
+    if 4 * groups + 3 >= mats.len() { return None; }
     let a = mats[0];
-    let Some(&b) = mats.iter().find(|&&m| m != a) else { return false; };
-    if mats.iter().any(|&m| m != a && m != b) { return false; }
+    let b = *mats.iter().find(|&&m| m != a)?;
+    if mats.iter().any(|&m| m != a && m != b) { return None; }
     let mut words = Vec::with_capacity(4 * groups + 3);
     for cells in mats.chunks(16) {
         let mut choices = 0u16;
@@ -715,8 +751,7 @@ fn pack_material_pair(mats: &mut Vec<u8>) -> bool {
         words.extend_from_slice(&choices.to_le_bytes());
     }
     words.extend_from_slice(&[0; 3]);
-    *mats = words;
-    true
+    Some(words)
 }
 
 pub(crate) fn align_leaf_payload(mats: &mut [u8], base: u32, pair: bool) {
@@ -1522,8 +1557,9 @@ mod leaf_material_tests {
             let mask = u64::MAX >> (64 - cells);
             let original: Vec<u8> = (0..cells).map(|i| if i % 7 < 2 { 254 } else { 9 }).collect();
             for base in 0..4 {
-                let mut payload = original.clone();
-                let pair = pack_material_pair(&mut payload);
+                let packed = pack_material_pair(&original);
+                let pair = packed.is_some();
+                let mut payload = packed.unwrap_or_else(|| original.clone());
                 assert_eq!(pair, 4 * cells.div_ceil(16) + 3 < cells);
                 let n = GpuNode {
                     base, mask: [mask as u32, (mask >> 32) as u32],
@@ -1542,9 +1578,7 @@ mod leaf_material_tests {
         let mut three = vec![5; 64];
         three[30] = 6;
         three[40] = 7;
-        let expected = three.clone();
-        assert!(!pack_material_pair(&mut three));
-        assert_eq!(three, expected);
+        assert!(pack_material_pair(&three).is_none());
     }
 
     #[test]
