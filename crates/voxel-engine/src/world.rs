@@ -738,20 +738,24 @@ pub(crate) fn meta_of(avg: [f32; 3], flags: u32, class: u8, res: u8) -> u32 {
 fn pack_material_pair(mats: &[u8]) -> Option<Vec<u8>> {
     let groups = mats.len().div_ceil(16);
     if 4 * groups + 3 >= mats.len() { return None; }
-    let a = mats[0];
-    let b = *mats.iter().find(|&&m| m != a)?;
-    if mats.iter().any(|&m| m != a && m != b) { return None; }
-    let mut words = Vec::with_capacity(4 * groups + 3);
-    for cells in mats.chunks(16) {
+    // Each word carries its own two IDs. A leaf spanning canopy, a
+    // trunk and turf can often use this format even though it contains
+    // more than two materials. Don't allocate until every group fits.
+    let mut words = [0u8; 4 * 4 + 3];
+    for (group, cells) in mats.chunks(16).enumerate() {
+        let a = cells[0];
+        let mut b = a;
         let mut choices = 0u16;
-        for (i, &material) in cells.iter().enumerate() {
-            choices |= u16::from(material == b) << i;
+        for (i, &material) in cells.iter().enumerate().skip(1) {
+            if material == a { continue; }
+            if b != a && material != b { return None; }
+            b = material;
+            choices |= 1 << i;
         }
-        words.extend_from_slice(&[a, b]);
-        words.extend_from_slice(&choices.to_le_bytes());
+        let [lo, hi] = choices.to_le_bytes();
+        words[group * 4..][..4].copy_from_slice(&[a, b, lo, hi]);
     }
-    words.extend_from_slice(&[0; 3]);
-    Some(words)
+    Some(words[..4 * groups + 3].to_vec())
 }
 
 pub(crate) fn align_leaf_payload(mats: &mut [u8], base: u32, pair: bool) {
@@ -1577,8 +1581,32 @@ mod leaf_material_tests {
         }
         let mut three = vec![5; 64];
         three[30] = 6;
-        three[40] = 7;
+        three[31] = 7;
         assert!(pack_material_pair(&three).is_none());
+    }
+
+    #[test]
+    fn pair_palette_is_local_to_each_word_including_the_tail() {
+        let mut original = [213; 57];
+        for (rank, v) in original.iter_mut().enumerate().skip(16) {
+            *v = (rank / 16 * 2 + (rank % 3 == 0) as usize) as u8;
+        }
+        for base in 0..4 {
+            let mut words = pack_material_pair(&original).unwrap();
+            let node = GpuNode {
+                mask: [0x0fff_ffff, 0x1fff_ffff], base,
+                meta: META_LEAF | META_MATERIAL_PAIR,
+            };
+            assert_eq!(leaf_bytes(0x1fff_ffff_0fff_ffff, node.meta), words.len());
+            align_leaf_payload(&mut words, base, true);
+            let mut bytes = vec![0; base as usize];
+            bytes.extend(words);
+            for (i, m) in original.iter().enumerate() {
+                assert_eq!(node.leaf_material(&bytes, i as u32), *m);
+            }
+        }
+        original[56] = 98;
+        assert!(pack_material_pair(&original).is_none());
     }
 
     #[test]
