@@ -1047,6 +1047,8 @@ fn effects_and_environment_follow_their_rows() {
     assert_eq!((versions(&scene), scene.env().cirrus), ((8, 5), 0.5));
     scene.apply(set(entity("air"), "Air", "cirrus_offset_m", "(2400.0, -850.0)")).unwrap();
     assert_eq!((versions(&scene), scene.env().cirrus_offset_m), ((8, 6), [2400., -850.]));
+    scene.apply(set(entity("air"), "Air", "ground_albedo", "(0.35, 0.3, 0.25)")).unwrap();
+    assert_eq!((versions(&scene), scene.env().ground_albedo.to_array()), ((8, 7), [0.35, 0.3, 0.25]));
     assert!(scene.drain().is_empty());
 
     // What decides voxels, and what the simulation is made of: the scene

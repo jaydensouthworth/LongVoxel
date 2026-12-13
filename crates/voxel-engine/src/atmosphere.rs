@@ -44,6 +44,9 @@ pub struct Environment {
     pub cirrus: f32,
     /// East and south offsets in metres, for adjacent local scenes.
     pub cirrus_offset_m: [f32; 2],
+    /// Linear diffuse reflectance of the surrounding ground. Used only
+    /// for the lower hemisphere of daylight in an atmosphere.
+    pub ground_albedo: Vec3,
     pub exposure: f32,
     pub backdrop: Option<Backdrop>,
 }
@@ -59,6 +62,7 @@ impl Environment {
             haze_height: 1400.0,
             cirrus: 0.,
             cirrus_offset_m: [0.; 2],
+            ground_albedo: Vec3::new(0.105, 0.125, 0.070),
             exposure: 1.0,
             backdrop: None,
         }
@@ -167,8 +171,9 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
         add_side(&mut side, d, l);
     }
     up *= 4.0 / SAMPLE_COUNT as f32;
-    // What the ground sends back up: vegetation-ish albedo under sun + sky.
-    let ground_albedo = Vec3::new(0.105, 0.125, 0.070);
+    // The lower hemisphere sends back a share of the sun and sky. This
+    // single diffuse bounce changes neither the direct sun nor the sky.
+    let ground_albedo = env.ground_albedo.clamp(Vec3::ZERO, Vec3::ONE);
     let ground = ground_albedo * (sun_color * env.sun_dir.y.max(0.0) * 0.75 + up);
     let mut down = Vec3::ZERO;
     for &(d, _) in ground_dirs {
@@ -189,6 +194,23 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ground_reflects_sun_and_sky_into_shade() {
+        let mut env = Environment::default();
+        let grass = sky_terms(&env, 175.);
+        env.ground_albedo = Vec3::splat(0.4);
+        let light = sky_terms(&env, 175.);
+        assert_eq!(light.sun_color, grass.sun_color);
+        assert_eq!(light.amb_up, grass.amb_up);
+        assert!(light.amb_side.cmpgt(grass.amb_side).all());
+        assert!(light.amb_down.cmpgt(grass.amb_down).all());
+        env.ground_albedo = Vec3::new(-0.1, 0.4, 2.);
+        let mixed = sky_terms(&env, 175.);
+        assert_eq!(mixed.amb_down.x, 0.);
+        assert_eq!(mixed.amb_down.y, light.amb_down.y);
+        assert!((mixed.amb_down.z * 0.4 - light.amb_down.z).abs() < 1e-5);
+    }
 
     #[test]
     fn ice_scatters_daylight_only_below_the_sheet_in_air() {

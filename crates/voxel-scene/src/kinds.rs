@@ -395,6 +395,8 @@ pub struct Air {
     pub cirrus: f32,
     /// World XZ coordinates of this scene's origin in the weather field.
     pub cirrus_offset_m: [f32; 2],
+    /// Average diffuse reflectance below the horizon in linear RGB.
+    pub ground_albedo: [f32; 3],
     /// None uses the atmosphere. A colour replaces it in every direction.
     pub backdrop: Option<[f32; 3]>,
     /// Diffuse light in a scene without an atmosphere.
@@ -408,6 +410,7 @@ impl Default for Air {
         Self {
             haze: 1.1e-5, haze_height_m: 1400.0, backdrop: None,
             cirrus: 0., cirrus_offset_m: [0.; 2],
+            ground_albedo: Environment::default().ground_albedo.to_array(),
             ambient: [0.12, 0.14, 0.19], stars: 0., star_seed: 0,
         }
     }
@@ -431,6 +434,7 @@ pub fn environment(sun: &Sun, air: &Air, view: &View) -> Environment {
         haze_height: air.haze_height_m,
         cirrus: air.cirrus.clamp(0., 1.),
         cirrus_offset_m: air.cirrus_offset_m,
+        ground_albedo: air.ground_albedo.map(|v| v.clamp(0., 1.)).into(),
         exposure: view.exposure,
         backdrop: air.backdrop.map(|color| voxel_engine::atmosphere::Backdrop {
             color: color.map(|c| c.max(0.)).into(),
