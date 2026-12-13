@@ -8,6 +8,8 @@ mod drainage;
 pub use drainage::Drainage;
 mod grid;
 pub use grid::{Cover, Index};
+mod bounds;
+pub use bounds::{HeightBounds, HeightRange};
 mod layers;
 pub use layers::{ColumnProbe, Layers, Pillar};
 mod columns;
