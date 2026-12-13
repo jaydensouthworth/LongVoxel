@@ -6,6 +6,7 @@ use std::{collections::HashSet, path::Path};
 use voxel_engine::{
     crowd::{Collector, Frame as Batch, Model},
     overlay::{Overlay, OverlayFont},
+    particles::ParticleRenderer,
     types::Camera,
 };
 use voxel_scene::{Registry, Scene};
@@ -176,9 +177,19 @@ pub struct Frame<'a> {
     pub camera_cut: bool,
     dirty: &'a mut Vec<([i64; 3], [i64; 3])>,
     request: &'a mut Option<Request>,
+    particles: Option<&'a mut ParticleRenderer>,
 }
 
 impl Frame<'_> {
+    /// Ask for a one-off burst of a scene effect at a world position in metres.
+    /// `scale` multiplies its particle count and source extent. Returns false for
+    /// disabled, unknown or distant effects, invalid input or a full queue.
+    /// Regular scene emitters share the frame's final particle budget.
+    pub fn burst(&mut self, name: &str, at: DVec3, scale: f32) -> bool {
+        let Some(particles) = self.particles.as_mut() else { return false };
+        particles.burst_named(self.scene.effects(), name, at.to_array(), self.camera.pos.to_array(), scale)
+    }
+
     /// Request a fresh sample after the game changes a procedural layer.
     /// World metres, half-open. Includes both near and distant trees.
     pub fn invalidate(&mut self, min: DVec3, max: DVec3) {
@@ -280,6 +291,7 @@ impl Client {
         camera: &mut Camera,
         scene: &mut Scene,
         audio: &mut voxel_audio::Player,
+        particles: Option<&mut ParticleRenderer>,
     ) -> Result<(bool, bool, bool)> {
         let mut frame = Frame {
             dt,
@@ -297,6 +309,7 @@ impl Client {
             camera_cut: false,
             dirty: &mut self.dirty,
             request: &mut self.request,
+            particles,
         };
         self.game.update(&mut frame)?;
         let result = (

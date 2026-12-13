@@ -195,6 +195,7 @@ pub struct EffectDef {
     pub flutter_hz: f32,
     pub needs_sun: f32,
     pub backdrop_m: f32,
+    pub soft: bool,
     /// What it leaves where it meets the world, and where its life ends:
     /// another effect, by name, and how many particles of it.
     pub on_hit: Option<(String, u32)>,
@@ -242,6 +243,7 @@ impl Default for EffectDef {
             flutter_hz,
             needs_sun,
             backdrop_m,
+            soft,
             on_hit: _,
             on_end: _,
         } = engine::ParticleEffect::default();
@@ -298,6 +300,7 @@ impl Default for EffectDef {
             flutter_hz,
             needs_sun,
             backdrop_m,
+            soft,
             // (the engine's default leaves nothing, and names none)
             on_hit: None,
             on_end: None,
@@ -372,6 +375,7 @@ impl EffectDef {
             flutter_hz: self.flutter_hz,
             needs_sun: self.needs_sun,
             backdrop_m: self.backdrop_m,
+            soft: self.soft,
             on_hit: leaves(&self.on_hit),
             on_end: leaves(&self.on_end),
         }

@@ -189,7 +189,9 @@ void main() {
                 ? mix(0.25, 1.0, abs(sin(p.posAge.w * 6.2831853 * fx.extra.w + float(own & 1023u) * 0.0123)))
                 : 1.0;
             ok = square(P, vec2(size * face, size), false, -1.0, color, fx.size.w);
-            if (ok) vShape.y = fx.meet.y;
+            // vShape.z carries the physical radius for a soft particle,
+            // and stays zero for the standard square profile.
+            if (ok) vShape.yz = vec2(fx.meet.y, fx.meet.z * size * 0.5);
         }
         if (!ok) cull();
         return;

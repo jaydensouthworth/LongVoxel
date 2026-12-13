@@ -276,6 +276,11 @@ pub struct ParticleEffect {
     /// drawn there all the same, a forest's motes were white squares
     /// scattered over the blue.
     pub backdrop_m: f32,
+    /// Smooth the edge of an airborne, camera-facing particle and
+    /// soften intersections in proportion to its radius. Useful for
+    /// translucent mist, dust and vapour. Streaks and flat particles
+    /// keep their own profiles.
+    pub soft: bool,
     /// What it leaves where it meets the world, and where its life ends:
     /// so many particles (8 at most) of another effect, an index into
     /// [`Effects::particle_effects`]. They set out with the struck
@@ -328,6 +333,7 @@ impl Default for ParticleEffect {
             flutter_hz: 0.0,
             needs_sun: 0.0,
             backdrop_m: 0.0,
+            soft: false,
             on_hit: None,
             on_end: None,
         }

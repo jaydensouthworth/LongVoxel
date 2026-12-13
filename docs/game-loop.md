@@ -25,6 +25,20 @@ The default policy allows four fixed updates per frame. A hitch executes up to t
 
 `set_paused(true)` freezes the clock and its interpolation phase. `step_once` consumes one tick of input and shows the resulting pose. Resuming includes only the elapsed time the host supplies after the pause. A failed callback or physics step puts the loop in `State::Failed` so a partial update cannot be replayed. Call `stop` to join the worker, discard Play changes and collect the changed voxel bounds for a renderer. Dropping the loop also restores the scene.
 
+## Transient effects in a windowed game
+
+During `voxel_app::runtime::Game::update`, call
+`frame.burst("mist", point_m, 1.0)` after setting the camera. Define the
+effect in the scene's `"effect"` table with a `burst` count. Set `soft: true`
+for camera-facing particles that fade to their edges and into nearby
+surfaces. Flat particles and streaks keep their usual shape.
+
+The call returns whether the host queued the request. It skips out-of-range
+sources, unknown effects, invalid positions and scales, and disabled effects.
+Regular emitters draw first from the shared frame budget of 64 sources and
+8,192 new particles. Schedule repeated bursts by elapsed time. A burst
+creates no scene entity and has no effect on a later visit to the scene.
+
 ## Switching scenes in a windowed game
 
 The standalone `voxel_app::runtime::Game` host keeps its window, renderer

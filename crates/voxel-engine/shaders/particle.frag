@@ -39,7 +39,12 @@ void main() {
     if (vShape.x > 2.5) {
         // a square facing the eye: gone over the last two voxels before
         // a surface
-        a = vColor.a * clamp((scene - vDist) * 8.0, 0.0, 1.0);
+        float radius = vShape.z;
+        a = vColor.a * clamp((scene - vDist) / max(0.125, radius), 0.0, 1.0);
+        if (radius > 0.0) {
+            float falloff = max(0.0, 1.0 - dot(vAt, vAt));
+            a *= falloff * falloff;
+        }
         // (and, if it is one that shows only against something: gone
         // where nothing stands near behind it - vShape.y metres)
         if (vShape.y > 0.0) a *= 1.0 - smoothstep(0.5 * vShape.y, vShape.y, scene - vDist);

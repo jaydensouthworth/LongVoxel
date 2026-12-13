@@ -169,6 +169,28 @@ struct Sim {
     frames: u32,
     /// Effects to begin once, where asked (`ParticleRenderer::burst`).
     bursts: Vec<(usize, [f64; 3], f32)>,
+    // Scratch lists keep their capacity across frames with moving sources.
+    entries: Vec<([f32; 4], [u32; 4])>,
+    spawn: Vec<u32>,
+}
+
+impl Sim {
+    fn queue(&mut self, effect: usize, pos: [f64; 3], scale: f32) -> bool {
+        if self.bursts.len() >= MAX_ENTRIES || effect >= MAX_EFFECTS
+            || !pos.into_iter().all(f64::is_finite) || !scale.is_finite() || scale <= 0.0
+        {
+            return false;
+        }
+        self.bursts.push((effect, pos, scale));
+        true
+    }
+
+    fn named(&mut self, effects: &Effects, name: &str, pos: [f64; 3], eye: [f64; 3], scale: f32) -> bool {
+        let Some(effect) = effects.effect_named(name) else { return false };
+        let reach = f64::from(effects.particle_effects[effect].range_m);
+        let d2: f64 = (0..3).map(|i| (pos[i] - eye[i]).powi(2)).sum();
+        d2 <= reach * reach && self.queue(effect, pos, scale)
+    }
 }
 
 /// A frame's particles, as `prepare` worked them out and `record` draws
@@ -596,7 +618,13 @@ impl ParticleRenderer {
     /// once - an impact, a blast - where an `Emitter` is a thing that
     /// goes on.
     pub fn burst(&mut self, effect: usize, pos: [f64; 3], scale: f32) {
-        self.sim.bursts.push((effect, pos, scale));
+        self.sim.queue(effect, pos, scale);
+    }
+
+    /// A transient source in world metres. Returns whether it was queued.
+    /// Shares the frame's spawn budget with the scene's regular emitters.
+    pub fn burst_named(&mut self, effects: &Effects, name: &str, pos: [f64; 3], eye: [f64; 3], scale: f32) -> bool {
+        self.sim.named(effects, name, pos, eye, scale)
     }
 
     /// Work out the frame's particles for the camera at `cam_pos` (world
@@ -639,6 +667,7 @@ impl ParticleRenderer {
     ) -> Result<SimStep> {
         let fxs = &effects.particle_effects[..effects.particle_effects.len().min(MAX_EFFECTS)];
         if fxs.is_empty() {
+            self.sim.bursts.clear();
             return Ok(SimStep::default());
         }
         let sim = &mut self.sim;
@@ -653,7 +682,7 @@ impl ParticleRenderer {
         sim.origin = Some(want);
 
         // the effects' parameters (as the shaders take them: EffectParams)
-        let mut table = vec![0f32; MAX_EFFECTS * EFFECT_FLOATS];
+        let mut table = [0f32; MAX_EFFECTS * EFFECT_FLOATS];
         let mut longest = 0.1f32;
         let mut leavers = [false; MAX_EFFECTS];
         for (i, fx) in fxs.iter().enumerate() {
@@ -699,7 +728,7 @@ impl ParticleRenderer {
                 fx.gusts, fx.swash[0], fx.swash[1], fx.flutter_hz,
                 hit[0], hit[1], end[0], end[1],
                 fx.near_m, fx.lace, fx.clear_s, fx.rest_s,
-                fx.through_foliage as u8 as f32, fx.backdrop_m, 0.0, 0.0,
+                fx.through_foliage as u8 as f32, fx.backdrop_m, fx.soft as u8 as f32, 0.0,
             ];
             table[i * EFFECT_FLOATS..(i + 1) * EFFECT_FLOATS].copy_from_slice(&row);
         }
@@ -713,8 +742,9 @@ impl ParticleRenderer {
         sim.begun.resize(effects.emitters.len(), false);
         sim.next_burst.resize(effects.emitters.len(), 0.0);
         sim.out_since.resize(effects.emitters.len(), None);
-        let mut entries: Vec<([f32; 4], [u32; 4])> = Vec::new();
-        let mut spawn: Vec<u32> = Vec::new();
+        let (entries, spawn) = (&mut sim.entries, &mut sim.spawn);
+        entries.clear();
+        spawn.clear();
         let seed = (time_s * 1000.0) as u32;
         let mut ask = |effect: usize, pos: [f64; 3], scale: f32, n: u32| {
             if n == 0 || entries.len() == MAX_ENTRIES {
@@ -786,7 +816,7 @@ impl ParticleRenderer {
             }
             ask(em.effect, pos, em.scale, n + whole as u32);
         }
-        for (effect, pos, scale) in std::mem::take(&mut sim.bursts) {
+        for (effect, pos, scale) in sim.bursts.drain(..) {
             if let Some(fx) = fxs.get(effect) {
                 let n = fx.burst as f32 * scale + fx.rate * scale * dt as f32;
                 if leavers[effect] {
@@ -822,7 +852,7 @@ impl ParticleRenderer {
         }
 
         // the frame's orders (SimFrame)
-        let mut frame = vec![0u8; 64 + MAX_ENTRIES * 32];
+        let mut frame = [0u8; 64 + MAX_ENTRIES * 32];
         let cam_rel: [f32; 3] = std::array::from_fn(|a| (cam_pos[a] - want[a]) as f32);
         // (The origin is said as the place of the world it is, in whole
         // voxels - a multiple of 256 m is one - and in 32 bits: the
@@ -847,7 +877,7 @@ impl ParticleRenderer {
         let out = self.sim_frames.mapped_slice_mut().context("particle sim not mapped")?;
         let base = parity * SIM_FRAME_BYTES;
         out[base..base + frame.len()].copy_from_slice(&frame);
-        let sp: &[u8] = bytemuck::cast_slice(&spawn);
+        let sp: &[u8] = bytemuck::cast_slice(spawn);
         out[base + frame.len()..base + frame.len() + sp.len()].copy_from_slice(sp);
         Ok(step)
     }
@@ -1159,8 +1189,30 @@ mod remap_tests {
             last_time: None,
             last_leaver: f64::NEG_INFINITY,
             frames: 0,
-            bursts: Vec::new(),
+            ..Sim::default()
         }
+    }
+
+    #[test]
+    fn named_bursts_respect_range_and_the_per_frame_budget() {
+        let mut s = Sim::default();
+        let mut fx = Effects::default();
+        fx.particle_effects.push(crate::effects::ParticleEffect {
+            name: "mist".into(), range_m: 5.0, ..Default::default()
+        });
+        let eye = [1.0e9, 10.0, 0.0];
+        let at = [eye[0] + 3.0, 14.0, 0.0];
+        assert!(!s.named(&fx, "missing", at, eye, 1.0));
+        assert!(!s.named(&fx, "mist", at, [0.0; 3], 1.0));
+        assert!(!s.named(&fx, "mist", at, eye, f32::NAN));
+        assert!(!s.named(&fx, "mist", at, eye, 0.0));
+        assert!(!s.named(&fx, "mist", [f64::NAN; 3], eye, 1.0));
+        for _ in 0..MAX_ENTRIES {
+            assert!(s.named(&fx, "mist", at, eye, 2.0));
+        }
+        assert!(!s.named(&fx, "mist", at, eye, 1.0));
+        assert_eq!(s.bursts.len(), MAX_ENTRIES);
+        assert_eq!(s.bursts[0], (0, at, 2.0));
     }
 
     fn kept(s: &Sim) -> Vec<(f32, bool, f64, Option<f64>)> {
