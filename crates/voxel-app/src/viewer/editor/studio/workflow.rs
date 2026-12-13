@@ -956,6 +956,10 @@ fn component_choices_retain_custom_marker_values_and_restore_saved_identity() ->
 #[test]
 fn moving_between_docks_matches_a_fresh_full_redraw() -> Result<()> {
     let (dir, mut s, mut e, _, cam) = starter("core:flat")?;
+    // Compare the same content. A thumbnail completing between the
+    // partial and full draws legitimately changes the gallery pixels.
+    e.paint_docks(&s, &cam);
+    e.studio.state.gallery.tiles.wait_for_page()?;
     for &p in &[
         [34., 74.],
         [304., 73.],

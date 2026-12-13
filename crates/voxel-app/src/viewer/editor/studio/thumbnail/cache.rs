@@ -22,6 +22,8 @@ struct Tile {
 }
 
 enum Job {
+    #[cfg(test)]
+    Drain(mpsc::Sender<()>),
     Model(Arc<ModelBaker>, ModelSource, Weak<Image>),
     Document(Box<AssetScan>),
     Composite(Filter, String, Weak<Image>),
@@ -32,6 +34,11 @@ fn worker(rx: mpsc::Receiver<Job>, dirty: Arc<AtomicBool>) {
     let mut scene = None;
     for job in rx {
         let (tile, result) = match job {
+            #[cfg(test)]
+            Job::Drain(done) => {
+                let _ = done.send(());
+                continue;
+            }
             Job::Model(baker, source, target) => {
                 let Some(tile) = target.upgrade() else {
                     continue;
@@ -80,6 +87,18 @@ impl Cache {
         self.baker = None;
         self.has_document = false;
         self.tx = None;
+    }
+
+    #[cfg(test)]
+    pub fn wait_for_page(&self) -> anyhow::Result<()> {
+        if let Some(queue) = &self.tx {
+            let (tx, rx) = mpsc::channel();
+            queue
+                .send(Job::Drain(tx))
+                .map_err(|_| anyhow::anyhow!("thumbnail worker stopped"))?;
+            rx.recv_timeout(std::time::Duration::from_secs(5))?;
+        }
+        Ok(())
     }
 
     pub fn changed(&self) -> bool {
