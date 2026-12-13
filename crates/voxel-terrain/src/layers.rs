@@ -40,6 +40,21 @@ impl Pillar<'_> {
         (self.spans.len() > self.start).then(|| self.spans.last().unwrap().hi)
     }
 
+    /// End of the uninterrupted run containing `start`, even across
+    /// changes of material. Returns `start` if the first cell is empty.
+    /// In particular, an overhang cannot hide a cavity below it.
+    #[inline]
+    pub fn filled_to(&self, start: i32) -> i32 {
+        let mut end = start;
+        for span in &self.spans[self.start..] {
+            if span.lo > end {
+                break;
+            }
+            end = end.max(span.hi);
+        }
+        end
+    }
+
     /// Highest exposed solid top in the inclusive range `lo..=hi`
     /// with at least `clearance` empty cells above it. Returns the first
     /// air coordinate and the supporting material. Does not count seams
@@ -167,6 +182,56 @@ impl Layers {
         self.normal = grad.normalize().to_array();
     }
 
+    /// Paint columns as for [Self::build], and return a lower cut for
+    /// rendering whole blocks of continuous terrain. The callback supplies
+    /// each column's lowest exposed elevation, including adjoining cliffs
+    /// or transparent material. A cavity below it lowers the cut too. Allow
+    /// for changes of grade and at least two layers below the surface.
+    ///
+    /// Calls to [Self::sample] are unaffected. Return zero for blocks
+    /// ending at or below the cut in [voxel_engine::source::VoxelSource::sample_block],
+    /// and keep reporting their contents in [voxel_engine::source::VoxelSource::buried]
+    /// so digging and physics still see solid ground.
+    pub fn build_shell(
+        &mut self,
+        x: i64,
+        z: i64,
+        step: i64,
+        base: i32,
+        mut paint: impl FnMut(i64, i64, &mut Pillar<'_>) -> i32,
+    ) -> i64 {
+        let mut low = i32::MAX;
+        let mut high = i32::MIN;
+        self.build(x, z, step, |x, z, c| {
+            let top = paint(x, z, c).min(c.filled_to(base));
+            low = low.min(top);
+            high = high.max(top);
+        });
+        let grade = i64::from(high) - i64::from(low);
+        i64::from(low) - (step * 2).max(grade + step)
+    }
+
+    /// Conservative Y bits of a [voxel_engine::source::VoxelSource::child_mask]
+    /// for one column of four child blocks. Shift by `x + 16*z` to place
+    /// these bits. `edge` is a child block's side in voxels. Use the cut
+    /// from [Self::build_shell] or `i64::MIN` for filled volumes.
+    pub fn child_mask_y(&self, y: i64, edge: i64, cut: i64) -> u64 {
+        debug_assert!(edge > 0);
+        let low = i64::from(self.low).max(cut);
+        let high = i64::from(self.high);
+        if y >= high || y + edge * 4 <= low || low >= high {
+            return 0;
+        }
+        let mut mask = 0;
+        for i in 0..4 {
+            let bottom = y + i * edge;
+            if bottom < high && bottom + edge > low {
+                mask |= 1u64 << (i * 4);
+            }
+        }
+        mask
+    }
+
     /// Read four layers of cells. Within each vertical interval the
     /// uppermost occupied voxel wins. Fine surfaces over voids survive
     /// coarsening. Material slots with a clear bit remain unspecified.
@@ -220,6 +285,40 @@ impl Layers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn render_cut_keeps_cellars_and_physics() {
+        let mut layers = Layers::default();
+        let low = layers.build_shell(0, 0, 1, 0, |x, z, c| {
+            c.fill(0, 48, 1);
+            c.fill(48, 51, 2);
+            if x == 1 && z == 2 {
+                c.fill(32, 44, 0);
+            }
+            c.fill(180, 220, 4);
+            51
+        });
+        assert!(low > 0 && low < 32);
+        assert_eq!(layers.child_mask_y(-4, 4, i64::MIN), 0x1110);
+        assert_eq!(layers.child_mask_y(low - 8, 4, low), 0x1100);
+        assert_eq!(layers.child_mask_y(216, 4, low), 0x0001);
+        assert_eq!(layers.child_mask_y(220, 4, low), 0);
+        let mut m = [0; 64];
+        let mut n = [0.; 3];
+        assert_eq!(layers.sample(0, 1, &mut m, &mut n), u64::MAX);
+        assert_eq!(m, [1; 64]);
+        assert_eq!(layers.sample(36, 1, &mut m, &mut n).count_ones(), 60);
+        assert_eq!(
+            layers.build_shell(0, 0, 4, 0, |_, _, c| {
+                c.fill(0, 40, 1);
+                c.fill(40, 51, 3);
+                c.fill(51, 62, 4);
+                51
+            }),
+            43
+        );
+        assert!(layers.build_shell(0, 0, 1, 0, |_, _, _| 99) <= 0);
+    }
+
     #[test]
     fn clearance_between_layers_and_across_queries() {
         let mut probe = ColumnProbe::default();
