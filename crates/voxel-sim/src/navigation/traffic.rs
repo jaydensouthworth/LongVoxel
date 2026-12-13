@@ -113,19 +113,35 @@ impl Traffic {
                 if pass == 0 && d.length_squared() < (range + 0.24).powi(2) {
                     // A head-on pair has no lateral normal. Break the
                     // symmetry before contact, also at a stopped obstacle.
-                    let margin = (range - a.forward.perp_dot(d).abs()).max(0.);
-                    let slide = (0.22 * margin).min(0.095);
+                    // On offset paths the two right edges can coincide.
+                    // In that case a nominal right-hand pass drives both
+                    // walkers into the same wall. Preserve an established
+                    // left-side separation or take the only free opening.
+                    // Project symmetrically so registration order is immaterial.
+                    let across = if b.inverse_mass == 0. {
+                        a.forward.perp_dot(d)
+                    } else if a.inverse_mass == 0. {
+                        -b.forward.perp_dot(d)
+                    } else {
+                        (a.forward - b.forward).perp_dot(d) * 0.5
+                    };
+                    let margin = (range - across.abs()).max(0.);
+                    let right = a.high.y.max(0.) + b.high.y.max(0.);
+                    let left = (-a.low.y).max(0.) + (-b.low.y).max(0.);
+                    let pass_left =
+                        across < -range * 0.26 || (across < 0.02 && right < 0.01 && left > 0.04);
+                    let slide = (0.22 * margin).min(0.095) * if pass_left { -1. } else { 1. };
                     if a.inverse_mass > 0.
                         && a.forward.dot(d) < 0.
                         && (b.inverse_mass == 0. || a.forward.dot(b.forward) < -0.36)
                     {
-                        a.travel.y = (a.travel.y + slide).min(a.high.y);
+                        a.travel.y = (a.travel.y + slide).clamp(a.low.y, a.high.y);
                     }
                     if b.inverse_mass > 0.
                         && b.forward.dot(d) > 0.
                         && (a.inverse_mass == 0. || b.forward.dot(a.forward) < -0.36)
                     {
-                        b.travel.y = (b.travel.y + slide).min(b.high.y);
+                        b.travel.y = (b.travel.y + slide).clamp(b.low.y, b.high.y);
                     }
                     d = a.world() - b.world();
                 }
@@ -225,6 +241,31 @@ mod tests {
             assert!(pair[0].at.distance(pair[1].at) > 0.62);
         }
         assert!(pair[0].at.x > 3. && pair[1].at.x < -3.);
+    }
+    #[test]
+    fn staggered_corridors_can_clear_on_the_open_side() {
+        for reverse in [false, true] {
+            let mut pair = [walk(-1., 1.), walk(1., -1.)];
+            if reverse {
+                pair.reverse()
+            }
+            let mut traffic = Traffic::default();
+            for _ in 0..44 {
+                for b in &mut pair {
+                    let here = b.at.y * b.forward.x;
+                    b.low.y = (-0.105f32).max(-0.49 - here);
+                    b.high.y = 0.105f32.min(-here);
+                    b.travel = Vec2::new(0.139, -0.12 * here);
+                }
+                traffic.resolve(&mut pair, 4);
+                for b in &mut pair {
+                    b.at = b.world();
+                    assert!((-0.491..=0.0001).contains(&(b.at.y * b.forward.x)));
+                }
+                assert!(pair[0].at.distance(pair[1].at) > 0.619);
+            }
+            assert!(pair.iter().all(|b| b.forward.x * b.at.x > 2.));
+        }
     }
     #[test]
     fn decks_and_distant_groups_are_independent() {
