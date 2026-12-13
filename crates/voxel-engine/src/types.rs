@@ -130,6 +130,8 @@ pub struct FrameParams {
     pub lamp_motion: [[f32; 4]; 2],
     /// Linear clear colour and star brightness. Negative w uses atmosphere.
     pub backdrop: [f32; 4],
+    /// Recent LOD refinement in drawing voxels, first W = active.
+    pub refined: [[f32; 4]; 2],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

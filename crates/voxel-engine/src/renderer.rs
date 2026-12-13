@@ -410,6 +410,9 @@ pub struct TraceRenderer {
     /// is an edit to the picture is for the frame to say, which knows
     /// how far it looks into the detailed tree (`record`).
     changed_at: Option<f32>,
+    /// One union per upload frame. A continuing stream does not keep
+    /// the first frame's bounds alive after its own samples are fresh.
+    refined: Vec<(u64, crate::place::VoxelBox)>,
     /// Boxes of the world just changed (voxels of the world, both
     /// corners in), and the frames each is still to be told of to the
     /// shaders (see `note_changed_box`). Said from the detailed tree's
@@ -998,6 +1001,7 @@ impl TraceRenderer {
                 unstarted_frames: 0,
                 world_dirty: false,
                 changed_at: None,
+                refined: Vec::new(),
                 hot: Vec::new(),
                 world: WorldInfo::default(),
                 env: Environment::default(),
@@ -1353,6 +1357,7 @@ impl TraceRenderer {
     /// Image layouts, frame-slot parity and world lighting stay on the normal frame sequence.
     pub fn discard_camera_history(&mut self) {
         self.last = None;
+        self.refined.clear();
         self.dry_frames = 0;
         self.note_world_changed();
     }
@@ -1537,6 +1542,12 @@ impl TraceRenderer {
             if let Some(b) = p.rebuilt {
                 self.note_changed_box(b.lo, b.hi);
             }
+            if let Some(b) = p.refined {
+                match self.refined.last_mut() {
+                    Some((frame, area)) if *frame == self.frame_index => *area = area.union(b),
+                    _ => self.refined.push((self.frame_index, b)),
+                }
+            }
             self.changed_at = Some(self.changed_at.map_or(p.nearest, |at| at.min(p.nearest)));
         }
         for p in packets {
@@ -1692,6 +1703,12 @@ impl TraceRenderer {
             local_lights: [self.local_tree.len() as u32, self.local_generation, u32::from(self.emissive_materials), 0],
             hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
             lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
+            refined: self.refined.iter().map(|&(_, b)| b).reduce(crate::place::VoxelBox::union)
+                .map_or([[0.; 4]; 2], |b| {
+                    let lo = [0, 1, 2].map(|i| (b.lo[i] - near_vox[i]) as f32);
+                    let hi = [0, 1, 2].map(|i| (b.hi[i] - near_vox[i] + 1) as f32);
+                    [[lo[0], lo[1], lo[2], 1.], [hi[0], hi[1], hi[2], 0.]]
+                }),
             backdrop: self.env.backdrop.map_or([0., 0., 0., -1.], |b| b.color.extend(b.stars.max(0.)).into()),
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
@@ -1914,6 +1931,9 @@ impl TraceRenderer {
             self.local_pending[parity].upload(&self.local_tree, origin.map(|x| x as f64 * f64::from(crate::VOXEL_SIZE_M)), &mut dst[parity * slot..(parity + 1) * slot]);
             self.local_uploaded[parity] = Some(origin);
         }
+        // Five fresh samples leave less than 3% of a coarse silhouette.
+        let visits = 5u64 << self.trace_mode(setup);
+        self.refined.retain(|(at, _)| self.frame_index - *at < visits);
         let mut fp = self.frame_params(setup, ts, pose, prev_pose, origin);
         fp.local_lights[3] = u32::from(
             self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))

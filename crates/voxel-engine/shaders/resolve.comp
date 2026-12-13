@@ -473,6 +473,19 @@ void main() {
             // - a second and a half with a sixteenth of the image traced
             // a frame.
             if (runsHere) aMin = max(aMin, RUNS_FRESH);
+            // At rest a changed depth can be the other side of a jittered
+            // edge, so reprojection normally lets the two coexist. When
+            // new detail replaces a coarse silhouette that can leave its
+            // outline on screen for hundreds of frames at sparse rates.
+            if (pc.refined[0].w > 0.5 && aMin < 0.52) {
+                vec3 inv = 1.0 / (dir + vec3(equal(dir, vec3(0.0))) * 1e-9);
+                vec3 v = (pc.refined[0].xyz - ro) * inv;
+                vec3 w = (pc.refined[1].xyz - ro) * inv;
+                vec3 lo = min(v, w), hi = max(v, w);
+                float first = max(max(lo.x, lo.y), max(lo.z, 0.0));
+                float last = min(min(hi.x, hi.y), min(hi.z, tEst + 2.0));
+                if (first <= last) aMin = 0.52;
+            }
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
             count = min(h.a + 1.0, MAX_SAMPLES);

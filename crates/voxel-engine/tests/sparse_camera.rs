@@ -140,3 +140,98 @@ fn sixteenth_rate_sky_stays_at_the_new_exposure_after_a_camera_cut() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan device"]
+fn new_near_detail_displaces_a_coarse_silhouette_in_a_few_visits() -> Result<()> {
+    use voxel_engine::stream::Packet;
+    let mut registry = MaterialRegistry::new();
+    registry.set(1, "stone", Material::hard([0.018, 0.026, 0.041], 0., 0.));
+    let world = build_world(
+        &Ground,
+        &BuildParams {
+            depth: 4,
+            anchor_vox: [64., 274., 128.],
+            gen_angle: 0.,
+            prefabs: None,
+        },
+        &registry,
+    );
+    let mut gpu = Gpu::new(false)?;
+    let mut buffers = GpuWorld::new(&mut gpu, &world, 1, 4)?;
+    let mut view = HeadlessRenderer::new(&mut gpu, WIDTH as u32, HEIGHT as u32)?;
+    view.inner.bind_world(
+        &gpu,
+        &buffers.nodes,
+        &buffers.mats,
+        &buffers.normals,
+        WorldInfo {
+            root_size_vox: world.root_size_vox as f32,
+            near_top_vox: world.top_vox() as f32,
+            ..WorldInfo::default()
+        },
+    );
+    let result = (|| -> Result<_> {
+        view.inner.set_materials(&mut gpu, &registry)?;
+        view.inner.set_environment(Environment::default());
+        view.set_effects(&mut gpu, Default::default())?;
+        let mut frame = FrameSetup {
+            camera: Camera {
+                pos: DVec3::new(4., 17.1, 8.),
+                yaw: 0.,
+                pitch: 0.,
+                fov_y: 55f32.to_radians(),
+            },
+            lod_bias: 1.,
+            debug: 0.,
+            beam: false,
+            checkerboard: true,
+            quarter: true,
+            eighth: false,
+            sixteenth: false,
+            temporal_start: true,
+            eye_submerged: false,
+            clearance_vox: 0.,
+            time_s: 0.,
+        };
+        for _ in 0..124 {
+            view.render(&gpu, &frame)?;
+        }
+        let before = view.read_pixels(&gpu)?;
+        // The coarse node had covered the whole foreground. The
+        // incoming page opens it up to sky. The camera never moves.
+        let mut packet = Packet {
+            blob: vec![0; 16],
+            nearest: 17.,
+            refined: Some(voxel_engine::place::VoxelBox { lo: [0; 3], hi: [255; 3] }),
+            ..Packet::default()
+        };
+        packet.regions[0].push((0, 0, 16));
+        view.render_streamed(&gpu, &mut buffers, &[packet], &frame)?;
+        for _ in 1..20 {
+            view.render(&gpu, &frame)?;
+        }
+        let after = view.read_pixels(&gpu)?;
+        frame.checkerboard = false;
+        frame.quarter = false;
+        view.inner.discard_camera_history();
+        view.render(&gpu, &frame)?;
+        Ok((before, after, view.read_pixels(&gpu)?))
+    })();
+    view.destroy(&mut gpu);
+    buffers.destroy(&mut gpu);
+    let (before, after, expected) = result?;
+    let mut count = 0;
+    let mut error = 0;
+    for ((a, b), e) in before.iter().zip(&after).zip(&expected) {
+        if e.abs_diff(*a) > 45 {
+            count += 1;
+            error += u32::from(e.abs_diff(*b));
+        }
+    }
+    assert!(count > WIDTH * HEIGHT / 3, "only {count} channels changed");
+    let mean = error as f32 / count as f32;
+    eprintln!("{count} changed channels, mean residual after five samples {mean:.3}");
+    assert!(mean < 12.);
+    Ok(())
+}

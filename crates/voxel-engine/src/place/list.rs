@@ -14,6 +14,15 @@ pub struct VoxelBox {
     pub hi: [i64; 3],
 }
 
+impl VoxelBox {
+    pub(crate) fn union(self, other: Self) -> Self {
+        Self {
+            lo: [0, 1, 2].map(|i| self.lo[i].min(other.lo[i])),
+            hi: [0, 1, 2].map(|i| self.hi[i].max(other.hi[i])),
+        }
+    }
+}
+
 const BIN: i64 = 1024; // 64 metres
 
 fn bin(p: Placement) -> [i64; 2] {

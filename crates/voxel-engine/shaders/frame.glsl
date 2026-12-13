@@ -58,6 +58,7 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
     vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
     vec4 backdrop;    // xyz = clear colour, w = star brightness or -1 for atmosphere
+    vec4 refined[2];  // recently refined near-tree bounds, in drawing voxels
 } pc;
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }

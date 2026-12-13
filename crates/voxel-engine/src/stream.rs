@@ -143,6 +143,9 @@ pub struct Packet {
     /// voxels. A rebuild can be queued many frames before the GPU sees it.
     /// Pure LOD changes keep using the old surface for ray starts.
     pub rebuilt: Option<crate::place::VoxelBox>,
+    /// Finer geometry arriving close to the eye. Only colour history
+    /// needs to catch up here. Cached lighting and ray starts stay valid.
+    pub refined: Option<crate::place::VoxelBox>,
 }
 
 /// Largest packet: a frame takes whole packets, so this is the grain of
@@ -2200,7 +2203,8 @@ struct Worker {
 /// What the packing thread is sent: a pass's writes, a shift's corners
 /// with them, a pass's new tops, and how near the camera the pass came
 /// (`Packet::nearest`).
-type Packing = (Vec<Write>, Option<Vec<[i64; 3]>>, Option<Vec<i64>>, f32, Option<crate::place::VoxelBox>);
+type Packing = (Vec<Write>, Option<Vec<[i64; 3]>>, Option<Vec<i64>>, f32,
+    Option<crate::place::VoxelBox>, Option<crate::place::VoxelBox>);
 
 /// How high the content of a built region reaches, from the region's
 /// floor, in its own units: `size` is the region's edge.
@@ -2382,7 +2386,7 @@ impl Worker {
         let packer = std::thread::Builder::new()
             .name("lod-pack".into())
             .spawn(move || {
-                for (writes, corners, tops, nearest, rebuilt) in pack_rx {
+                for (writes, corners, tops, nearest, rebuilt, refined) in pack_rx {
                     let t0 = std::time::Instant::now();
                     let mut packer = Packer { whole: corners.is_some(), ..Default::default() };
                     for w in &writes {
@@ -2400,6 +2404,7 @@ impl Worker {
                         // Split uploads can span several frames. Keep the
                         // bounds active through the final node write.
                         p.rebuilt = rebuilt;
+                        p.refined = refined;
                     }
                     if let Some(corners) = corners {
                         // A shift's writes and new window corners take effect together.
@@ -3148,7 +3153,7 @@ impl Worker {
         let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
         self.shared.packing.fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = &self.pack_tx {
-            let _ = tx.send((writes, Some(self.corners.clone()), None, 0.0, None));
+            let _ = tx.send((writes, Some(self.corners.clone()), None, 0.0, None, None));
         }
         self.say_room();
         let us = t0.elapsed().as_micros() as u64;
@@ -3193,6 +3198,7 @@ impl Worker {
         // detailed tree; anything of another tree is taken for near:
         // `Packet::nearest`)
         let mut rebuilt: Option<crate::place::VoxelBox> = None;
+        let mut refined: Option<crate::place::VoxelBox> = None;
         let eye_in_near = self.trees[0].anchor(cam);
         let mut nearest = f64::MAX;
         // the tree is locked for a few dozen patches at a time, so a
@@ -3264,16 +3270,18 @@ impl Worker {
                 // looked into, sixteen kilometres wide, that reach to
                 // within sight of a camera six kilometres up.)
                 if writes.len() > written {
-                    if t.kind == Kind::Rebuild && t.key.tree == 0 {
+                    let dist = if t.key.tree == 0 { aabb_dist(&eye_in_near, t.key.origin, t.key.size) } else { 0.0 };
+                    nearest = nearest.min(dist);
+                    // Keep far-field refinements and window shifts out of
+                    // the working set of small, nearby silhouettes.
+                    let detail = matches!(t.kind, Kind::Refine | Kind::Probe | Kind::RefineKids)
+                        && dist <= 2048. && t.key.size <= 4096;
+                    if t.key.tree == 0 && (t.kind == Kind::Rebuild || detail) {
                         let lo = [0, 1, 2].map(|a| t.key.origin[a] + self.corners[0][a]);
-                        let hi = lo.map(|v| v + t.key.size - 1);
-                        let bounds = rebuilt.get_or_insert(crate::place::VoxelBox {lo, hi});
-                        for a in 0..3 {
-                            bounds.lo[a] = bounds.lo[a].min(lo[a]);
-                            bounds.hi[a] = bounds.hi[a].max(hi[a]);
-                        }
+                        let b = crate::place::VoxelBox { lo, hi: lo.map(|v| v + t.key.size - 1) };
+                        let area = if detail { &mut refined } else { &mut rebuilt };
+                        *area = Some(area.map_or(b, |prior| b.union(prior)));
                     }
-                    nearest = nearest.min(if t.key.tree == 0 { aabb_dist(&eye_in_near, t.key.origin, t.key.size) } else { 0.0 });
                 }
                 if traced {
                     log::info!(
@@ -3468,7 +3476,7 @@ impl Worker {
             self.shared.packing.fetch_add(1, Ordering::Relaxed);
             if let Some(tx) = &self.pack_tx {
                 let nearest = if nearest == f64::MAX { 0.0 } else { nearest as f32 };
-                let _ = tx.send((writes, None, higher.then(|| self.tops.clone()), nearest, rebuilt));
+                let _ = tx.send((writes, None, higher.then(|| self.tops.clone()), nearest, rebuilt, refined));
             }
         }
         self.say_room();
