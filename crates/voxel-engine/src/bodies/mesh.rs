@@ -4,7 +4,6 @@ use super::{BodyRenderer, LightingPipelines, Program, STAGES};
 mod programs;
 pub(crate) use programs::MeshPrograms;
 mod rays;
-mod sun;
 use crate::{
     gpu::{Buffer, Gpu},
     mesh::{Batch, Frame, Geometry, Joint, Vertex},
@@ -13,7 +12,7 @@ use anyhow::{ensure, Context, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 use std::mem::{offset_of, size_of};
-use sun::SunMap;
+use super::sun::SunMap;
 
 pub(super) fn attributes() -> [vk::VertexInputAttributeDescription; 4] {
     use vk::Format as F;
@@ -160,7 +159,7 @@ impl MeshDraw {
                 return Err(e);
             }
         };
-        let sun = match SunMap::new(gpu) {
+        let sun = match SunMap::new(gpu, "mesh-sun", 1024) {
             Ok(map) => map,
             Err(e) => {
                 gpu.destroy_buffer(palette);

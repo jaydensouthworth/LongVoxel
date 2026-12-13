@@ -1,5 +1,6 @@
 //! The rig and directional views stay in device-local memory. Two
 //! independent ranges in the mapped instance stream match frame fences.
+use super::sun::SunMap;
 use super::{BodyRenderer, LightingPipelines, Program, STAGES};
 use crate::{
     crowd::{live_capacity, DrawUnit, Frame, Model, PartTransform},
@@ -15,6 +16,7 @@ struct Pipelines {
     distant: LightingPipelines,
     ground: vk::Pipeline,
     light: vk::Pipeline,
+    contact: Option<(vk::Pipeline, LightingPipelines)>,
 }
 
 impl Pipelines {
@@ -23,8 +25,10 @@ impl Pipelines {
         layout: vk::PipelineLayout,
         format: vk::Format,
         depth: vk::Format,
+        refined: bool,
     ) -> Result<Self> {
-        let lit = |program| BodyRenderer::draw_pipeline(&gpu.compiler(), layout, format, depth, program);
+        let lit =
+            |program| BodyRenderer::draw_pipeline(&gpu.compiler(), layout, format, depth, program);
         let detail = lit(Program::Crowd)?;
         let distant = match lit(Program::Distant) {
             Ok(p) => p,
@@ -33,32 +37,64 @@ impl Pipelines {
                 return Err(error);
             }
         };
-        let ground =
-            match BodyRenderer::surface(&gpu.compiler(), layout, format, depth, Program::Footprint, None) {
-                Ok(p) => p,
-                Err(error) => {
-                    detail.destroy(&gpu.device);
-                    distant.destroy(&gpu.device);
-                    return Err(error);
-                }
-            };
-        let light = match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_LIGHT, None) {
+        let ground = match BodyRenderer::surface(
+            &gpu.compiler(),
+            layout,
+            format,
+            depth,
+            Program::Footprint,
+            None,
+        ) {
             Ok(p) => p,
             Err(error) => {
                 detail.destroy(&gpu.device);
                 distant.destroy(&gpu.device);
-                unsafe {
-                    gpu.device.destroy_pipeline(ground, None);
-                }
                 return Err(error);
             }
         };
-        Ok(Self {
+        let light =
+            match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_LIGHT, None)
+            {
+                Ok(p) => p,
+                Err(error) => {
+                    detail.destroy(&gpu.device);
+                    distant.destroy(&gpu.device);
+                    unsafe {
+                        gpu.device.destroy_pipeline(ground, None);
+                    }
+                    return Err(error);
+                }
+            };
+        let mut out = Self {
             detail,
             distant,
             ground,
             light,
-        })
+            contact: None,
+        };
+        if refined {
+            let contact = (|| -> Result<_> {
+                let cast = BodyRenderer::surface(
+                    &gpu.compiler(),
+                    layout,
+                    format,
+                    depth,
+                    Program::CrowdCast,
+                    None,
+                )?;
+                let receive = lit(Program::CrowdReceive)
+                    .inspect_err(|_| unsafe { gpu.device.destroy_pipeline(cast, None) })?;
+                Ok((cast, receive))
+            })();
+            match contact {
+                Ok(p) => out.contact = Some(p),
+                Err(e) => {
+                    out.destroy(&gpu.device);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn destroy(self, d: &ash::Device) {
@@ -67,6 +103,10 @@ impl Pipelines {
         unsafe {
             d.destroy_pipeline(self.ground, None);
             d.destroy_pipeline(self.light, None);
+            if let Some((cast, lit)) = self.contact {
+                d.destroy_pipeline(cast, None);
+                lit.destroy(d);
+            }
         }
     }
 }
@@ -197,6 +237,7 @@ pub(super) struct CrowdDraw {
     live_parts: usize,
     instances: Buffer,
     sun: Buffer,
+    contact: Option<SunMap>,
     pool: vk::DescriptorPool,
     models: Vec<Resident>,
     pipelines: Pipelines,
@@ -232,7 +273,12 @@ impl CrowdDraw {
         )?;
         let sun = match gpu.create_buffer(
             "crowd-sun",
-            (2 * capacity * if sources.iter().any(|m| m.painted) { 8 } else { 4 }) as u64,
+            (2 * capacity
+                * if sources.iter().any(|m| m.painted) {
+                    8
+                } else {
+                    4
+                }) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         ) {
@@ -242,8 +288,8 @@ impl CrowdDraw {
                 return Err(error);
             }
         };
-        // The same pipeline layout as other body passes. Only the first
-        // five storage bindings are accessed by these shaders.
+        // The same layout as other body passes. The close surface
+        // also uses depth sampler 7 for moving contact shadows.
         let n = sources.len() as u32;
         let sizes = [
             vk::DescriptorPoolSize {
@@ -271,6 +317,7 @@ impl CrowdDraw {
             }
         };
         let mut models = Vec::with_capacity(sources.len());
+        let mut contact = None;
         let init = (|| -> Result<Pipelines> {
             let layouts = vec![bodies.set_layout; sources.len()];
             let sets = unsafe {
@@ -280,7 +327,25 @@ impl CrowdDraw {
                         .set_layouts(&layouts),
                 )?
             };
+            if sources.iter().any(|m| m.fine_start() != 0) {
+                // Keep this resolution in sync with crowd_near.glsl.
+                contact = Some(SunMap::new(gpu, "crowd-contact", 1536)?);
+            }
             for (source, set) in sources.iter().zip(sets) {
+                if let Some(map) = contact.as_ref().filter(|_| source.fine_start() != 0) {
+                    let info = [vk::DescriptorImageInfo::default()
+                        .sampler(map.sampler)
+                        .image_view(map.image.view)
+                        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+                    let write = [vk::WriteDescriptorSet::default()
+                        .dst_set(set)
+                        .dst_binding(7)
+                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+                        .image_info(&info)];
+                    unsafe {
+                        gpu.device.update_descriptor_sets(&write, &[]);
+                    }
+                }
                 models.push(Resident::new(
                     gpu,
                     &instances,
@@ -290,7 +355,13 @@ impl CrowdDraw {
                     source,
                 )?);
             }
-            Pipelines::new(gpu, bodies.layout, bodies.format, bodies.depth.format)
+            Pipelines::new(
+                gpu,
+                bodies.layout,
+                bodies.format,
+                bodies.depth.format,
+                contact.is_some(),
+            )
         })();
         match init {
             Ok(pipelines) => Ok(Self {
@@ -298,6 +369,7 @@ impl CrowdDraw {
                 live_parts,
                 instances,
                 sun,
+                contact,
                 pool,
                 models,
                 pipelines,
@@ -307,6 +379,9 @@ impl CrowdDraw {
             Err(error) => {
                 unsafe {
                     gpu.device.destroy_descriptor_pool(pool, None);
+                }
+                if let Some(map) = contact {
+                    map.destroy(gpu);
                 }
                 for resident in models {
                     gpu.destroy_buffer(resident.buffer);
@@ -325,7 +400,7 @@ impl CrowdDraw {
         format: vk::Format,
         depth: vk::Format,
     ) -> Result<()> {
-        let next = Pipelines::new(gpu, layout, format, depth)?;
+        let next = Pipelines::new(gpu, layout, format, depth, self.contact.is_some())?;
         std::mem::replace(&mut self.pipelines, next).destroy(&gpu.device);
         Ok(())
     }
@@ -388,6 +463,55 @@ impl CrowdDraw {
         self.visible[parity]
     }
 
+    pub(super) fn cast(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        layout: vk::PipelineLayout,
+        parity: usize,
+    ) {
+        let (Some(map), Some((pipeline, _))) = (&self.contact, &self.pipelines.contact) else {
+            return;
+        };
+        let mut active = false;
+        for m in &self.models {
+            let range = m.ranges[parity];
+            if range.refined == 0 {
+                continue;
+            }
+            unsafe {
+                if !active {
+                    map.begin(d, cb);
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, *pipeline);
+                    active = true;
+                }
+                let shape = m.params((parity * self.live_parts) as u32);
+                d.cmd_push_constants(cb, layout, STAGES, 16, bytemuck::bytes_of(&shape));
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::GRAPHICS,
+                    layout,
+                    1,
+                    &[m.set],
+                    &[],
+                );
+                d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
+                d.cmd_bind_index_buffer(cb, m.buffer.raw, m.index_offset, vk::IndexType::UINT32);
+                d.cmd_draw_indexed(
+                    cb,
+                    m.count - m.fine_start,
+                    range.refined,
+                    m.fine_start,
+                    0,
+                    range.first,
+                );
+            }
+        }
+        if active {
+            map.finish(d, cb);
+        }
+    }
+
     pub(super) fn record(
         &self,
         d: &ash::Device,
@@ -434,11 +558,7 @@ impl CrowdDraw {
                     d.cmd_draw(cb, 4, detail + distant, 0, first);
                 }
                 if detail > 0 {
-                    d.cmd_bind_pipeline(
-                        cb,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipelines.detail.get(lit),
-                    );
+                    let ordinary = self.pipelines.detail.get(lit);
                     d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
                     d.cmd_bind_index_buffer(
                         cb,
@@ -447,6 +567,11 @@ impl CrowdDraw {
                         vk::IndexType::UINT32,
                     );
                     if refined != 0 {
+                        let receive = match &self.pipelines.contact {
+                            Some((_, lit_pass)) if bodies.sun_up[parity] => lit_pass.get(lit),
+                            _ => ordinary,
+                        };
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, receive);
                         d.cmd_draw_indexed(
                             cb,
                             m.count - m.fine_start,
@@ -457,6 +582,7 @@ impl CrowdDraw {
                         );
                     }
                     if detail > refined {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, ordinary);
                         let base = if m.fine_start == 0 {
                             m.count
                         } else {
@@ -481,6 +607,9 @@ impl CrowdDraw {
         self.pipelines.destroy(&gpu.device);
         unsafe {
             gpu.device.destroy_descriptor_pool(self.pool, None);
+        }
+        if let Some(map) = self.contact {
+            map.destroy(gpu);
         }
         gpu.destroy_buffer(self.instances);
         gpu.destroy_buffer(self.sun);

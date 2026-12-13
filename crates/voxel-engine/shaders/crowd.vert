@@ -4,6 +4,9 @@
 #include "body_depth.glsl"
 #include "crowd.glsl"
 #include "crowd_sun.glsl"
+#ifdef NEAR_CAST
+#include "crowd_near.glsl"
+#endif
 
 layout(location=0) in vec3 position;
 layout(location=1) in uint face;
@@ -90,6 +93,9 @@ void main() {
     }
     normal = worldTurn(n, u.heading);
     relative = u.position + worldTurn(at, u.heading);
+#ifdef NEAR_CAST
+    gl_Position = vec4(nearProject(relative,sunAxes()),1.);
+#else
     // Ease out as details become smaller than a pixel. The distant
     // depth image stores the average silhouette without corner terms.
     float projected = max(cp.extent.x,cp.extent.y)*cp.target.y/pc.params.x;
@@ -102,4 +108,5 @@ void main() {
     material = face&255u;
     style = u.style;
     coverage = sightCoverage(u.position);
+#endif
 }

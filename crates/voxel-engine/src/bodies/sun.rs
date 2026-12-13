@@ -3,15 +3,14 @@ use crate::gpu::{Gpu, Image};
 use anyhow::Result;
 use ash::vk;
 
-const SIDE: u32 = 1024;
 pub(super) struct SunMap {
     pub image: Image,
     pub sampler: vk::Sampler,
 }
 
 impl SunMap {
-    pub fn new(gpu: &mut Gpu) -> Result<Self> {
-        let image = gpu.create_depth_image("mesh-sun", SIDE, SIDE)?;
+    pub fn new(gpu: &mut Gpu, name: &str, side: u32) -> Result<Self> {
+        let image = gpu.create_depth_image(name, side, side)?;
         let d = &gpu.device;
         let info = vk::SamplerCreateInfo::default()
             .mag_filter(vk::Filter::NEAREST)
@@ -77,8 +76,8 @@ impl SunMap {
     pub fn begin(&self, d: &ash::Device, cb: vk::CommandBuffer) {
         self.barrier(d, cb, true);
         let area = vk::Rect2D::default().extent(vk::Extent2D {
-            width: SIDE,
-            height: SIDE,
+            width: self.image.width,
+            height: self.image.height,
         });
         let target = vk::RenderingAttachmentInfo::default()
             .image_view(self.image.view)
@@ -92,8 +91,8 @@ impl SunMap {
                 },
             });
         let viewport = vk::Viewport::default()
-            .width(SIDE as f32)
-            .height(SIDE as f32)
+            .width(self.image.width as f32)
+            .height(self.image.height as f32)
             .max_depth(1.);
         unsafe {
             d.cmd_begin_rendering(

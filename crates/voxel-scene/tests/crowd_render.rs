@@ -520,3 +520,95 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
     terrain.destroy(&mut gpu);
     Ok(())
 }
+
+/// The upper part can move without the lower part. At y=1m the
+/// receiver looks straight at the camera. Its only possible overhead
+/// caster is the moving plate, out of the sampled rows on screen.
+#[test]
+#[ignore = "requires Vulkan"]
+fn nearby_surface_shadows_the_current_pose_only() -> Result<()> {
+    use voxel_engine::crowd::{Part, PartTransform, Pose, SAMPLES};
+    let mut gpu = Gpu::new(false)?;
+    let site = DVec3::new(-2000000., 8., 2000000.);
+    let camera = Camera {
+        pos: site + DVec3::new(2.5, 1., 0.),
+        yaw: std::f32::consts::PI,
+        pitch: 0.,
+        fov_y: 38f32.to_radians(),
+    };
+    let scene = scene(camera.pos)?;
+    let cell = scene.material("shell").unwrap();
+    let block = Part {
+        dims: [4, 8, 8],
+        cells: &[cell; 256],
+        voxel_size_m: 0.0625,
+    };
+    let plate = Part {
+        dims: [10, 1, 8],
+        cells: &[cell; 80],
+        voxel_size_m: 0.0625,
+    };
+    let wall = Pose {
+        translation: Vec3::new(-0.25, 0.75, -0.25),
+        rotation: glam::Quat::IDENTITY,
+    };
+    let lip = Pose {
+        translation: Vec3::new(-0.125, 1.29, -0.25),
+        ..wall
+    };
+    let mut model = Model::bake_parts(&[block, plate], &[wall, lip].repeat(SAMPLES))?;
+    model.reserve_poses(1, 0.55)?;
+    model.refine(0.011, |surface| {
+        surface.stamp(1, plate, 0., [&[]; 3], |p| {
+            Vec3::from(p.map(|v| v as f32)) * 0.0625
+        })
+    })?;
+    let models = [model];
+    let mut r = HeadlessRenderer::new(&mut gpu, SMALL[0], SMALL[1])?;
+    let terrain = world(&scene, &mut gpu, &mut r)?;
+    let mut sky = scene.env();
+    sky.sun_dir = Vec3::new(1., 1., 0.).normalize();
+    r.inner.set_environment(sky);
+    r.set_crowd(&mut gpu, &models, 1)?;
+    let mut frame = Frame::default();
+    let mut energy = Vec::new();
+    for offset in [0., 0., 0.59, 0.59, 0., 0.59, 0.] {
+        let mut draw = frame.begin(&models, camera, SMALL)?;
+        let figure = Instance {
+            at: site,
+            facing: Vec2::X,
+            phase: 0.,
+            uniform: [0; 2],
+            selected: false,
+        };
+        assert!(draw.push_posed(0, figure, Vec2::ZERO, 0, |parts| {
+            parts[0] = PartTransform::from(wall);
+            parts[1] = PartTransform::from(Pose {
+                translation: lip.translation + offset * Vec3::Z,
+                ..lip
+            });
+        }));
+        r.set_crowd_frame(&frame)?;
+        r.render(&gpu, &setup(camera))?;
+        let image = r.read_pixels(&gpu)?;
+        let mut light = 0u32;
+        for y in 194..212 {
+            for x in 311..329 {
+                let i = (y * SMALL[0] as usize + x) * 4;
+                light += image[i..i + 3].iter().copied().map(u32::from).sum::<u32>();
+            }
+        }
+        energy.push(light / (18 * 18 * 3));
+    }
+    r.destroy(&mut gpu);
+    terrain.destroy(&mut gpu);
+    eprintln!("moving shade: {energy:?}");
+    for (i, &light) in energy.iter().enumerate() {
+        if matches!(i, 2 | 3 | 5) {
+            assert!(light > energy[0] + 16);
+        } else {
+            assert!(light.abs_diff(energy[0]) < 3);
+        }
+    }
+    Ok(())
+}

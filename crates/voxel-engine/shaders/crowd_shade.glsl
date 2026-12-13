@@ -5,6 +5,9 @@
 #include "crowd.glsl"
 #include "local_sample.glsl"
 #include "finish.glsl"
+#ifdef NEAR_RECEIVE
+#include "crowd_near.glsl"
+#endif
 
 layout(constant_id=2) const bool crowdPointLights = true;
 layout(binding=5, r32f) uniform readonly image2D tOut;
@@ -19,6 +22,13 @@ vec3 decodeNormal(uint encoded) {
 }
 
 vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occlusion, float sky) {
+#ifdef NEAR_RECEIVE
+    // Evaluate derivatives on the full quad before a depth rejection.
+    // The actual receiver plane can differ from its shading normal.
+    vec3 plane = cross(dFdx(relative),dFdy(relative));
+    plane *= inversesqrt(max(1.e-28,dot(plane,plane)));
+    if (dot(plane,normal)<0.) plane = -plane;
+#endif
     vec2 at = (gl_FragCoord.xy - cp.origin) / cp.target;
     float terrainM = imageLoad(tOut, ivec2(at * pc.params.zw)).r * VOXEL_M;
     float distanceM = length(relative);
@@ -50,13 +60,20 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
         sky = 0.14 + 0.86 * sky;
     }
     float direct = max(0., dot(normal,pc.sun.xyz)+wrap)/(1.+wrap);
-    direct *= visibility;
+    float sunMask = visibility;
+#ifdef NEAR_RECEIVE
+    if (visibility>0.) {
+        float contact = nearOcclusion(relative,plane);
+        sunMask *= mix(contact,1.,wrap*0.20);
+    }
+#endif
+    direct *= sunMask;
     vec3 local = vec3(0.);
     if (crowdPointLights && pc.localLights.x>0u)
         local = sampleLocalLights(p,normal,normal,1.,false,false);
     vec3 energy = skyAmbient(normal) * sky + pc.sunColor.rgb * direct + local;
     vec3 colour = energy * m.albedo;
-    if (finish) colour += highlight(m,normal,-relative/distanceM,visibility,sky,local);
+    if (finish) colour += highlight(m,normal,-relative/distanceM,sunMask,sky,local);
     colour *= 1. - occlusion;
     colour += emittedRadiance(m.albedo,m.emission);
     if ((style&65536u)!=0u) colour = colour*0.75 + vec3(0.1,1.1,0.6);

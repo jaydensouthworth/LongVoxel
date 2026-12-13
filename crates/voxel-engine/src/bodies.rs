@@ -16,6 +16,7 @@
 mod bounds;
 mod formations;
 mod mesh;
+mod sun;
 pub(crate) use mesh::MeshPrograms;
 mod order;
 
@@ -207,7 +208,7 @@ impl LightingPipelines {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, Distant, Footprint }
+enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, CrowdCast, CrowdReceive, Distant, Footprint }
 
 impl BodyRenderer {
     fn compute(gpu: &Compiler, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
@@ -232,7 +233,7 @@ impl BodyRenderer {
         program: Program, spec: Option<(&vk::SpecializationInfo, bool)>) -> Result<vk::Pipeline> {
         use crate::shaders;
         let d = &gpu.device;
-        let depth_only = program == Program::MeshSun;
+        let depth_only = matches!(program,Program::MeshSun|Program::CrowdCast);
         let triangles = matches!(program, Program::Mesh | Program::MeshEarly | Program::MeshSun);
         let coarse = gpu.coarse_shading && matches!(program, Program::Voxels | Program::MeshReceiver);
         let voxel_vert = if coarse { shaders::BODY_VERT_COARSE } else { shaders::BODY_VERT };
@@ -245,6 +246,8 @@ impl BodyRenderer {
             Program::MeshEarly => (shaders::MESH_VERT, shaders::MESH_EARLY_FRAG),
             Program::MeshReceiver if queries => (voxel_vert, shaders::BODY_QUERY_FRAG),
             Program::Mesh | Program::MeshSun => (shaders::MESH_VERT, shaders::MESH_FRAG),
+            Program::CrowdCast => (shaders::CROWD_CAST, shaders::CROWD_FRAG),
+            Program::CrowdReceive => (shaders::CROWD_VERT, shaders::CROWD_RECEIVE),
             Program::Crowd => (shaders::CROWD_VERT, shaders::CROWD_FRAG),
             Program::Distant => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_FRAG),
             Program::Footprint => (shaders::CROWD_GROUND_VERT, shaders::CROWD_GROUND_FRAG),
@@ -267,7 +270,7 @@ impl BodyRenderer {
             let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             if triangles {
                 vertex_input = vertex_input.vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
-            } else if program == Program::Crowd {
+            } else if matches!(program,Program::Crowd | Program::CrowdReceive | Program::CrowdCast) {
                 vertex_input = vertex_input.vertex_binding_descriptions(&crowd_binding).vertex_attribute_descriptions(&crowd_attributes);
             }
             let topology = if matches!(program, Program::Distant | Program::Footprint) {
@@ -277,7 +280,7 @@ impl BodyRenderer {
             let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(if program == Program::Crowd { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
+                .cull_mode(if matches!(program, Program::Crowd | Program::CrowdReceive) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let multisample =
@@ -888,6 +891,10 @@ impl BodyRenderer {
                 .store_op(if keep_depth { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
+            if let Some(crowd) = self.crowd.as_ref().filter(|c| c.visible(parity) && self.sun_up[parity]) {
+                crowd.cast(d,cb,self.layout,parity);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 1, &[self.set], &[]);
+            }
             let mesh = self.meshes.as_ref().filter(|_| self.has_meshes(parity));
             if let Some(draw) = mesh {
                 draw.cast(d, cb, self.layout, parity, self.sun_up[parity]);

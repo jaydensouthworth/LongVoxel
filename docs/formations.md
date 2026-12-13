@@ -205,6 +205,16 @@ resolutions use the same instance, pose, lighting and shadow data.
 `Model::triangle_count` reports the fine count, `base_triangles` the
 original count. `Frame::geometry_triangles` counts the actual draws.
 
+Installing a refined model adds a 1536² D32 depth image (9 MiB).
+In sunlight a depth-only pass draws visible refined instances into a
+9 m square about a point 2.25 m ahead of the camera. The close surface
+tests the same live poses against this image, with a filter corrected
+for the receiver's slope. Shadows fade near the edges. This covers a
+cast shadow on the character or another nearby refined character.
+Off-camera casters can be missing. Ground silhouettes still use the
+directional atlas. Without a fine model the image and these two
+pipelines are never created.
+
 The viewer logs detailed, distant and culled counts. Submitted counts
 include units occluded by geometry. Frustum rejection never suspends a
 unit's simulation. Sun visibility is sampled from the voxel tree and
