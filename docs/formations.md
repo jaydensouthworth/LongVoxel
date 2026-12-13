@@ -249,10 +249,11 @@ single variant can change the finish along with the colour. Unspecified
 indices use the scene's materials. The first paint entry adds 4 KiB to
 a model. Additional entries share that allocation.
 
-Painted instances also sample sky visibility through the world in 16
-directions twice along their height. This lets a roof shade the character
-even with the sun behind the building. Both detail levels use the same
-two samples. They estimate diffuse shelter over 18 m. They do not account
+Painted instances sample sky visibility through the world at two heights.
+This lets a roof shade the character even with the sun behind the building.
+Detailed meshes use 16 directions per height. Atlas instances use four,
+sharing a workgroup between four neighbours in the draw list. Both detail
+levels estimate diffuse shelter over 18 m. They do not account
 for the actor's own parts or a neighbour blocking the sky. Installing
 any painted model reserves four extra bytes per instance per frame.
 

@@ -562,10 +562,16 @@ impl BodyRenderer {
                 );
                 let mut start = 0;
                 while start < samples {
-                    let count = (samples - start).min(65535);
-                    let params = m.params(range.first + start);
+                    // The view path tests sunlight in its vertex stage.
+                    // Share one workgroup among four distant sky probes.
+                    let distant = start >= range.detail;
+                    let per_group = if distant { 4 } else { 1 };
+                    let limit = if distant { samples } else { range.detail };
+                    let count = (limit - start).min(65535 * per_group);
+                    let mut params = m.params(range.first + start);
+                    params[6] = if distant { count } else { 0 };
                     d.cmd_push_constants(cb, self.layout, STAGES, 16, bytemuck::bytes_of(&params));
-                    d.cmd_dispatch(cb, count, 1, 1);
+                    d.cmd_dispatch(cb, count.div_ceil(per_group), 1, 1);
                     start += count;
                 }
             }
