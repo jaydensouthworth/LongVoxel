@@ -629,6 +629,33 @@ impl Collector<'_> {
         self.eye
     }
 
+    /// Conservative view test for a procedural group before expanding
+    /// its members. Include movement and pose margins in the supplied
+    /// radius. This query does not spend the pose budget or count a draw.
+    #[inline]
+    pub fn sphere_visible(&self, center: DVec3, radius: f32) -> bool {
+        debug_assert!(radius.is_finite() && radius >= 0.);
+        self.in_view((center - self.eye).as_vec3a(), radius).is_some()
+    }
+
+    /// Does an instance at this depth qualify for individual geometry?
+    /// Visibility and the remaining pose budget are checked on submission.
+    /// Useful when reconstructing attachments or an expensive body plan.
+    #[inline]
+    pub fn needs_pose(&self, model: usize, at: DVec3, scale: f32) -> bool {
+        let m = &self.models[model];
+        let center = (at - self.eye).as_vec3a() + Vec3A::Y * (m.center_y * scale);
+        self.detailed(m, self.forward.dot(center), scale)
+    }
+
+    #[inline]
+    fn in_view(&self, center: Vec3A, radius: f32) -> Option<f32> {
+        let z = self.forward.dot(center);
+        let screen = Vec2::new(self.right.dot(center), self.up.dot(center)).abs();
+        let limit = self.tan * z + self.margin * radius;
+        (z >= -radius && !screen.cmpgt(limit).any()).then_some(z)
+    }
+
     /// Apparent size of a vertical metre facing the camera at this depth.
     /// Points at or behind the eye have no finite projection.
     pub fn pixels_per_metre(&self, at: DVec3) -> f32 {
@@ -757,16 +784,13 @@ impl Collector<'_> {
         );
         let delta = (unit.at - self.eye).as_vec3a();
         let center = delta + Vec3A::Y * (m.center_y * scale);
-        let z = self.forward.dot(center);
-        let screen = Vec2::new(self.right.dot(center), self.up.dot(center)).abs();
         let radius = (m.fine.as_ref().map_or(m.radius, |l| l.radius)
             + if posed { m.pose_margin } else { 0. })
             * scale;
-        let limit = self.tan * z + self.margin * radius;
-        if z < -radius || screen.cmpgt(limit).any() {
+        let Some(z) = self.in_view(center, radius) else {
             self.frame.culled += 1;
             return None;
-        }
+        };
         let phase = if unit.phase.is_sign_negative() {
             unit.phase.rem_euclid(1.).abs()
         } else {
@@ -876,6 +900,14 @@ mod tests {
         for _ in 0..2 {
             let mut out = frame.begin(&models, camera, [1920, 1080])?;
             assert_eq!(out.eye(), camera.pos);
+            assert!(out.sphere_visible(camera.pos, 1.));
+            assert!(!out.sphere_visible(make(-2.).at, 1.));
+            assert!(out.sphere_visible(make(6.).at, 0.));
+            let edge = make(16.).at + DVec3::Y * 10.;
+            assert!(!out.sphere_visible(edge, 0.));
+            assert!(out.sphere_visible(edge, 2.));
+            assert!(out.needs_pose(0, make(1.).at, 1.));
+            assert!(!out.needs_pose(0, make(101.).at, 1.));
             let size = out.pixels_per_metre(make(1.).at);
             assert!(size > 980. && size < 990.);
             assert_eq!(out.pixels_per_metre(make(2.).at), size * 0.5);
