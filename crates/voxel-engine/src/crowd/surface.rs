@@ -150,6 +150,65 @@ pub(super) fn extract(
     Ok(())
 }
 
+// Estimate the surface direction across up to two cells about the
+// vertex. Store only its two tangent components. The original face
+// supplies the third component's sign. Codes zero and zero give a flat
+// quad exactly. This doesn't round the actual voxel silhouette.
+pub(super) fn sculpt(piece: Part<'_>, vertices: &mut [Vertex], amount: f32) {
+    let [w, h, d] = piece.dims.map(|x| x as i32);
+    let weights = [0.31, 1., 1., 0.31];
+    for v in vertices {
+        let p = (Vec3::from(v.position) / piece.voxel_size_m)
+            .round()
+            .as_ivec3();
+        let mut gradient = Vec3::ZERO;
+        for k in -2..=1 {
+            let z = p.z + k;
+            if z < 0 || z >= d {
+                continue;
+            }
+            for j in -2..=1 {
+                let y = p.y + j;
+                if y < 0 || y >= h {
+                    continue;
+                }
+                let weight = weights[(k + 2) as usize] * weights[(j + 2) as usize];
+                for i in -2..=1 {
+                    let x = p.x + i;
+                    if x < 0 || x >= w {
+                        continue;
+                    }
+                    if piece.cells[(x + (y + z * h) * w) as usize] != 0 {
+                        let delta = Vec3::new(i as f32 + 0.5, j as f32 + 0.5, k as f32 + 0.5);
+                        gradient -= delta * (weight * weights[(i + 2) as usize]);
+                    }
+                }
+            }
+        }
+        let a = ((v.face >> 9) & 3) as usize;
+        let mut n = Vec3::ZERO;
+        n[a] = if v.face & 256 != 0 { 1. } else { -1. };
+        if gradient.dot(n) <= 0.01 {
+            continue;
+        }
+        let blended = n.lerp(gradient.normalize(), amount).normalize();
+        let component =
+            |k: usize| ((8. * blended[(a + k) % 3]).round() as i32).clamp(-7, 7) as u32 & 15;
+        v.face |= component(1usize) << 24 | component(2usize) << 28;
+    }
+}
+
+pub(super) fn normal(face: u32) -> Vec3 {
+    let a = ((face >> 9) & 3) as usize;
+    let mut n = Vec3::ZERO;
+    let u = ((face << 4) as i32 >> 28) as f32 * 0.125;
+    let v = (face as i32 >> 28) as f32 * 0.125;
+    n[(a + 1) % 3] = u;
+    n[(a + 2) % 3] = v;
+    n[a] = (1. - u * u - v * v).max(0.).sqrt() * if face & 256 != 0 { 1. } else { -1. };
+    n
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

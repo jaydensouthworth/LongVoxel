@@ -65,6 +65,7 @@ struct Quad {
 
 fn image(
     model: &Model,
+    normals: &[Vec3],
     phase: usize,
     view: Basis,
     quads: &mut Vec<Quad>,
@@ -74,8 +75,8 @@ fn image(
     let mut low = Vec2::splat(f32::INFINITY);
     let mut high = -low;
     quads.clear();
-    for f in model.vertices.chunks_exact(4) {
-        let j = model.joints[frame + (f[0].face >> 16) as usize];
+    for (f, &shading) in model.vertices.chunks_exact(4).zip(normals) {
+        let j = model.joints[frame + ((f[0].face >> 16) & 255) as usize];
         let q = Quat::from_array(j.rotation);
         let at = Vec3::from_array([
             j.translation[0],
@@ -102,7 +103,7 @@ fn image(
             origin: p,
             u,
             v,
-            surface: (f[0].face & 255) | oct(normal) << 8,
+            surface: (f[0].face & 255) | oct(q * shading) << 8,
         });
     }
     let span = high - low;
@@ -150,12 +151,33 @@ fn image(
 }
 
 pub(super) fn bake(model: &Model) -> Result<Vec<u32>> {
+    // The average direction belongs to the paint. Winding and
+    // visibility above always use the actual plane of the rectangle.
+    let normals = model
+        .vertices
+        .chunks_exact(4)
+        .map(|f| {
+            let avg = f
+                .iter()
+                .map(|v| super::surface::normal(v.face))
+                .sum::<Vec3>();
+            avg.try_normalize()
+                .unwrap_or_else(|| super::surface::normal(f[0].face))
+        })
+        .collect::<Vec<_>>();
     let mut views = vec![0u32; words(model.phases)];
     views.par_chunks_mut(WORDS).enumerate().try_for_each_init(
         Vec::new,
         |quads, (index, out)| {
             let view = Basis::new(index % AZIMUTHS, (index / AZIMUTHS) % ELEVATIONS);
-            image(model, index / (AZIMUTHS * ELEVATIONS), view, quads, out)
+            image(
+                model,
+                &normals,
+                index / (AZIMUTHS * ELEVATIONS),
+                view,
+                quads,
+                out,
+            )
         },
     )?;
     Ok(views)

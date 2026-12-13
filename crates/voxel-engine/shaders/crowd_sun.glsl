@@ -4,7 +4,10 @@
 // share a 2 x 8 x 2 lattice of sunlight samples among all moving parts.
 bool vertexSun(vec3 center) {
     float z = dot(center,pc.forward.xyz);
-    return cp.extent.y * pc.params.w > z * pc.params.x * 144.;
+    // A sculpted character can have tens of thousands of vertices.
+    // Keep exact samples for close-ups and share the lattice earlier.
+    float limit = hasPaint() ? 440. : 144.;
+    return cp.extent.y * pc.params.w > z * pc.params.x * limit;
 }
 
 vec3 sunExtent() {

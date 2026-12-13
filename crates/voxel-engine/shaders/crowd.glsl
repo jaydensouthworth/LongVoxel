@@ -6,13 +6,16 @@ layout(push_constant) uniform CrowdPass {
     vec2 origin;
     float centerY;
     float radius;
-    uint parts;
+    uint parts; // bit 31 enables model-local paints and overhead cover
     uint first; // first unit for compute, first live part for drawing
     vec2 extent; // horizontal radius and vertical half extent
     uint phases;
     float sightHeight;
     vec4 sight; // eye-relative actor anchor, radius in metres
 } cp;
+
+bool hasPaint() { return (cp.parts & 0x80000000u) != 0u; }
+uint partCount() { return cp.parts & 0xffffu; }
 
 struct Unit {
     vec3 position;

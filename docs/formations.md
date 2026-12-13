@@ -223,6 +223,31 @@ fills. The returned boolean says whether it ran. Keep the actor's phase
 close to its motion for fallback poses and projected ground shadows.
 Inspect `Frame::posed_parts()` to size the pool.
 
+### Soft surfaces, palette colours and cover
+
+`Model::bake_sculpted(parts, poses, phases, rounding)` takes one
+strength per piece. Zero keeps the face normals. One uses a gradient
+of the occupied voxels at each mesh vertex. The two tangent components
+fit in the spare byte of the existing vertex. The atlas records the
+resulting normals at bake time. The outline, surface position, material
+boundaries and depth still come from the exposed voxel faces.
+
+Use `model.set_paint(index, Paint { albedo, roughness, f0, wrap })?` for
+a material local to this model. Use linear RGB. All channels and finish
+coefficients range from zero to one. `wrap` softens the diffuse light at
+the terminator. Index zero is reserved for air. Palette and uniform swaps
+run before the lookup, so multiple variants can share a finish or a
+single variant can change the finish along with the colour. Unspecified
+indices use the scene's materials. The first paint entry adds 4 KiB to
+a model. Additional entries share that allocation.
+
+Painted instances also sample sky visibility through the world in 16
+directions twice along their height. This lets a roof shade the character
+even with the sun behind the building. Both detail levels use the same
+two samples. They estimate diffuse shelter over 18 m. They do not account
+for the actor's own parts or a neighbour blocking the sky. Installing
+any painted model reserves four extra bytes per instance per frame.
+
 ## Ground and cover
 
 `voxel --view --scene switchback` uses the same rigs in the Alpine

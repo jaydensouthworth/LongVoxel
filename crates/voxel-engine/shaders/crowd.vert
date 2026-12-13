@@ -9,13 +9,13 @@ layout(location=0) in vec3 position;
 layout(location=1) in uint face;
 
 layout(location=0) out vec3 relative;
-layout(location=1) flat out vec3 normal;
+layout(location=1) out vec3 normal;
 layout(location=2) flat out uint material;
 layout(location=3) flat out uint style;
 layout(location=4) out float occlusion;
 layout(location=5) flat out float coverage;
 layout(location=6) out float visibility;
-layout(std430, set=1,binding=3) readonly buffer Lighting {uint sunlight[];};
+#include "crowd_cover.glsl"
 layout(std430, set=1,binding=4) readonly buffer LivePoses {mat3x4 live[];};
 
 float layer(uint bits, vec2 at) {
@@ -25,7 +25,7 @@ float layer(uint bits, vec2 at) {
 }
 
 float unitSun(vec3 center) {
-    if (pc.sun.y<=0. || dot(normal,pc.sun.xyz)<=0.) return 0.;
+    if (pc.sun.y<=0. || (!hasPaint() && dot(normal,pc.sun.xyz)<=0.)) return 0.;
     if (vertexSun(center)) return sunVisibility(relative);
     vec3 t = clamp((relative-center)/sunExtent() * 0.5 + 0.5,0.,1.);
     float y = t.y*7.;
@@ -58,22 +58,31 @@ float sightCoverage(vec3 root) {
 
 void main() {
     Unit u = units[gl_InstanceIndex];
-    uint part = face>>16u;
+    uint part = (face>>16u)&255u;
     vec3 n = vec3(0), at;
-    n[(face>>9u)&3u] = (face&256u) != 0u ? 1. : -1.;
+    uint axis = (face>>9u)&3u;
+    n[axis] = (face&256u) != 0u ? 1. : -1.;
+    if ((face>>24u)!=0u) {
+        // Tangent components in eighths, in cyclic axis order.
+        vec2 uv = vec2(bitfieldExtract(int(face),24,4),bitfieldExtract(int(face),28,4)) * 0.125;
+        n[axis] *= sqrt(max(0., 1. - dot(uv,uv)));
+        n[(axis+1u)%3u] = uv.x;
+        n[(axis+2u)%3u] = uv.y;
+    }
     if ((u.motion & 0x80000000u) != 0u) {
         mat3x4 pose = live[cp.first + (u.motion & 0xffffffu) + part];
         mat3 axes = mat3(pose);
         at = axes * position + vec3(pose[0].w, pose[1].w, pose[2].w);
-        // Faces are axis-aligned in part space. Each normal follows
-        // exactly one column, even with independent limb lengths.
-        n = axes * n;
+        // Inverse transpose for scaled orthogonal axes. A hidden
+        // piece has a zero transform, including its normal.
+        vec3 lens = vec3(dot(axes[0],axes[0]),dot(axes[1],axes[1]),dot(axes[2],axes[2]));
+        n = axes * (n / max(lens,vec3(1.e-10)));
         n *= inversesqrt(max(dot(n,n), 1e-15));
     } else {
         float t = fract(uintBitsToFloat(u.motion))*64.;
         uint a = uint(t), b = (a+1u)&63u;
-        PartPose p = poses[a*cp.parts + part];
-        PartPose q = poses[b*cp.parts + part];
+        PartPose p = poses[a*partCount() + part];
+        PartPose q = poses[b*partCount() + part];
         vec4 end = dot(p.rotation,q.rotation) < 0. ? -q.rotation : q.rotation;
         vec4 rotation = normalize(mix(p.rotation,end,fract(t)));
         at = rotate(rotation,position) + mix(p.translation.xyz,q.translation.xyz,fract(t));
@@ -88,6 +97,7 @@ void main() {
     float fade = 1. - smoothstep(projected/128.,projected/38.,depth);
     occlusion = float((face>>11u)&31u)*(0.72/31.)*fade;
     visibility = unitSun(u.position+vec3(0.,cp.centerY,0.));
+    sky = skyAt((relative.y-u.position.y-cp.centerY) / cp.extent.y);
     gl_Position = projectPoint(relative);
     material = face&255u;
     style = u.style;

@@ -9,13 +9,33 @@
 layout(local_size_x=32) in;
 layout(std430,set=1,binding=3) writeonly buffer Lighting {uint sunlight[];};
 shared uint lit[32];
+shared uint visibleSky[32];
 
 void main() {
     uint index = cp.first + gl_WorkGroupID.x;
     vec3 center = units[index].position + vec3(0.,cp.centerY,0.);
+    uint id = gl_LocalInvocationIndex;
+    // A pair of upward hemispheres bounds the skylight on a moving
+    // model under a lintel. The samples stay fixed in world directions
+    // as the actor or camera turns and need no per-frame history.
+    if (hasPaint()) {
+        float angle = float(id & 15u) * 2.39996323;
+        float y = sqrt((float(id & 15u)+0.5)/16.);
+        float radius = sqrt(max(0.,1.-y*y));
+        vec3 dir = vec3(radius*cos(angle),y,radius*sin(angle));
+        vec3 point = pc.pos.xyz + center;
+        point.y += (id<16u ? -0.7 : 0.7)*cp.extent.y;
+        float visible = traceOcc(0u,pc.misc.y,point/VOXEL_M,dir,0.15,0.25,288.,1.,false);
+        visibleSky[id] = uint(visible > 0.5)<<id;
+        barrier();
+        if (id==0u) {
+            uint mask = 0;
+            for (int i=0;i<32;i++) mask |= visibleSky[i];
+            sunlight[sunlight.length()/2 + index] = mask;
+        }
+    }
     if (pc.sun.y<=0. || vertexSun(center)) return;
 
-    uint id = gl_LocalInvocationIndex;
     vec3 uvw = vec3(id&1u, float(id>>2u)/7., (id>>1u)&1u);
     float v = sunVisibility(center + (uvw*2.-1.)*sunExtent());
     lit[id] = uint(v)<<id;

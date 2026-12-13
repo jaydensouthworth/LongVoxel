@@ -388,3 +388,109 @@ fn live_pose_offsets_and_scales_are_independent_on_both_frames() -> Result<()> {
     }
     Ok(())
 }
+
+/// A palette may name colours entirely outside the scene's materials.
+/// The roof and bare ground below are ordinary edits to the same terrain.
+#[test]
+#[ignore = "requires Vulkan"]
+fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels() -> Result<()> {
+    use voxel_engine::crowd::{Paint, Part, Pose, SAMPLES};
+    use voxel_engine::edit::Shape;
+    let mut gpu = Gpu::new(false)?;
+    let site = DVec3::new(496., 8., 512.);
+    let scene = scene(site)?;
+    let covered = site + 32. * DVec3::Z;
+    let origin = (covered * 16.).as_i64vec3();
+    scene.voxels()?.edit(|layer| {
+        layer.fill(
+            Shape::Box {
+                lo: (origin + glam::I64Vec3::new(-96, 40, -96)).to_array(),
+                hi: (origin + glam::I64Vec3::new(95, 43, 95)).to_array(),
+            },
+            1,
+        )
+    });
+    let pose = Pose {
+        translation: Vec3::new(-0.25, 0.5, -0.25),
+        rotation: glam::Quat::IDENTITY,
+    };
+    let mut model = Model::bake_sculpted(
+        &[Part {
+            dims: [8, 16, 8],
+            cells: &[223; 1024],
+            voxel_size_m: 1. / 16.,
+        }],
+        &[pose; SAMPLES],
+        1,
+        &[0.6],
+    )?;
+    let blue = model.add_palette(&[[223, 224]])?;
+    for (id, albedo) in [
+        (223, Vec3::new(0.65, 0.08, 0.05)),
+        (224, Vec3::new(0.07, 0.09, 0.73)),
+    ] {
+        model.set_paint(
+            id,
+            Paint {
+                albedo,
+                roughness: 0.8,
+                f0: 0.03,
+                wrap: 0.05,
+            },
+        )?;
+    }
+    let models = [model];
+    let mut r = HeadlessRenderer::new(&mut gpu, SMALL[0], SMALL[1])?;
+    let terrain = world(&scene, &mut gpu, &mut r)?;
+    let mut sky = scene.env();
+    // Keep direct light off the sampled face in both cases.
+    sky.sun_dir = Vec3::new(-1., 1., 0.).normalize();
+    r.inner.set_environment(sky);
+    r.set_crowd(&mut gpu, &models, 7)?;
+    for range in [4., 31.] {
+        let mut samples = Vec::new();
+        for (name, at, palette) in [
+            ("red", site, 0),
+            ("azure", site, blue),
+            ("shelter", covered, blue),
+        ] {
+            let camera = Camera {
+                pos: at + DVec3::new(range, 1., 0.),
+                yaw: std::f32::consts::PI,
+                pitch: 0.,
+                fov_y: 38f32.to_radians(),
+            };
+            let mut f = Frame::default();
+            f.begin(&models, camera, SMALL)?.push_with_palette(
+                0,
+                Instance {
+                    at,
+                    facing: Vec2::X,
+                    phase: 0.,
+                    uniform: [0; 2],
+                    selected: false,
+                },
+                Vec2::ZERO,
+                palette,
+            );
+            assert_eq!(f.counts().geometry, usize::from(range < 10.));
+            let pixels = draw(&mut r, &gpu, camera, Some(&f), name)?;
+            let mut rgb = [0u32; 3];
+            for y in 202..205 {
+                for x in 319..322 {
+                    for i in 0..3 {
+                        rgb[i] += u32::from(pixels[(y * 641 + x) * 4 + i]);
+                    }
+                }
+            }
+            samples.push(rgb.map(|v| v / 9));
+        }
+        eprintln!("paint at {range}m: {samples:?}");
+        assert!(samples[0][0] > 2 * samples[0][2]);
+        assert!(samples[1][2] > 2 * samples[1][0]);
+        assert!(samples[1][2] > samples[2][2] + 24);
+    }
+    r.destroy(&mut gpu);
+    terrain.destroy(&mut gpu);
+    Ok(())
+}

@@ -87,6 +87,7 @@ struct Resident {
     center_y: f32,
     radius: f32,
     parts: u32,
+    painted: bool,
     phases: u32,
     extent: [f32; 2],
     ranges: [Range; 2],
@@ -97,7 +98,7 @@ impl Resident {
         [
             self.center_y.to_bits(),
             self.radius.to_bits(),
-            self.parts,
+            self.parts | (u32::from(self.painted) << 31),
             first,
             self.extent[0].to_bits(),
             self.extent[1].to_bits(),
@@ -180,6 +181,7 @@ impl Resident {
             center_y: source.center_y(),
             radius: source.radius(),
             parts: source.part_count() as u32,
+            painted: source.painted,
             phases: source.view_phases() as u32,
             extent: [source.half_size().x, source.half_size().y],
             ranges: Default::default(),
@@ -227,7 +229,7 @@ impl CrowdDraw {
         )?;
         let sun = match gpu.create_buffer(
             "crowd-sun",
-            (2 * capacity * 4) as u64,
+            (2 * capacity * if sources.iter().any(|m| m.painted) { 8 } else { 4 }) as u64,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         ) {
@@ -538,7 +540,12 @@ impl BodyRenderer {
         unsafe {
             for m in &draw.models {
                 let range = m.ranges[parity];
-                if range.detail == 0 {
+                let samples = if m.painted {
+                    range.detail + range.distant
+                } else {
+                    range.detail
+                };
+                if samples == 0 {
                     continue;
                 }
                 if !any {
@@ -554,8 +561,8 @@ impl BodyRenderer {
                     &[],
                 );
                 let mut start = 0;
-                while start < range.detail {
-                    let count = (range.detail - start).min(65535);
+                while start < samples {
+                    let count = (samples - start).min(65535);
                     let params = m.params(range.first + start);
                     d.cmd_push_constants(cb, self.layout, STAGES, 16, bytemuck::bytes_of(&params));
                     d.cmd_dispatch(cb, count, 1, 1);
@@ -563,7 +570,7 @@ impl BodyRenderer {
                 }
             }
             if any {
-                let barrier = [vk::BufferMemoryBarrier2::default()
+                let barrier = vk::BufferMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
                     .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
                     .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_SHADER)
@@ -572,10 +579,19 @@ impl BodyRenderer {
                     .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                     .buffer(draw.sun.raw)
                     .offset((parity * draw.capacity * 4) as u64)
-                    .size((draw.capacity * 4) as u64)];
+                    .size((draw.capacity * 4) as u64);
+                // Same frame slot in both streams. Other parity may
+                // still be reading its sunlight and sky samples.
+                let mut barriers = [barrier; 2];
+                let count = if draw.sun.size > (draw.capacity * 8) as u64 {
+                    barriers[1].offset += draw.sun.size / 2;
+                    2
+                } else {
+                    1
+                };
                 d.cmd_pipeline_barrier2(
                     cb,
-                    &vk::DependencyInfo::default().buffer_memory_barriers(&barrier),
+                    &vk::DependencyInfo::default().buffer_memory_barriers(&barriers[..count]),
                 );
             }
         }

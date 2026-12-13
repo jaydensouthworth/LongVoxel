@@ -13,6 +13,7 @@ layout(location=3) flat out vec4 floorPlane;
 layout(location=3) flat out uint style;
 layout(location=4) flat out vec2 heading;
 layout(location=5) flat out vec3 eye;
+#include "crowd_cover.glsl"
 #endif
 
 void main() {
@@ -49,6 +50,8 @@ void main() {
     // the caster. Sampling along its height softens a partial obstruction.
     // Test on the caster, not on the floor behind it.
     relative -= toward * (dot(normal,relative-u.position) / incidence);
+#else
+    sky = skyAt((relative.y-center.y) / cp.extent.y);
 #endif
     visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY,0));
     gl_Position = projectPoint(relative);

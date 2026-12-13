@@ -83,9 +83,45 @@ struct Joint {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct Vertex {
     position: [f32; 3],
-    // material (8), axis * 2 + positive (3), corner occlusion (5), part
+    // material (8), face (3), occlusion (5), part (8), normal offset (8)
     face: u32,
 }
+
+/// Model-local paint. Overrides the world material at the final index
+/// after both palette and uniform substitution, including on far views.
+/// Channels and diffuse wrap are linear and dimensionless.
+#[derive(Clone, Copy, Debug)]
+pub struct Paint {
+    pub albedo: Vec3,
+    pub roughness: f32,
+    pub f0: f32,
+    /// Wrap diffuse light past the geometric terminator on soft surfaces.
+    pub wrap: f32,
+}
+
+impl Paint {
+    fn words(self) -> Result<[u32; 4]> {
+        ensure!(
+            self.albedo.is_finite()
+                && self.albedo.min_element() >= 0.
+                && self.albedo.max_element() <= 1.
+                && [self.roughness, self.f0, self.wrap]
+                    .iter()
+                    .all(|x| (0. ..=1.).contains(x)),
+            "invalid crowd paint"
+        );
+        let channel = |x: f32| (x * 1023.).round() as u32;
+        let [r, g, b] = self.albedo.to_array().map(f32::to_bits);
+        Ok([
+            r,
+            g,
+            b,
+            1 << 31 | channel(self.roughness) | channel(self.f0) << 10 | channel(self.wrap) << 20,
+        ])
+    }
+}
+
+const PAINT_WORDS: usize = 256 * 4;
 
 /// A rigid, dense piece of a crowd model. Cells are x-fastest material
 /// indices, with zero for air. Its pose places the low corner in metres.
@@ -104,6 +140,7 @@ pub struct Model {
     joints: Vec<Joint>,
     atlas: Vec<u32>,
     phases: usize,
+    pub(crate) painted: bool,
     live_parts: usize,
     pose_margin: f32,
     center_y: f32,
@@ -124,6 +161,7 @@ impl Model {
             }),
             poses,
             atlas::PHASES,
+            &[],
         )
     }
 
@@ -142,13 +180,30 @@ impl Model {
         poses: &[Pose],
         phases: usize,
     ) -> Result<Self> {
-        Self::build(parts.iter().copied(), poses, phases)
+        Self::build(parts.iter().copied(), poses, phases, &[])
+    }
+
+    /// Bake per-vertex shading directions from the local occupancy
+    /// gradient. Supply one strength per part from zero (flat faces)
+    /// to one (full rounding). Occupancy, depth and joints are unchanged.
+    pub fn bake_sculpted(
+        parts: &[Part<'_>],
+        poses: &[Pose],
+        phases: usize,
+        rounding: &[f32],
+    ) -> Result<Self> {
+        ensure!(
+            rounding.len() == parts.len() && rounding.iter().all(|x| (0. ..=1.).contains(x)),
+            "invalid per-part rounding"
+        );
+        Self::build(parts.iter().copied(), poses, phases, rounding)
     }
 
     fn build<'a>(
         parts: impl ExactSizeIterator<Item = Part<'a>>,
         poses: &[Pose],
         phases: usize,
+        rounding: &[f32],
     ) -> Result<Self> {
         ensure!(
             phases.is_power_of_two() && phases <= atlas::PHASES,
@@ -180,6 +235,9 @@ impl Model {
             let start = vertices.len();
             surface::extract(part as u32, piece, &mut vertices, &mut indices)?;
             ensure!(vertices.len() > start, "empty part {part} in crowd model");
+            if !rounding.is_empty() && rounding[part] > 0. {
+                surface::sculpt(piece, &mut vertices[start..], rounding[part]);
+            }
             for p in poses[part..].iter().step_by(count) {
                 for v in &vertices[start..] {
                     let point = p.rotation * Vec3::from(v.position) + p.translation;
@@ -210,6 +268,7 @@ impl Model {
             radius,
             height,
             width: 2. * radius_xz_sq.sqrt(),
+            painted: false,
             live_parts: 0,
             pose_margin: 0.,
             atlas: Vec::new(),
@@ -257,8 +316,25 @@ impl Model {
         Ok(())
     }
 
+    /// Supply local colour and light response without spending a world
+    /// material index. A painted model also samples overhead cover at
+    /// both detail levels. Existing palette numbers are stable in either order.
+    pub fn set_paint(&mut self, id: u8, paint: Paint) -> Result<()> {
+        ensure!(id != 0, "index zero is air");
+        let words = paint.words()?;
+        let base = atlas::words(self.phases);
+        if !self.painted {
+            self.atlas.splice(base..base, [0; PAINT_WORDS]);
+            self.painted = true;
+        }
+        let offset = base + 4 * id as usize;
+        self.atlas[offset..offset + 4].copy_from_slice(&words);
+        Ok(())
+    }
+
     fn palettes(&self) -> u16 {
-        ((self.atlas.len() - atlas::words(self.phases)) / 64) as u16
+        let start = atlas::words(self.phases) + usize::from(self.painted) * PAINT_WORDS;
+        ((self.atlas.len() - start) / 64) as u16
     }
 
     pub(crate) fn buffers(&self) -> [&[u8]; 4] {
@@ -674,6 +750,71 @@ mod tests {
             .begin(&[], camera, [1600, 900])?
             .keep_in_view(at, f32::NAN, 0.75);
         assert_eq!(frame.sight, [0.; 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn rounding_and_paint_preserve_occupancy_and_variant_indices() -> Result<()> {
+        let part = Part {
+            dims: [5, 4, 3],
+            cells: &[8; 60],
+            voxel_size_m: 1. / 48.,
+        };
+        let poses = [Pose {
+            rotation: Quat::IDENTITY,
+            translation: Vec3::ZERO,
+        }; SAMPLES];
+        let make = |strength: &[f32]| Model::bake_sculpted(&[part], &poses, 1, strength);
+        for bad in [&[][..], &[0., 0.], &[-0.2], &[f32::NAN], &[1.5]] {
+            assert!(make(bad).is_err());
+        }
+        let flat = Model::bake_parts_with_phases(&[part], &poses, 1)?;
+        assert_eq!(flat.buffers(), make(&[0.])?.buffers());
+        let mut soft = make(&[0.75])?;
+        assert_eq!(flat.indices, soft.indices);
+        assert_eq!(flat.half_size(), soft.half_size());
+        for (a, b) in flat.vertices.iter().zip(&soft.vertices) {
+            assert_eq!(a.position, b.position);
+            assert_eq!(a.face, b.face & 0xff_ffff);
+            assert_ne!(b.face >> 24, 0);
+        }
+        let paint = Paint {
+            albedo: Vec3::new(0.4, 0.18, 0.04),
+            roughness: 0.8,
+            f0: 0.032,
+            wrap: 0.25,
+        };
+        assert!(soft.set_paint(0, paint).is_err());
+        assert!(soft
+            .set_paint(
+                8,
+                Paint {
+                    f0: f32::NAN,
+                    ..paint
+                }
+            )
+            .is_err());
+        assert!(soft
+            .set_paint(
+                8,
+                Paint {
+                    albedo: -Vec3::Y,
+                    ..paint
+                }
+            )
+            .is_err());
+        let size = soft.bytes();
+        assert_eq!(soft.add_palette(&[[8, 199]])?, 1);
+        soft.set_paint(199, paint)?;
+        assert_eq!(soft.add_palette(&[[8, 177]])?, 2);
+        soft.set_paint(177, paint)?;
+        assert_eq!(soft.bytes(), size + 4096 + 512);
+        let mut first = make(&[0.75])?;
+        first.set_paint(199, paint)?;
+        first.set_paint(177, paint)?;
+        first.add_palette(&[[8, 199]])?;
+        first.add_palette(&[[8, 177]])?;
+        assert_eq!(soft.atlas, first.atlas);
         Ok(())
     }
 
