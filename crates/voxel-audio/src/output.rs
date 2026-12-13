@@ -7,7 +7,7 @@ use std::{
         mpsc, Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "linux")]
@@ -18,7 +18,7 @@ mod backend;
 mod backend {
     pub struct Sink;
     impl Sink {
-        pub fn open() -> anyhow::Result<Self> {
+        pub fn open(_retry: bool) -> anyhow::Result<Self> {
             anyhow::bail!("native audio output is available on Linux")
         }
         pub fn drain(&self) -> anyhow::Result<()> {
@@ -216,6 +216,17 @@ impl Drop for Player {
     }
 }
 
+fn wait_for_retry<T>(
+    receiver: &mpsc::Receiver<T>,
+    deadline: Instant,
+) -> Result<T, mpsc::RecvTimeoutError> {
+    let wait = deadline.saturating_duration_since(Instant::now());
+    if wait.is_zero() {
+        return Err(mpsc::RecvTimeoutError::Timeout);
+    }
+    receiver.recv_timeout(wait)
+}
+
 fn run(
     receiver: mpsc::Receiver<Command>,
     listener: Arc<Mutex<Listener>>,
@@ -227,21 +238,23 @@ fn run(
     let mut paused = false;
     let mut loaded: Option<Arc<[Source]>> = None;
     let mut block = [[0.; 2]; 480];
-    let mut failed_output = false;
+    let mut retry_at = None;
     let mut completion: Option<mpsc::Sender<Result<()>>> = None;
     let mut commands = 0;
     loop {
         // Limit the work before the next block even if many actors
         // trigger sounds while the worker is draining the queue.
-        let state = if active && commands >= 512 && !failed_output {
+        let state = if active && commands >= 512 && retry_at.is_none() {
             None
         } else if !active {
             match receiver.recv() {
                 Ok(s) => Some(s),
                 Err(_) => return,
             }
-        } else if failed_output {
-            match receiver.recv_timeout(Duration::from_secs(2)) {
+        } else if let Some(deadline) = retry_at {
+            // Scene updates and constant one-shots must not continually
+            // postpone a lost device's next opportunity to reconnect.
+            match wait_for_retry(&receiver, deadline) {
                 Ok(s) => Some(s),
                 Err(mpsc::RecvTimeoutError::Timeout) => None,
                 Err(_) => return,
@@ -276,7 +289,7 @@ fn run(
         if let Some(Command::Scene(state)) = state {
             completion = state.completion;
             if completion.is_some() {
-                failed_output = false;
+                retry_at = None;
             }
             if loaded
                 .as_ref()
@@ -317,7 +330,7 @@ fn run(
         }
         let result = (|| -> Result<()> {
             if sink.is_none() {
-                sink = Some(backend::Sink::open()?);
+                sink = Some(backend::Sink::open(retry_at.is_some())?);
             }
             let pose = *listener.lock().unwrap();
             mixer.render(pose, &mut block);
@@ -334,7 +347,7 @@ fn run(
             Ok(())
         })();
         match result {
-            Ok(()) => failed_output = false,
+            Ok(()) => retry_at = None,
             Err(e) => {
                 if let Some(done) = completion.take() {
                     // Audition reports device failures immediately. Never replay
@@ -344,10 +357,10 @@ fn run(
                     sink = None;
                     continue;
                 }
-                if !failed_output {
+                if retry_at.is_none() {
                     log::warn!("audio output: {e:#}");
                 }
-                failed_output = true;
+                retry_at = Some(Instant::now() + Duration::from_secs(2));
                 sink = None;
             }
         }
@@ -358,6 +371,26 @@ fn run(
 mod tests {
     use super::Audition;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn continuous_traffic_cannot_starve_a_device_retry() {
+        use std::sync::mpsc;
+        let (tx, rx) = mpsc::channel();
+        tx.send(1).unwrap();
+        assert_eq!(
+            super::wait_for_retry(&rx, Instant::now()),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert_eq!(
+            super::wait_for_retry(&rx, Instant::now() + Duration::from_secs(1)),
+            Ok(1)
+        );
+        drop(tx);
+        assert_eq!(
+            super::wait_for_retry(&rx, Instant::now() + Duration::from_secs(1)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
 
     #[test]
     fn preview_decode_failure_is_observable_and_a_stop_cancels_delivery() -> anyhow::Result<()> {

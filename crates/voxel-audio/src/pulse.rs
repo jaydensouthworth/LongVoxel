@@ -2,7 +2,7 @@
 use anyhow::{ensure, Context, Result};
 use libloading::Library;
 use std::{
-    ffi::{c_char, c_int, c_void},
+    ffi::{c_char, c_int, c_void, CStr, CString},
     ptr::{self, NonNull},
 };
 #[repr(C)]
@@ -41,8 +41,71 @@ pub(super) struct Sink {
     // The stream and function pointers remain valid until Drop closes it.
     _library: Library,
 }
+
+// libpulse-simple connects with default flags. After an output failure
+// each new attempt can fork the entire scene to start a missing daemon,
+// write-protecting gigabytes of pages on the rendering thread as well.
+// Let the first connection use the desktop's normal autostart policy.
+// On recovery, resolve a running server with autospawn disabled and give
+// simple playback that explicit address. This also honours remote servers,
+// user configuration and changes to the default server.
+//
+// SAFETY: library is the live libpulse-simple handle (and thus retains
+// libpulse). Signatures and constants follow pulse/{mainloop,context,def}.h.
+unsafe fn running_server(library: &Library) -> Result<CString> {
+    type Handle = *mut c_void;
+    type New = unsafe extern "C" fn() -> Handle;
+    type Api = unsafe extern "C" fn(Handle) -> Handle;
+    type Iterate = unsafe extern "C" fn(Handle, c_int, *mut c_int) -> c_int;
+    type Create = unsafe extern "C" fn(Handle, *const c_char) -> Handle;
+    type Connect = unsafe extern "C" fn(Handle, *const c_char, u32, Handle) -> c_int;
+    type State = unsafe extern "C" fn(Handle) -> c_int;
+    type Server = unsafe extern "C" fn(Handle) -> *const c_char;
+    const NO_AUTOSPAWN: u32 = 1;
+    const READY: c_int = 4;
+    unsafe {
+        let new = library.get::<New>(b"pa_mainloop_new\0")?;
+        let api = library.get::<Api>(b"pa_mainloop_get_api\0")?;
+        let iter = library.get::<Iterate>(b"pa_mainloop_iterate\0")?;
+        let free = library.get::<Free>(b"pa_mainloop_free\0")?;
+        let create = library.get::<Create>(b"pa_context_new\0")?;
+        let connect = library.get::<Connect>(b"pa_context_connect\0")?;
+        let state = library.get::<State>(b"pa_context_get_state\0")?;
+        let server = library.get::<Server>(b"pa_context_get_server\0")?;
+        let disconnect = library.get::<Free>(b"pa_context_disconnect\0")?;
+        let release = library.get::<Free>(b"pa_context_unref\0")?;
+
+        let pump = new();
+        ensure!(!pump.is_null(), "creating PulseAudio main loop");
+        let context = create(api(pump), c"LongVoxel".as_ptr());
+        let mut address = None;
+        if !context.is_null() {
+            if connect(context, ptr::null(), NO_AUTOSPAWN, ptr::null_mut()) >= 0 {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                while matches!(state(context), 1..=3) && std::time::Instant::now() < deadline {
+                    match iter(pump, 0, ptr::null_mut()) {
+                        -1 => break,
+                        0 => std::thread::sleep(std::time::Duration::from_millis(2)),
+                        _ => (),
+                    }
+                }
+                if state(context) == READY {
+                    let name = server(context);
+                    if !name.is_null() {
+                        address = Some(CStr::from_ptr(name).to_owned());
+                    }
+                }
+                disconnect(context);
+            }
+            release(context);
+        }
+        free(pump);
+        address.context("no running PulseAudio server")
+    }
+}
+
 impl Sink {
-    pub fn open() -> Result<Self> {
+    pub fn open(retry: bool) -> Result<Self> {
         // The ABI here corresponds to pulse/simple.h, pulse/sample.h and pulse/def.h.
         unsafe {
             let library = Library::new("libpulse-simple.so.0")
@@ -72,8 +135,9 @@ impl Sink {
                 fragsize: u32::MAX,
             };
             let mut error = 0;
+            let server = retry.then(|| running_server(&library)).transpose()?;
             let raw = open(
-                ptr::null(),
+                server.as_ref().map_or(ptr::null(), |s| s.as_ptr()),
                 c"LongVoxel".as_ptr(),
                 PLAYBACK,
                 ptr::null(),
