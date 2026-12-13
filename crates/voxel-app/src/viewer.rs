@@ -1978,13 +1978,16 @@ impl App {
                 use std::sync::atomic::Ordering::Relaxed;
                 let st = self.live.as_ref().unwrap().streamer().stats();
                 log::info!(
-                    "  lod stream: {} refined, {} coarsened, {} pending, {:.1} MB queued, nodes {:.1}M / mats {:.0} MB in use{}",
+                    "  lod stream: {} refined, {} coarsened, {} pending, {:.1} MB queued, nodes {:.1}M / mats {:.0} MB high water, {:.1}M / {:.0} MB live ({:.0} MB occupied){}",
                     st.refined.load(Relaxed),
                     st.coarsened.load(Relaxed),
                     st.pending.load(Relaxed),
                     st.queued_bytes.load(Relaxed) as f64 / 1e6,
                     st.nodes_top.load(Relaxed) as f64 / 1e6,
                     st.mats_top.load(Relaxed) as f64 / 1e6,
+                    st.nodes_used.load(Relaxed) as f64 / 1e6,
+                    st.mats_used.load(Relaxed) as f64 / 1e6,
+                    st.mats_occupied.load(Relaxed) as f64 / 1e6,
                     if st.out_of_space.load(Relaxed) > 0 { " (OUT OF SPACE)" } else { "" },
                 );
             }

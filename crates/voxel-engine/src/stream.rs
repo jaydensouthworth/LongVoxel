@@ -949,6 +949,8 @@ pub struct StreamStats {
     /// (As of the last batch taken in or window moved.)
     pub nodes_used: AtomicUsize,
     pub mats_used: AtomicUsize,
+    /// Bytes inside material allocation units held by one or more leaves.
+    pub mats_occupied: AtomicUsize,
     pub out_of_space: AtomicU64,
     pub passes: AtomicU64,
     /// How far behind the tree is where it is worst: the largest sampled
@@ -3688,6 +3690,7 @@ impl Worker {
         st.mats_top.store(self.mat_alloc.top(), Ordering::Relaxed);
         st.nodes_used.store(self.node_alloc.used, Ordering::Relaxed);
         st.mats_used.store(self.mat_alloc.bytes, Ordering::Relaxed);
+        st.mats_occupied.store(self.mat_alloc.units.used * MAT_UNIT, Ordering::Relaxed);
     }
 
     /// Find blocks whose LOD decision changed since the last plan.
