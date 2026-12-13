@@ -30,6 +30,7 @@ fn room() -> Result<Scene> {
                 "ceramic":(id:2,look:Hard(albedo:(1.0,0.12,0.01))),
                 "pool":(id:3,look:Clear(scatter:(0.,0.,0.),absorb:(8.,8.,8.),f0:0.95)),
                 "black":(id:4,look:Hard(albedo:(0.,0.,0.))),
+                "pane":(id:5,look:Clear(scatter:(0.,0.,0.),absorb:(0.,0.,0.),f0:0.05),matter:Solid()),
             },
             "layer":{"base":(is:Generator(kind:"core:flat",with:(top_m:-10000.,surface:"plaster")))},
         },
@@ -343,5 +344,269 @@ fn stationary_palette_changes_reach_every_pixel_in_one_quarter_rate_cycle() -> R
             "{panels:?}"
         );
     }
+    Ok(())
+}
+
+// A lamp in front of the camera is seen through the glass. A second,
+// behind the camera, can only be seen in its reflection.
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn upright_glass_preserves_sight_lines_and_reflects_the_room() -> Result<()> {
+    let mut scene = room()?;
+    scene.apply(emission("4.0")?)?;
+    fill(&scene, [-0.5, 2.75, -1.], [-0.25, 3.5, 1.], 2)?;
+    let mut gpu = Gpu::new(false)?;
+    let mut r = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    let mut env = scene.env();
+    env.sun_intensity = 0.;
+    env.haze = 0.;
+    r.inner.set_environment(env);
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    let mut shots = Vec::new();
+    for (tag, quarter, material) in [
+        ("without", false, 0),
+        ("glass", false, 5),
+        ("quarter", true, 5),
+        ("screen", false, 4),
+    ] {
+        fill(&scene, [3., 2.5, -2.], [3.125, 6., 2.], material)?;
+        let world = upload(&scene, &mut gpu, &mut r)?;
+        let mut view = setup(1.);
+        view.checkerboard = quarter;
+        view.quarter = quarter;
+        for _ in 0..80 {
+            r.render(&gpu, &view)?;
+        }
+        let rgba = r.read_pixels(&gpu)?;
+        if let Some(dir) = std::env::var_os("LV_EMISSION_IMAGES") {
+            std::fs::create_dir_all(&dir)?;
+            save_png(
+                &Path::new(&dir).join(format!("pane-{tag}.png")),
+                WIDTH,
+                HEIGHT,
+                &rgba,
+            )?;
+        }
+        // Lower edge of the far panel projects to row 94. A ray bent
+        // once as for deep water would miss this panel at row 90.
+        let direct = mean(&rgba, 192, 90, 1);
+        let reflected = mean(&rgba, 192, 114, 3);
+        eprintln!("{tag} through {direct:?} reflected {reflected:?}");
+        shots.push((direct, reflected));
+        world.destroy(&mut gpu);
+    }
+    r.destroy(&mut gpu);
+    assert!(shots[0].0[0] > shots[3].0[0] + 80.);
+    for &(direct, reflected) in &shots[1..3] {
+        assert!(direct[0] > shots[0].0[0] - 25. && direct[0] > direct[2] + 35.);
+        assert!(reflected[0] > shots[0].1[0] + 28. && reflected[0] > reflected[2] + 30.);
+    }
+    Ok(())
+}
+
+#[test]
+fn dielectric_finish_edits_use_the_material_upload_without_changing_voxel_data() -> Result<()> {
+    use voxel_scene::{
+        kinds::{Finish, Look},
+        Cost,
+    };
+    let mut scene = room()?;
+    let initial = scene.material_definition("plaster")?;
+    let mut value = initial.clone();
+    let key = scene.cache_key("near", 0.001);
+    let before = scene.materials().gpu_bytes().to_owned();
+    assert!(!scene.materials().has_finishes());
+    for (roughness, f0) in [(-0.01, 0.), (1.05, 0.), (f32::NAN, 0.), (1., 1.2)] {
+        value.finish = Some(Finish { roughness, f0 });
+        assert!(scene.material_change("plaster", &value).is_err());
+    }
+    value.finish = Some(Finish {
+        roughness: 0.4,
+        f0: 0.05,
+    });
+    let mut pane = scene.material_definition("pane")?;
+    assert!(matches!(pane.look, Look::Clear { .. }));
+    pane.finish = value.finish;
+    assert!(scene.material_change("pane", &pane).is_err());
+    let (set, cost) = scene.material_change("plaster", &value)?;
+    assert_eq!(cost, Cost::Reupload);
+    scene.drain();
+    let undo = scene.apply(set)?;
+    assert_eq!(scene.material_definition("plaster")?, value);
+    assert_eq!(scene.drain(), vec![Cost::Reupload]);
+    assert_eq!(scene.cache_key("near", 0.001), key);
+    assert!(scene.materials().has_finishes());
+    assert_ne!(scene.materials().gpu_bytes(), before);
+    let (clear, _) = scene.material_change("plaster", &initial)?;
+    let redo = scene.apply(clear)?;
+    assert_eq!(scene.materials().gpu_bytes(), before);
+    scene.apply(redo)?;
+    scene.apply(undo)?;
+    assert_eq!(scene.material_definition("plaster")?, initial);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn opaque_finish_receives_coloured_daylight_without_lamps_or_emitters() -> Result<()> {
+    use voxel_scene::kinds::Finish;
+    let mut scene = room()?;
+    // Roof light above a red panel. The sun is behind the side receiver,
+    // so it can only get red light from the panel by a diffuse bounce.
+    fill(&scene, [8., 1., -3.], [9., 7., 2.5], 2)?;
+    fill(&scene, [4., 7., -3.], [8., 8., 2.5], 0)?;
+    let mut clay = scene.material_definition("ceramic")?;
+    clay.finish = Some(Finish {
+        roughness: 0.87,
+        f0: 0.018,
+    });
+    let (glaze, _) = scene.material_change("ceramic", &clay)?;
+    scene.apply(glaze)?;
+    let mut gpu = Gpu::new(false)?;
+    let mut r = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    let mut env = scene.env();
+    env.sun_intensity = 1.5;
+    env.sun_dir = glam::Vec3::new(-0.55, 0.91, 0.13).normalize();
+    env.haze = 0.;
+    r.inner.set_environment(env);
+    let world = upload(&scene, &mut gpu, &mut r)?;
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    let uncoated = capture(&gpu, &mut r, "plain", 1.)?[2];
+
+    let mut finish = scene.material_definition("plaster")?;
+    finish.finish = Some(Finish {
+        roughness: 0.81,
+        f0: 0.027,
+    });
+    let (change, _) = scene.material_change("plaster", &finish)?;
+    let undo = scene.apply(change)?;
+    assert!(!scene.materials().has_emission());
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    let [panel, reflection, finished] = capture(&gpu, &mut r, "indirect", 1.)?;
+    scene.apply(undo)?;
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    let reverted = capture(&gpu, &mut r, "reverted", 1.)?[2];
+    // Same diffuse finish, but hide the panel behind a black shutter.
+    let (set, _) = scene.material_change("plaster", &finish)?;
+    scene.apply(set)?;
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    fill(&scene, [7.875, 1., -3.], [8., 7., 2.5], 4)?;
+    refresh(&scene, &mut gpu, &world)?;
+    r.inner.note_changed_box([638, 16, 464], [639, 111, 551]);
+    let [closed, _, shaded] = capture(&gpu, &mut r, "screened", 1.)?;
+    world.destroy(&mut gpu);
+    r.destroy(&mut gpu);
+    // One voxel on the panel covers just over one pixel. The block
+    // normal inherited from the flat source points up. Using it for
+    // either probe sends sunlight into the wall instead of out of it.
+    assert!(panel[0] > 180. && reflection[0] > 170. && closed[0] < 10.);
+    assert!(finished[0] - shaded[0] > 8., "{finished:?}, {shaded:?}");
+    assert!(finished[0] - finished[2] > shaded[0] - shaded[2] + 7.);
+    for i in 0..3 {
+        assert!((uncoated[i] - reverted[i]).abs() < 5.);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn a_local_bank_only_scatters_on_segments_that_cross_it() -> Result<()> {
+    use voxel_engine::atmosphere::MistBank;
+
+    let scene = room()?;
+    let mut gpu = Gpu::new(false)?;
+    let mut r = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    let world = upload(&scene, &mut gpu, &mut r)?;
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    let mut env = scene.env();
+    env.sun_intensity = 1.2;
+    let mut read = |tag: &str, center: Option<DVec3>| -> Result<[[f64; 3]; 3]> {
+        env.mist = center.map(|center| MistBank {
+            center,
+            radii: glam::Vec3::new(0.53, 0.221, 0.42),
+            extinction: 2.2,
+        });
+        r.inner.set_environment(env);
+        capture(&gpu, &mut r, tag, 1.)
+    };
+    let before = read("empty", None)?;
+    // At x=34 the direct ray is 3.5 m high, the returning leg of
+    // the reflected ray 2.75 m. Keep both clear of the other bank.
+    let bank = read("bank", Some(DVec3::new(34., 3.5, 32.)))?;
+    let low = read("low", Some(DVec3::new(34., 2.75, 32.)))?;
+    let past = read("beyond", Some(DVec3::new(43., 5.75, 32.)))?;
+    let again = read("cleared", None)?;
+    world.destroy(&mut gpu);
+    r.destroy(&mut gpu);
+    let delta = |a: [f64; 3], b: [f64; 3]| {
+        a.into_iter()
+            .zip(b)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f64::max)
+    };
+    // The ray to the panel passes through the bank, while its
+    // reflection and the white side wall miss it on both legs.
+    assert!(delta(before[0], bank[0]) > 24., "{before:?}, {bank:?}");
+    assert!(delta(before[1], low[1]) > 24., "{before:?}, {low:?}");
+    for i in 0..3 {
+        if i != 1 {
+            assert!(delta(before[i], low[i]) < 4.);
+        }
+        if i != 0 {
+            assert!(delta(before[i], bank[i]) < 4.);
+        }
+        assert!(delta(before[i], past[i]) < 4.);
+        assert!(delta(before[i], again[i]) < 4.);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn a_lamp_colours_a_nearby_wall_outside_its_direct_radius_and_can_leave() -> Result<()> {
+    use voxel_engine::local_light::PointLight;
+    use voxel_scene::kinds::Finish;
+    let mut scene = room()?;
+    fill(&scene, [8., 1., -3.], [9., 7., 2.5], 2)?;
+    let mut plaster = scene.material_definition("plaster")?;
+    plaster.finish = Some(Finish {
+        roughness: 0.84,
+        f0: 0.018,
+    });
+    let (change, _) = scene.material_change("plaster", &plaster)?;
+    scene.apply(change)?;
+    let mut gpu = Gpu::new(false)?;
+    let mut r = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    let mut env = scene.env();
+    env.sun_intensity = 0.;
+    env.haze = 0.;
+    r.inner.set_environment(env);
+    let world = upload(&scene, &mut gpu, &mut r)?;
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    // Every point of the white wall is at z >= 34.5 m. The lamp only
+    // reaches z = 34.375 m, so any light it receives came via the panel.
+    let lamp = PointLight {
+        position: [39.20, 4.3, 32.50],
+        color: [1., 1., 1.],
+        intensity: 6.,
+        radius_m: 1.875,
+    };
+    let away = PointLight {
+        position: [13., 4.3, 32.5],
+        ..lamp
+    };
+    let mut measure = |l, mark| -> Result<_> {
+        r.inner.set_local_lights(&mut gpu, &[l])?;
+        capture(&gpu, &mut r, mark, 1.)
+    };
+    let dark = measure(away, "lamp-away")?;
+    let light = measure(lamp, "lamp-here")?;
+    let after = measure(away, "lamp-gone")?;
+    world.destroy(&mut gpu);
+    r.destroy(&mut gpu);
+    assert!(light[0][0] > 150.);
+    let red = light[2][0];
+    assert!(red > dark[2][0] + 8. && red > light[2][2] * 2., "{light:?}");
+    assert!(after[2][0] < red * 0.25 + 1., "{after:?}");
     Ok(())
 }

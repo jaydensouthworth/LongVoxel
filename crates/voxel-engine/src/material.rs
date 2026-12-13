@@ -30,6 +30,8 @@ pub const MAT_TRANSPARENT: u32 = 1 << 2;
 pub const MAT_SWAY: u32 = 1 << 3;
 /// A hard edge across the plane and a continuous lighting normal along it.
 pub const MAT_PLANAR: u32 = 1 << 4;
+/// Gather short-range diffuse reflection and shade an opaque dielectric surface.
+pub const MAT_FINISH: u32 = 1 << 5;
 /// Upper byte of the GPU flags stores the strength of a clear
 /// surface's moving ripples. Keep the 48-byte material table stride.
 const WAVE_SHIFT: u32 = 24;
@@ -64,6 +66,8 @@ pub struct Material {
     pub hard_faces: bool,
     /// Use a block's horizontal surface normal on its vertical faces.
     pub planar: bool,
+    /// Enable the near-field light transport and dielectric highlight.
+    pub finish: bool,
     pub transparent: bool,
     /// Motion of a wind-driven water surface in [0, 1]. Zero keeps
     /// the still reflection and is the default for every material.
@@ -85,6 +89,7 @@ impl Material {
             foliage: false,
             hard_faces: false,
             planar: false,
+            finish: false,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -103,12 +108,23 @@ impl Material {
             foliage: true,
             hard_faces: false,
             planar: false,
+            finish: false,
             transparent: false,
             waves: 0.0,
             sways: false,
             absorb: [0.0; 3],
             f0: 0.04,
         }
+    }
+
+    /// An opaque surface with perceptual roughness and a normal-incidence
+    /// reflectance. Both values are in 0..=1. Also enables a short-range
+    /// diffuse bounce from other surfaces on this receiver.
+    pub const fn finished(mut self, roughness: f32, f0: f32) -> Self {
+        self.finish = true;
+        self.roughness = roughness;
+        self.f0 = f0;
+        self
     }
 
     /// The same material, moving in the wind (see [`MAT_SWAY`]).
@@ -130,6 +146,7 @@ impl Material {
             foliage: false,
             hard_faces: false,
             planar: false,
+            finish: false,
             transparent: true,
             waves: 0.0,
             sways: false,
@@ -141,6 +158,8 @@ impl Material {
     /// A solid cut on a plane, e.g. a wall at an angle to the voxel
     /// grid. Supply the outward normal in sample_block. The vertical
     /// sides share its light while the top and underside stay sharp.
+    /// With a finish, inclined cuts (e.g. a roof) can also share light
+    /// on the upward steps that face out along the supplied normal.
     pub const fn planar(albedo: [f32; 3], variation: f32, macro_variation: f32) -> Self {
         Self { planar: true, ..Self::hard(albedo, variation, macro_variation) }
     }
@@ -156,6 +175,7 @@ impl Material {
             foliage: false,
             hard_faces: true,
             planar: false,
+            finish: false,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -196,6 +216,13 @@ impl MaterialRegistry {
     pub fn try_set(&mut self, id: u8, name: &str, m: Material) -> Result<()> {
         ensure!(id != 0, "material id 0 is reserved");
         ensure!(!name.is_empty(), "empty material name");
+        if m.finish {
+            ensure!(!m.transparent && !m.foliage, "material {name:?} needs an opaque surface for a finish");
+            ensure!(
+                (0.0..=1.0).contains(&m.f0) && (0.0..=1.0).contains(&m.roughness),
+                "material {name:?} reflectance and roughness must be in 0..1"
+            );
+        }
         ensure!(m.emission.is_finite() && m.emission >= 0., "material {name:?} emission must be finite and nonnegative");
         ensure!((0.0..=1.0).contains(&m.waves) && (m.transparent || m.waves == 0.0),
             "material {name:?} waves require a clear surface and a strength in 0..1");
@@ -216,6 +243,7 @@ impl MaterialRegistry {
             flags: if m.foliage { MAT_FOLIAGE } else { 0 }
                 | if m.hard_faces { MAT_HARD_FACES } else { 0 }
                 | if m.planar { MAT_PLANAR } else { 0 }
+                | if m.finish { MAT_FINISH } else { 0 }
                 | if m.transparent { MAT_TRANSPARENT } else { 0 }
                 | if m.sways { MAT_SWAY } else { 0 }
                 | (((m.waves * 255.0).round() as u32) << WAVE_SHIFT),
@@ -283,6 +311,10 @@ impl MaterialRegistry {
         self.mats
             .get(id as usize)
             .is_some_and(|m| m.flags & MAT_SWAY != 0)
+    }
+
+    pub fn has_finishes(&self) -> bool {
+        self.mats.iter().any(|material| material.flags & MAT_FINISH != 0)
     }
 
     pub fn has_emission(&self) -> bool {

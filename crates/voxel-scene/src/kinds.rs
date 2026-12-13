@@ -132,6 +132,17 @@ impl Part for Placed {
     const NAME: &'static str = "Placed";
 }
 
+/// Opt-in response of an opaque surface at close range. The renderer
+/// gathers short-range diffuse reflection on these receivers.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    /// Perceptual roughness from polished (0) to matte (1).
+    pub roughness: f32,
+    /// Fraction of light reflected at normal incidence.
+    pub f0: f32,
+}
+
 /// A material: the byte a voxel of it is, and how it looks.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +152,8 @@ pub struct MaterialDef {
     #[serde(default)]
     pub id: u8,
     pub look: Look,
+    #[serde(default, deserialize_with = "said", serialize_with = "as_said", skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Finish>,
     /// Emitted linear radiance in units of the material's albedo.
     #[serde(default)]
     pub emission: f32,
@@ -283,6 +296,10 @@ impl MaterialDef {
             Look::Hard { albedo, vary, drift } => Material::hard(albedo, vary, drift),
             Look::Clear { scatter, absorb, f0, waves } => Material { waves, ..Material::clear(scatter, absorb, f0) },
         };
+        let base = match self.finish {
+            Some(finish) => base.finished(finish.roughness, finish.f0),
+            None => base,
+        };
         // (... and every field is named here, so that a new one is asked
         // of this kind by the compiler)
         Material {
@@ -294,6 +311,7 @@ impl MaterialDef {
             foliage: base.foliage,
             hard_faces: base.hard_faces || base.transparent && matches!(self.matter, Some(Matter::Solid { .. })),
             planar: base.planar,
+            finish: base.finish,
             transparent: base.transparent,
             waves: base.waves,
             sways: self.sways,
@@ -403,12 +421,23 @@ impl Part for Sun {
     }
 }
 
+/// Localised mist. Centre and radii in world metres. Extinction at
+/// the centre in inverse metres. A zero density disables the bank.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Mist {
+    pub center_m: [f64; 3],
+    pub radii_m: [f32; 3],
+    pub extinction: f32,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Air {
     /// Haze at 800 m, 1/m.
     pub haze: f32,
     pub haze_height_m: f32,
+    pub mist: Option<Mist>,
     /// High cloud cover in [0, 1]. A backdrop replaces the sky.
     pub cirrus: f32,
     /// World XZ coordinates of this scene's origin in the weather field.
@@ -426,7 +455,7 @@ pub struct Air {
 impl Default for Air {
     fn default() -> Self {
         Self {
-            haze: 1.1e-5, haze_height_m: 1400.0, backdrop: None,
+            haze: 1.1e-5, haze_height_m: 1400.0, mist: None, backdrop: None,
             cirrus: 0., cirrus_offset_m: [0.; 2],
             ground_albedo: Environment::default().ground_albedo.to_array(),
             ambient: [0.12, 0.14, 0.19], stars: 0., star_seed: 0,
@@ -450,6 +479,11 @@ pub fn environment(sun: &Sun, air: &Air, view: &View) -> Environment {
         sun_intensity: sun.intensity,
         haze: air.haze,
         haze_height: air.haze_height_m,
+        mist: air.mist.map(|m| voxel_engine::atmosphere::MistBank {
+            center: m.center_m.into(),
+            radii: m.radii_m.into(),
+            extinction: m.extinction,
+        }),
         cirrus: air.cirrus.clamp(0., 1.),
         cirrus_offset_m: air.cirrus_offset_m,
         ground_albedo: air.ground_albedo.map(|v| v.clamp(0., 1.)).into(),
@@ -720,7 +754,7 @@ pub(crate) fn register(reg: &mut Registry) {
         reg.def_kind_mut(name).expect("registered with the engine's own").cost = Cost::World;
     }
     let material = reg.def_kind_mut(MaterialDef::NAME).expect("registered with the engine's own");
-    material.field_cost = &[("matter", Cost::Sim), ("emission", Cost::Reupload)];
+    material.field_cost = &[("matter", Cost::Sim), ("emission", Cost::Reupload), ("finish", Cost::Reupload)];
     // There is one sun in the sky and one air, and a session starts in
     // one place. The clouds are worked out for where the sun stands.
     let sun = reg.part_kind_mut(Sun::NAME).expect("registered with the engine's own");
@@ -773,7 +807,7 @@ mod tests {
         // (the two that have no default: a layer and a material say what they are)
         let layer = LayerDef { is: LayerIs::Generator { kind: "core:flat".into(), with: crate::file::raw("(top_m: 1.0)").unwrap() } };
         assert_eq!(Fields::of(&layer).unwrap().to::<LayerDef>().unwrap(), layer);
-        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02, waves: 0. }, sways: false, emission: 0., matter: None };
+        let water = MaterialDef { id: 4, finish: None, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02, waves: 0. }, sways: false, emission: 0., matter: None };
         assert_eq!(Fields::of(&water).unwrap().to::<MaterialDef>().unwrap(), water);
         // (what it is to a body is written bare, and left out is not said)
         assert!(Fields::of(&water).unwrap().get("matter").is_none());

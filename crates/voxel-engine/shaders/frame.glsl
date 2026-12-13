@@ -55,13 +55,17 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 rippleK;    // ... and x, y, z = what to add to the still hashes
     uvec4 chopK;      // ... and to the moving hashes
     vec4 phase;       // x = blade tremble (turns), y,z = swash at the corner (radians), w = ticks since gradual sun change plus one, or zero
-    uvec4 localLights; // BVH node count, cache generation, emissive materials present, bodies within lamp reach
+    uvec4 localLights; // BVH node count, cache generation, indirect terms (1 emission, 2 diffuse bounce), bodies within lamp reach
     uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
     vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
     vec4 backdrop;    // xyz = clear colour, w = star brightness or -1 for atmosphere
     vec4 refined[2];  // recently refined near-tree bounds, in drawing voxels
     uvec4 blockerAges[64]; // 32x32 horizontal sectors, packed bytes
+    vec4 mist[2];     // eye from bank centre (m), extinction, then reciprocal radii
 } pc;
+
+const uint MAT_FINISH = 32u;
+bool hasEmission() { return (pc.localLights.z & 1u) != 0u; }
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }
 
@@ -212,16 +216,18 @@ float restFrames() {
     return floor(pc.light2.z * (mode == 4 ? 130.0 : mode == 3 ? 66.0 : mode == 2 ? 34.0 : 18.0) + 0.5);
 }
 
-// Sub-pixel jitter (Halton 2,3) used by the temporal accumulation.
+// Sub-pixel jitter used by the temporal accumulation.
 vec2 frameJitter() {
     // a pixel is traced every 2^mode frames: advance the phase at that
     // rate so each pixel still sees all eight offsets
     uint fi = (uint(pc.misc.x) >> uint(traceMode())) & 7u;
-    const vec2 HALTON[8] = vec2[8](
-        vec2(0.500, 0.333), vec2(0.250, 0.667), vec2(0.750, 0.111),
-        vec2(0.125, 0.444), vec2(0.625, 0.778), vec2(0.375, 0.222),
-        vec2(0.875, 0.556), vec2(0.0625, 0.889));
-    return (HALTON[fi] - 0.5) * 0.7;
+    // Equal area strata along both axes. Keep opposite samples paired
+    // so the average ray of a complete cycle passes through the pixel
+    // centre. A small reconstruction fringe covers near-horizontal trim.
+    const ivec2 samples[8] = ivec2[8](
+        ivec2(-7,1), ivec2(7,-1), ivec2(-1,-7), ivec2(1,7),
+        ivec2(-5,-5), ivec2(5,5), ivec2(-3,3), ivec2(3,-3));
+    return vec2(samples[fi]) * (1.26 / 16.);
 }
 
 // View ray through a pixel, including this frame's jitter.
@@ -366,6 +372,22 @@ const uint GBUF_WET = 14u;
 const uint GBUF_RUNS = 16u;
 const uint GBUF_SHEET = 32u;
 const uint GBUF_DIM = 63u << 6;
+
+// A thin upright solid can use the bits reserved for sheets. Its
+// horizontal normal is an unoriented bearing, one half turn in 8 bits.
+// A horizontal top, liquid or moving sheet never has this encoding.
+uint packPane(vec3 n) {
+    uint b = uint(round((atan(n.z, n.x) + 3.14159265) * (256. / 3.14159265))) & 255u;
+    return 2u | ((b & 3u) << 2) | ((b >> 2) << 6);
+}
+bool hasPane(uint word) {
+    return (word & (2u | GBUF_SHEET | (1u << 30))) == 2u && ((word >> 12) & 1023u) != 0u;
+}
+vec3 paneNormal(uint word, vec3 dir) {
+    float a = float(((word >> 2) & 3u) | ((word >> 4) & 252u)) * (3.14159265 / 256.);
+    vec3 n = vec3(cos(a), 0., sin(a));
+    return dot(n, dir) > 0. ? -n : n;
+}
 
 uint packClear(float clearT, float lenVox, uint mat, bool top) {
     if (clearT < 0.0) return 0u;

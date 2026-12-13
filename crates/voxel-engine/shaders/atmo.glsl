@@ -143,6 +143,38 @@ vec3 highCloud(vec3 sky, vec3 d, float mu) {
     return mix(sky, max(sky * 0.9, ice), opacity);
 }
 
+// Integral of the quartic density between -1 and 1.
+float bankMass(float u) {
+    return u * (1. - u*u * (2./3. - 0.2*u*u));
+}
+
+// Clip against both ends of the sight line before integrating. A mirror
+// starts another segment at the pane. Neither a change of tree nor a
+// shifted camera origin should move the bank or reset its density.
+vec3 throughMist(vec3 col, vec3 offset, vec3 d, float len) {
+    if (pc.mist[0].w <= 0.) return col;
+    vec3 p = (pc.mist[0].xyz + offset) * pc.mist[1].xyz;
+    vec3 v = d * pc.mist[1].xyz;
+    float unit = inversesqrt(max(dot(v, v), 1.e-24));
+    v *= unit;
+    float t = -dot(v, p);
+    vec3 closest = p + v * t;
+    float depth = 1. - dot(closest, closest);
+    if (depth <= 0.) return col;
+    float halfLength = sqrt(depth) * unit;
+    float mid = t * unit;
+    if (mid <= -halfLength || mid >= len + halfLength) return col;
+    float a = max(-1., -mid / halfLength);
+    float b = min(1., (len - mid) / halfLength);
+    float mass = (bankMass(b) - bankMass(a)) * depth * depth * halfLength;
+    float scatter = 1. - exp(-max(0., mass * pc.mist[0].w));
+    float forward = max(dot(d, pc.sun.xyz), 0.);
+    // Diffuse light plus a broad forward lobe. Keep the air visible
+    // against shadow, below the value of a directly sunlit surface.
+    vec3 air = pc.ambSide.rgb * 0.86 + pc.sunColor.rgb * (0.09 + 0.32 * pow(forward, 6.));
+    return mix(col, air, scatter);
+}
+
 // Radiance of the open sky in direction d (times pi, the engine's unit).
 vec3 skyRadiance(vec3 d) {
     if (pc.backdrop.w >= 0.0) return spaceSky(d);
@@ -173,7 +205,7 @@ vec3 skyRadiance(vec3 d) {
 
 // Fade a surface colour (radiance * pi) seen at distance `len` meters
 // along direction d: extinction plus in-scattering over the actual path.
-vec3 aerialPerspective(vec3 col, vec3 d, float len) {
+vec3 ambientPath(vec3 col, vec3 d, float len) {
     if (pc.backdrop.w >= 0.0) return col;
     vec3 ray = BETA_R * pathDensity(pc.atmo.x, d.y, H_R, len);
     float mist = pathDensity(pc.atmo.z, d.y, pc.atmo.y, len);
@@ -181,6 +213,10 @@ vec3 aerialPerspective(vec3 col, vec3 d, float len) {
     vec3 tau = ray + vec3(mist);
     vec3 trans = exp(-tau);
     return col * trans + src * (1.0 - trans) * PI;
+}
+
+vec3 aerialPerspective(vec3 col, vec3 d, float len) {
+    return throughMist(ambientPath(col, d, len), vec3(0), d, len);
 }
 
 // Sky irradiance on a surface with normal n (precomputed lobes).

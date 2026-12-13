@@ -123,27 +123,33 @@ void main() {
         pix = tracedPixel(uvec2(gAt));
     }
     uvec2 res = uvec2(pc.params.zw);
-    vec3 dir = pixelMiddleRay(pix);
+    uint word = imageLoad(gbuf, gAt).a;
+    bool pane = hasPane(word);
+    vec3 dir = pane ? pixelRay(pix) : pixelMiddleRay(pix);
     // (what is kept if the walk runs out of turns: mirror.glsl)
     uint keep = (e.ray >> 28) & 3u;
-    MaterialDef medium = materials[(imageLoad(gbuf, gAt).a >> 22) & 0xFFu];
+    MaterialDef medium = materials[(word >> 22) & 0xFFu];
     float f0 = medium.f0;
     float tS = e.tS;
 
     vec3 ro = pc.pos.xyz / VOXEL_M;
     float lodK = (2.0 * pc.params.x / pc.params.w) * (pc.misc.z <= 0.0 ? 1.0 : pc.misc.z);
     vec3 pw = ro + dir * tS;
-    vec3 nw = waterNormal(pw * VOXEL_M, dir, tS * VOXEL_M, medium.flags);
+    vec3 nw = pane ? paneNormal(word, dir)
+                   : waterNormal(pw * VOXEL_M, dir, tS * VOXEL_M, medium.flags);
     float fres = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(-dir, nw), 0.0, 1.0), 5.0);
     // (at a steep look the mirror is too faint for its image to matter:
     // the sky serves - shade.comp)
-    if (fres <= 0.04) {
+    if (!pane && fres <= 0.04) {
         imageStore(gbufMirror, ivec2(pix), uvec4(0u));
         imageStore(mirrorFar, ivec2(pix), vec4(0.0));
         return;
     }
     vec3 r = reflect(dir, nw);
-    r.y = abs(r.y);
+    // Start outside the stair steps of an oblique pane. A reflection
+    // in it can see the floor as well as the sky.
+    if (pane) pw += nw * 1.02;
+    else r.y = abs(r.y);
 
     // The ray is walked as the continuation of the eye's - from the eye's
     // image under the water, `tS` back along it - so that its footprint
@@ -202,14 +208,18 @@ void main() {
     float cs = h.cellSize;
     vec3 hp = roH + r * h.t;
     vec3 n = nodeNormal(h.normalIdx);
-    vec3 albedo = h.color * voxelShade(h.matId, h.cellPos, cs, hp.xz * (VOXEL_M * scale), tree);
+    vec3 albedo = h.color * voxelShade(h.matId, h.cellPos, cs, hp, hp.xz * (VOXEL_M * scale), tree);
 
     // Its lighting texel is the one a straight look from as far would
     // give it (trace.comp) - without a face of its own: an image in
     // rippled water shows no voxel's faces - and it asks for samples as
     // such a look would, so that a hillside seen only in the lake is lit
     // as it is when it is seen itself.
-    float s = max(cs, exp2(ceil(log2(F))));
+    // Keep the far hit cell as the lighting key. Adjacent subpixel
+    // cells can see different horizons, and several workgroups may
+    // request a sample in the same frame. Use a reproducible point on
+    // its face, shared with the primary view.
+    float s = tree == 1u ? cs : max(cs, exp2(ceil(log2(F))));
     bool volumetric = s == cs && cs >= 2.0 * F && h.foliage;
     vec3 cellMid = h.cellPos + 0.5 * cs;
     uint lvl = uint(log2(s) + 0.5);
@@ -219,13 +229,19 @@ void main() {
     uint face = localFace ? lcFace(h.normal) : 6u;
     uint flags = h.matId == 0u ? 0u : materials[h.matId].flags;
     bool hard = (flags & MAT_HARD_FACES) != 0u;
-    bool planar = planarSide(flags, h.normal, n);
+    bool finished = tree == 0u && (flags & MAT_FINISH) != 0u;
+    bool planar = planarSide(flags, h, n);
+    // Point lights and indirect radiance share a face cache with the
+    // primary ray. Sample on the same side, including when the reflected
+    // ray sees a close silhouette through glass.
+    bool perFace = localFace && s == cs && (cs >= 2.0 * F || (finished && hard));
+    if (!planar && finished && hard) n = h.normal;
     bool claimed;
     uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
     // (with no texel to be had: most of the sun, most of the sky)
     uint light = 39321u | (49151u << 16);
     if (slot != LC_NONE) {
-        uvec2 v = lcTouch(slot, hp, s, tree != 0u);
+        uvec2 v = lcTouch(slot, hp, s, tree != 0u, finished);
         uint cnt = v.y & 0xFFu;
         bool seeded = (v.y & LC_SEEDED) != 0u;
         if (claimed) {
@@ -246,7 +262,7 @@ void main() {
             }
         }
         if (cnt > 0u || seeded) light = v.x;
-        float want = volumetric ? pc.light.z : lcCoarseWant();
+        float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
         if (v.y >= LC_RELIGHT) want = 300.;
         if (float(cnt) < want) {
             float cover = max((s / F) * (s / F) * exp2(-float(traceMode())), 1.0);
@@ -259,12 +275,12 @@ void main() {
                 if (!blank) atomicAdd(reqRefine, 1u);
                 if (idx < uint(pc.light.y)) {
                     LightReq q;
-                    q.posS = vec4(volumetric ? cellMid : hp, s);
-                    q.nrmC = vec4(n, cs);
+                    q.posS = vec4(volumetric ? cellMid : (tree == 1u ? cellMid + h.normal * (0.5 * cs) : hp), s);
+                    q.nrmC = vec4(perFace && !planar && (!finished || hard) ? h.normal : n, cs);
                     q.slot = slot;
-                    q.flags = tree | (volumetric ? 4u : 0u);
+                    q.flags = tree | (perFace ? (planar ? 8u : 2u) : 0u) | (volumetric ? 4u : 0u) | (finished ? 16u : 0u);
                     q.seed = rng;
-                    q.pad = localFace ? lcReceiver(face, hard, planar, n) : 0u;
+                    q.pad = localFace ? lcReceiver(face, hard, planar, finished) : 0u;
                     reqs[idx] = q;
                 }
             }
@@ -274,13 +290,13 @@ void main() {
     if (usesLocalIrradiance()) {
         uint local = slot != LC_NONE ? LC_LOCAL(slot) : 0u;
         vec3 emission = vec3(0);
-        if (pc.localLights.z != 0u) {
+        if (hasEmission()) {
             MaterialDef mat = materials[emissionMaterial(h, roH, r, tree)];
             emission = emittedRadiance(mat.albedo, mat.emission);
         }
-        if (local != 0u || any(greaterThan(emission, vec3(0)))) {
+        if (finished || local != 0u || any(greaterThan(emission, vec3(0)))) {
             vec3 at = (tree == 0u ? hp : hp - pc.farAt.xyz) * (scale * VOXEL_M);
-            reflected.x = localPack(emission + albedo * (mirrorDaylight(reflected, at) + localUnpack(local)));
+            reflected.x = localPack(emission + albedo * (mirrorDaylight(reflected, at, finished) + localUnpack(local)));
             reflected.y = (reflected.y & ~0x3FFFu) | MIRROR_RADIANCE;
         }
     }

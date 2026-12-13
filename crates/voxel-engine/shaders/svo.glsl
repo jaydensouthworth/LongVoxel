@@ -112,17 +112,6 @@ vec3 nodeNormal(uint nodeIdx) {
     return normalize(vec3(n.x, n.z, n.y));
 }
 
-// Sources can give both sides of a cut wall the same horizontal
-// bearing. Orient it for the incoming ray. A return perpendicular to
-// that bearing (or a cap) keeps its own geometric face.
-bool planarSide(uint flags, vec3 face, inout vec3 bearing) {
-    float side = dot(face, bearing);
-    bool take = (flags & MAT_PLANAR) != 0u && abs(bearing.y) < 0.015
-                && face.y == 0. && abs(side) > 0.12;
-    if (take) bearing *= sign(side);
-    return take;
-}
-
 bool maskHas(uvec2 m, uint b) {
     uint word = b < 32u ? m.x : m.y;
     return ((word >> (b & 31u)) & 1u) != 0u;
@@ -177,6 +166,39 @@ struct Hit {
     uint pops;      // levels climbed
 #endif
 };
+
+// Sources can give both sides of a cut wall the same horizontal
+// bearing. Orient it for the incoming ray. A return perpendicular to
+// that bearing (or a cap) keeps its own geometric face.
+bool planarSide(uint flags, Hit hit, inout vec3 bearing) {
+    if ((flags & MAT_PLANAR) == 0u) return false;
+    vec3 face = hit.normal;
+    // The up-facing steps on an inclined sheet share its normal.
+    // Use only the outward side. A cap supplied with a straight-up
+    // normal must leave an adjoining vertical face alone.
+    if ((flags & MAT_FINISH) != 0u && bearing.y > 0.08 && bearing.y < 0.985)
+        return dot(face, bearing) > 0.04;
+    float side = dot(face, bearing);
+    bool take = abs(bearing.y) < 0.015
+                && face.y == 0. && abs(side) > 0.12;
+    if (take && (flags & MAT_FINISH) != 0u) {
+        // A horizontal slice is sufficient. A lintel crossing the top of
+        // a leaf should never turn the light on the jamb below it.
+        uvec2 mask = readNode(hit.normalIdx).mask;
+        uint y = (uint(int(floor(hit.cellPos.y / hit.cellSize))) & 3u) << 2;
+        uvec2 row = (mask >> y) & 0x000f000fu;
+        ivec2 dx = bitCount(row & 0x00010001u) - bitCount(row & 0x00080008u);
+        vec2 incline = vec2(dx.x + dx.y, bitCount(row.x & 15u) - bitCount(row.y >> 16));
+        vec2 across = vec2(-bearing.z, bearing.x);
+        if (abs(dot(incline, across)) > abs(dot(incline, bearing.xz)) + 0.74
+            && abs(dot(face.xz, across)) > 0.12) {
+            bearing.xz = across;
+            side = dot(face, bearing);
+        }
+    }
+    if (take) bearing *= sign(side);
+    return take;
+}
 
 // The wind mask follows the logical payload, before the alignment tail.
 uvec2 swayMask(uint base, uint meta, uint cells) {
@@ -922,6 +944,27 @@ float valueNoise2(vec2 p, uint whole) {
                mix(float(c) * k, float(d) * k, f.x), f.y);
 }
 
+// On an upright surface a tint based on the horizontal location alone
+// runs unbroken from the ground to the roof. Interpolate between two
+// horizontal slices of the same noise. The octave is a power of two in
+// voxels so a shifted drawing origin preserves both slice and phase.
+float volumeTint(vec3 point, int octave) {
+    vec3 p = point * exp2(-float(octave));
+    uint slice = uint(int(floor(p.y)) + (pc.corner[0].y >> octave));
+    uvec2 xz = uvec2(pc.corner[0].xz >> octave);
+    uint h = xz.x * 374761393u + xz.y * 668265263u + slice * 2246822519u;
+    return mix(valueNoise2(p.xz, h), valueNoise2(p.xz, h + 2246822519u),
+               smoothstep(0., 1., fract(p.y))) - 0.5;
+}
+
+float surfaceTint(vec3 hp, vec2 wp, uint tree, uint flags) {
+    if ((flags & (MAT_FINISH | MAT_PLANAR)) == (MAT_FINISH | MAT_PLANAR) && tree == 0u) {
+        return 1.46 * volumeTint(hp, 6) + 0.89 * volumeTint(hp, 4) + 0.43 * volumeTint(hp, 2);
+    }
+    return valueNoise2(wp * (1.0 / 9.0) + pc.drift[tree].xy, pc.driftK[tree].x)
+        + 0.6 * valueNoise2(wp * (1.0 / 47.0) + pc.drift[tree].zw, pc.driftK[tree].y) - 0.8;
+}
+
 // A voxel's own shade of its material: its grain, and a tint that drifts
 // over metres. `cs`: its cell's size; `wp`: where it is (metres, from
 // the corner of the tree it is in, `tree`).
@@ -932,14 +975,13 @@ float valueNoise2(vec2 p, uint whole) {
 // (Both are the world's and not the window's: the grain is hashed of
 // the world's cell - frame.glsl, worldCell - and the drift's two
 // lattices are handed the tree's corner in `drift` and `driftK`.)
-float voxelShade(uint matId, vec3 cellPos, float cs, vec2 wp, uint tree) {
+float voxelShade(uint matId, vec3 cellPos, float cs, vec3 hp, vec2 wp, uint tree) {
     if (matId == 0u) return 1.0;
     MaterialDef md = materials[matId];
     ivec3 vc = worldCell(ivec3(floor(cellPos / cs)), tree, uint(findMSB(uint(cs))));
     uint vh = pcgHash(uint(vc.x) * 73856093u ^ uint(vc.y) * 19349663u
                       ^ uint(vc.z) * 83492791u ^ uint(cs) * 2654435761u);
     float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
-    float drift = valueNoise2(wp * (1.0 / 9.0) + pc.drift[tree].xy, pc.driftK[tree].x)
-        + 0.6 * valueNoise2(wp * (1.0 / 47.0) + pc.drift[tree].zw, pc.driftK[tree].y) - 0.8;
+    float drift = surfaceTint(hp, wp, tree, md.flags);
     return max(1.0 + md.variation * grain * 1.6 + md.macroVar * drift * 0.9, 0.2);
 }

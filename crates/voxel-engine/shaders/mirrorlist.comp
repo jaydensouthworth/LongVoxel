@@ -90,17 +90,19 @@ void main() {
 
     // a surface of transparent matter, met from above ...
     uint word = imageLoad(gbuf, gAt).a;
-    if (((word >> 12) & 1023u) == 0u || (word & (1u << 30)) == 0u) return;
+    if (((word >> 12) & 1023u) == 0u) return;
+    bool pane = hasPane(word);
+    if (!pane && (word & (1u << 30)) == 0u) return;
     vec3 dir = pixelRay(pix);
-    if (dir.y >= 0.0) return;
+    if (!pane && dir.y >= 0.0) return;
     // ... and not at so steep a look that it mirrors next to nothing
     uint mat = (word >> 22) & 0xFFu;
-    if (mirrorLevel(dir, materials[mat].f0) <= MIRROR_ASK) return;
+    if (!pane && mirrorLevel(dir, materials[mat].f0) <= MIRROR_ASK) return;
     float tS = pp.list != 0u ? imageLoad(tImg, ivec2(pix)).r : imageLoad(tRay, gAt).r;
     if (tS > 1e29) return;
     // (from here on, the ray through the pixel's middle, and where that
     // meets the level surface this pixel's own ray met: mirror.glsl)
-    {
+    if (!pane) {
         vec3 mid = pixelMiddleRay(pix);
         if (mid.y > -1e-4) return;
         tS *= dir.y / mid.y;
@@ -127,7 +129,9 @@ void main() {
     bool brief = false; // a walk begun just short of what it is expected to meet
     uvec2 own = uvec2(0u); // what is kept of this water, and
     float sofar = 0.0;     // how far a walk in hand has got
-    if (pc.misc.x > 0.5) {
+    // A narrow upright pane may share a pixel with the jamb between
+    // visits. Do not reuse the search interval of a different plane.
+    if (!pane && pc.misc.x > 0.5) {
         vec3 v0 = camDelta() + dir * tS;
         vec2 was;
         float dist;

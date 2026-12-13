@@ -526,7 +526,7 @@ fn a_field_a_kind_has_not_names_the_file_and_the_line() {
 
     let text = yard.replace("\"oak\": (id: 3,", "\"oak\": (id: 3, shiny: true,");
     let e = open(&text);
-    assert!(e.contains(&format!("{file}:{}: material \"oak\" has a field \"shiny\", and a material has none of that name (it has: id, look, emission, sways, matter)", line_with(&text, "shiny"))), "{e}");
+    assert!(e.contains(&format!("{file}:{}: material \"oak\" has a field \"shiny\", and a material has none of that name (it has: id, look, finish, emission, sways, matter)", line_with(&text, "shiny"))), "{e}");
 
     let text = yard.replace("    entities: [", "    over: (\n        entities: {\n            \"sun\": (parts: { \"Sun\": (radius: 0.02,\n                azimuth: 10.0) }),\n        },\n    ),\n    entities: [");
     let e = open(&text);
@@ -1049,6 +1049,17 @@ fn effects_and_environment_follow_their_rows() {
     assert_eq!((versions(&scene), scene.env().cirrus_offset_m), ((8, 6), [2400., -850.]));
     scene.apply(set(entity("air"), "Air", "ground_albedo", "(0.35, 0.3, 0.25)")).unwrap();
     assert_eq!((versions(&scene), scene.env().ground_albedo.to_array()), ((8, 7), [0.35, 0.3, 0.25]));
+    assert!(scene.env().mist.is_none());
+    let mist = "Some((center_m: (4000000.03125, 4.0, 2.0), radii_m: (18., 6., 20.), extinction: 0.002))";
+    scene.apply(set(entity("air"), "Air", "mist", mist)).unwrap();
+    let bank = scene.env().mist.unwrap();
+    assert_eq!(versions(&scene), (8, 8));
+    assert_eq!(bank.center.to_array(), [4_000_000.03125, 4., 2.]);
+    assert_eq!((bank.radii.to_array(), bank.extinction), ([18., 6., 20.], 0.002));
+    scene.apply(set(entity("air"), "Air", "mist", mist)).unwrap();
+    assert_eq!(versions(&scene), (8, 8));
+    scene.apply(set(entity("air"), "Air", "mist", "None")).unwrap();
+    assert_eq!((versions(&scene), scene.env().mist), ((8, 9), None));
     assert!(scene.drain().is_empty());
 
     // What decides voxels, and what the simulation is made of: the scene

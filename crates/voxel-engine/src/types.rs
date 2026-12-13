@@ -137,6 +137,8 @@ pub struct FrameParams {
     pub refined: [[f32; 4]; 2],
     /// Recent changes in reach of lamps and emitting surfaces, one byte per sector.
     pub blocker_ages: [[u32; 4]; 64],
+    /// Eye relative to the centre and peak extinction, then reciprocal radii.
+    pub mist: [[f32; 4]; 2],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

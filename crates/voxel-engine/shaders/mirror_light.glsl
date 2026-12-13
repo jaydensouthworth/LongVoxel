@@ -1,6 +1,6 @@
 // Diffuse illumination of a reflected surface at its world position.
 // Requires the atmosphere, weather and reflected-hit helpers.
-vec3 mirrorDaylight(uvec2 mg, vec3 at) {
+vec3 mirrorDaylight(uvec2 mg, vec3 at, bool finished) {
     vec3 n = mirrorNormal(mg);
     float sunVis = float(mg.x >> 24) * (1.0 / 255.0);
     float skyVis = float((mg.y >> 14) & 255u) * (1.0 / 255.0);
@@ -19,7 +19,7 @@ vec3 mirrorDaylight(uvec2 mg, vec3 at) {
     } else {
         diff = max(ndl, 0.0);
     }
-    vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
+    vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * (finished ? 0.19 : 0.55);
     vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
     return light;
 }

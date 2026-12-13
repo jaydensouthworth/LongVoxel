@@ -26,6 +26,30 @@ pub struct Backdrop {
     pub seed: u32,
 }
 
+/// A finite bank of fine scatterers in world metres. The relative
+/// density at normalised radius r is (1 - r²)² inside the ellipsoid,
+/// and zero outside. This is a view effect, independent of global
+/// sky lighting and of the simulation's advected gas grids.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MistBank {
+    pub center: glam::DVec3,
+    pub radii: Vec3,
+    /// Peak extinction coefficient, per metre.
+    pub extinction: f32,
+}
+
+impl MistBank {
+    pub(crate) fn params(self, eye: glam::DVec3) -> [[f32; 4]; 2] {
+        let off = (eye - self.center).as_vec3();
+        if !off.is_finite() || !self.radii.is_finite() || self.radii.min_element() < 0.001
+            || !self.extinction.is_finite() || self.extinction <= 0.
+        {
+            return [[0.; 4]; 2];
+        }
+        [off.extend(self.extinction).to_array(), self.radii.recip().extend(0.).to_array()]
+    }
+}
+
 /// Sun and air. Content sets this; nothing about it is baked into shaders.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Environment {
@@ -39,6 +63,7 @@ pub struct Environment {
     pub haze: f32,
     /// Haze scale height, m.
     pub haze_height: f32,
+    pub mist: Option<MistBank>,
     /// Fractional strength of the high, sunlit cloud sheet. Zero disables
     /// both the visible layer and its diffuse contribution.
     pub cirrus: f32,
@@ -60,6 +85,7 @@ impl Environment {
             sun_intensity: 1.75,
             haze: 1.1e-5,
             haze_height: 1400.0,
+            mist: None,
             cirrus: 0.,
             cirrus_offset_m: [0.; 2],
             ground_albedo: Vec3::new(0.105, 0.125, 0.070),

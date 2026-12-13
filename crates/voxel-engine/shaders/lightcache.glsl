@@ -21,6 +21,11 @@ const uint LC_SEEDED = 1u << 24;
 const uint LC_RELIGHT = 1u << 26;
 const uint LC_SUN_COUNT = 31u << 26;
 const uint LC_LAMP = 1u << 31;
+// While accumulating a new sun estimate, there is no use for the
+// settled-value outlier bit. Reuse it to mark an indirect-only update
+// so a flickering lamp cannot cause a flickering shaft of sunlight.
+const uint LC_DOUBT = 1u << 25;
+const uint LC_BOUNCE_ONLY = LC_DOUBT;
 // Stamps advance every eight frames. Age entries on a change of key space.
 const uint LC_EPOCH_STRIDE = 96u;
 
@@ -158,7 +163,9 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
     return lcReserve(other * 4u, more, fp, claimed);
 }
 
-uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree) {
+// Incident light on a second surface can also reach a nearby receiver.
+const float BOUNCE_M = 4.;
+uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
     uvec2 v = lcValue(slot);
     uint stamp = lcStamp(slot);
     uint y = (v.y & 0xFF0000FFu) | (stamp << 8);
@@ -177,10 +184,20 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree) {
             // resampling, including a visit older than the swept bounds.
             float unitM = VOXEL_M * (farTree ? pc.misc3.z : 1.);
             vec3 at = (farTree ? point - pc.farAt.xyz : point) * unitM;
-            float pad = unitM * width;
+            float pad = unitM * width + (scatter ? BOUNCE_M : 0.);
             if (age >= uint(pc.lampMotion[1].w) ||
                 (all(greaterThanEqual(at, pc.lampMotion[0].xyz - pad)) &&
-                 all(lessThanEqual(at, pc.lampMotion[1].xyz + pad)))) y |= LC_LAMP;
+                 all(lessThanEqual(at, pc.lampMotion[1].xyz + pad)))) {
+                y |= LC_LAMP;
+                // A direct light is replaced in a single visit. On a
+                // finished surface keep the sampler active for a cycle
+                // to update the short-range indirect term as well.
+                if (scatter) {
+                    bool sunCurrent = (y & LC_SUN_COUNT) == 0u || (y & LC_BOUNCE_ONLY) != 0u;
+                    y = (y & 0x81FFFFFFu) | LC_RELIGHT;
+                    if (sunCurrent) y |= LC_BOUNCE_ONLY;
+                }
+            }
         }
     }
     // Edits used to discard the entire cache when any material could
@@ -238,11 +255,11 @@ float lcCoarseWant() {
 
 // One queued lighting sample (48 bytes).
 // Low three bits identify the geometric receiver for shadow rays.
-// When a wall has an explicit bearing, carry the XZ components in
-// the high bits of the same word. Otherwise bit 3 selects a hard face.
-uint lcReceiver(uint face, bool hard, bool planar, vec3 normal) {
-    uint mode = planar ? (packSnorm2x16(normal.xz) & ~15u) : (hard ? 8u : 0u);
-    return mode | (face + 1u);
+// Bit 3 selects the hard geometric face. A plane, even an inclined
+// one, already carries its full shading normal in LightReq.nrmC.
+// Bit 4 keeps smooth risers in the same hemisphere as their treads.
+uint lcReceiver(uint face, bool hard, bool planar, bool finished) {
+    return (finished && !hard ? 16u : 0u) | (hard && !planar ? 8u : 0u) | (face + 1u);
 }
 
 struct LightReq {
@@ -251,6 +268,7 @@ struct LightReq {
     uint slot;
     // Bit 0 selects the far tree. Bits 1..3 are mutually exclusive
     // near samples, respectively cube face, foliage centre, wall plane.
+    // Bit 4 requests diffuse reflection on an opaque finish.
     uint flags;
     uint seed;
     uint pad;

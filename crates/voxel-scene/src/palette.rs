@@ -19,6 +19,10 @@ fn validate(def: &MaterialDef) -> Result<()> {
         m.emission.is_finite() && m.emission >= 0.,
         "expected finite, nonnegative emission"
     );
+    if m.finish {
+        ensure!(!m.transparent && !m.foliage, "a finish requires an opaque surface");
+        ensure!(unit(m.roughness), "roughness must be in 0..1");
+    }
     ensure!(unit(m.f0), "reflectance must be in 0..1");
     ensure!(
         m.absorb.into_iter().all(|a| a.is_finite() && a >= 0.),
@@ -62,6 +66,7 @@ impl Scene {
             },
             emission: 0.,
             sways: false,
+            finish: None,
             matter: None,
         })
     }
@@ -122,6 +127,14 @@ impl Scene {
         };
         if old.emission != def.emission {
             set("emission", raw_of(&def.emission)?);
+        }
+        if old.finish != def.finish {
+            changes.push(Change::Set {
+                target: Target::Def("material".into(), name.into()),
+                kind: "material".into(),
+                field: "finish".into(),
+                value: def.finish.as_ref().map(raw_of).transpose()?,
+            });
         }
         ensure!(!changes.is_empty(), "material unchanged");
         Ok((Change::Group(changes), cost))

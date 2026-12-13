@@ -289,6 +289,7 @@ void main() {
     float clearLen = 0.0;
     uint clearMat = 0u;
     bool clearTop = false;
+    uint pane = 0u;
     // (Tried here, 2026-12-09: asking the map of the sheets' tiles, of a
     // ray that has met liquid, whether the simulation has taken that
     // tile's liquid as its own - and going through it unbent, as through
@@ -302,7 +303,15 @@ void main() {
         // is under water): how much of it the ray has come through cannot
         // be known from the middle, so that walk starts at the eye.
         float from = hit.t <= tStart ? 0.0 : hit.t;
-        if (from > 0.0) {
+        if (from > 0. && (materials[hit.matId].flags & MAT_HARD_FACES) != 0u) {
+            // Opposite parallel interfaces cancel the angular deflection.
+            // Neglect the lateral displacement across a thin pane. A
+            // single refraction would bend the entire scene behind it,
+            // in two different directions on an oblique voxel staircase.
+            vec3 bearing = nodeNormal(hit.normalIdx);
+            if (abs(bearing.y) < 0.015) pane = packPane(bearing);
+            else if (hit.normal.y == 0.) pane = packPane(hit.normal);
+        } else if (from > 0.0) {
             // Going in, the ray bends towards the normal of the face it
             // enters by: Snell's law, with the index the material's
             // reflectance at normal incidence implies (water's 2% is
@@ -457,7 +466,12 @@ void main() {
     }
     // where this ray's G-buffer entry goes (see gbufCell)
     ivec2 gAt = rayBase == 0u ? gbufCell(pix) : gbufHole(rayBase - holeBase() + rayIndex);
-    uint clearWord = packClear(clearT, clearLen, clearMat, clearTop);
+    if (pane != 0u && clearT > 0. && (materials[clearMat].flags & MAT_HARD_FACES) != 0u) {
+        clearTop = false;
+    } else {
+        pane = 0u;
+    }
+    uint clearWord = packClear(clearT, clearLen, clearMat, clearTop) | pane;
     // What history follows, and what later rays must start in front of,
     // is the first thing the eye meets: the surface of the water, not
     // the bed under it. (From inside it, the bed.)
@@ -495,8 +509,14 @@ void main() {
     vec3 nodeN = nodeNormal(hit.normalIdx);
     uint flags = hit.matId == 0u ? 0u : materials[hit.matId].flags;
     bool hard = (flags & MAT_HARD_FACES) != 0u;
-    bool planar = planarSide(flags, hit.normal, nodeN);
+    bool finished = (flags & MAT_FINISH) != 0u && tree == 0u;
+    bool planar = planarSide(flags, hit, nodeN);
+    // A finished hard surface shades and reflects on the same plane at
+    // every distance. An edited wall can sit on a block with an up
+    // normal. Turning towards it as the voxel approaches a pixel also
+    // puts the wall's light probe inside the wall.
     if (planar) faceness = 0.;
+    else if (finished && hard) faceness = 1.;
     vec3 n = hard
         ? normalize(mix(nodeN, hit.normal, faceness))
         : normalize(nodeN + hit.normal * ((hit.foliage ? 0.2 : 0.4) * faceness));
@@ -523,8 +543,7 @@ void main() {
                           ^ uint(vc.z) * 83492791u ^ uint(cs) * 2654435761u);
         float grain = float(vh & 0xFFFFu) * (1.0 / 65535.0) - 0.5;
         vec2 wp = hp.xz * (VOXEL_M * scale);
-        float drift = valueNoise2(wp * (1.0 / 9.0) + pc.drift[tree].xy, pc.driftK[tree].x)
-            + 0.6 * valueNoise2(wp * (1.0 / 47.0) + pc.drift[tree].zw, pc.driftK[tree].y) - 0.8;
+        float drift = surfaceTint(hp, wp, tree, flags);
         albedo *= max(1.0 + md.variation * grain * 1.6 + md.macroVar * drift * 0.9, 0.2);
     }
 
@@ -533,13 +552,17 @@ void main() {
     // texel per voxel face (crisp contact shadows); foliage gets one per
     // voxel, lit as a medium - what matters is whether light reaches the
     // voxel, not which side of it we happen to see.
-    float s = max(cs, exp2(ceil(log2(F))));
+    // Keep the far hit cell as the lighting key. Adjacent subpixel
+    // cells can see different horizons, and several workgroups may
+    // request a sample in the same frame. Use a reproducible point on
+    // its face, shared with reflections.
+    float s = tree == 1u ? cs : max(cs, exp2(ceil(log2(F))));
     bool nearTexel = (s == cs) && (cs >= 2.0 * F);
-    bool perFace = nearTexel && !hit.foliage;
+    bool perFace = (nearTexel || (finished && hard && s == cs)) && !hit.foliage;
     bool volumetric = nearTexel && hit.foliage;
     vec3 cellMid = hit.cellPos + 0.5 * cs;
     // where the texel's light is gathered, and from which side
-    vec3 litAt = hp;
+    vec3 litAt = tree == 1u ? cellMid + hit.normal * (0.5 * cs) : hp;
     vec3 litN = n;
     float litCs = cs;
     float litF = F;
@@ -572,6 +595,7 @@ void main() {
     // to be ones a shift does not change.)
     uint lvl = uint(log2(s) + 0.5);
     ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
+    finished = finished && !waterLighting;
     bool localFace = usesLocalIrradiance() && !waterLighting && !hit.foliage;
     uint face = (perFace || localFace) ? lcFace(hit.normal) : 6u;
     bool claimed;
@@ -582,7 +606,7 @@ void main() {
     uint settled = 0u;
 
     if (slot != LC_NONE) {
-        uvec2 v = lcTouch(slot, litAt, s, tree != 0u);
+        uvec2 v = lcTouch(slot, litAt, s, tree != 0u, finished);
         uint cnt = v.y & 0xFFu;
         bool seeded = (v.y & LC_SEEDED) != 0u;
         if (claimed) {
@@ -604,7 +628,7 @@ void main() {
                 }
             }
         }
-        float want = nearTexel ? pc.light.z : lcCoarseWant();
+        float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
         if (v.y >= LC_RELIGHT) want = 300.;
         // (One hit in 1024 takes its texel as wanting a sample however
         // many it has: a texel is lit once and kept, and what has since
@@ -644,11 +668,11 @@ void main() {
                     // Planar walls need the same incident hemisphere
                     // on both halves of a voxel stair. Keep the near
                     // texel budget and the geometric lamp receiver.
-                    r.nrmC = vec4(perFace ? (planar ? nodeN : hit.normal) : litN, litCs);
+                    r.nrmC = vec4(perFace ? (planar || (finished && !hard) ? nodeN : hit.normal) : litN, litCs);
                     r.slot = slot;
-                    r.flags = tree | (perFace ? (planar ? 8u : 2u) : 0u) | (volumetric ? 4u : 0u);
+                    r.flags = tree | (perFace ? (planar ? 8u : 2u) : 0u) | (volumetric ? 4u : 0u) | (finished ? 16u : 0u);
                     r.seed = rng;
-                    r.pad = localFace ? lcReceiver(face, hard, planar, nodeN) : 0u;
+                    r.pad = localFace ? lcReceiver(face, hard, planar, finished) : 0u;
                     reqs[idx] = r;
                 }
             }
@@ -659,12 +683,12 @@ void main() {
     // the lighting request's geometric face, log4(cell size), tree and normal mode.
     if (pc.localLights.w != 0u && clearWord == 0u)
         itersWord |= (lcFace(hit.normal) << 22) | (uint(findMSB(uint(cs)) / 2) << 25)
-                  | (tree << 29) | (uint((hard || perFace) && !planar) << 30);
+                  | (tree << 29) | (uint((hard || (perFace && !finished)) && !planar) << 30);
     uint kind = hit.foliage ? KIND_FOLIAGE : KIND_SURFACE;
     uint normal = packNormal(n);
-    if (pc.localLights.z != 0u) {
-        uint id = emissionMaterial(hit, roHit, dir, tree);
-        if (materials[id].emission > 0.) {
+    if (hasEmission() || finished) {
+        uint id = finished ? hit.matId : emissionMaterial(hit, roHit, dir, tree);
+        if (finished || materials[id].emission > 0.) {
             kind = 3u; // KIND_DEBUG is exclusive to the early heatmap return
             normal = emittingNormal(n, id);
         }

@@ -1345,7 +1345,9 @@ impl Stage {
             // A generator or rule can resolve a material name to this byte.
             h.str(table.name(id as u8));
             h.value(&m.albedo);
-            h.u64(m.flags as u64);
+            // A finish affects only lighting. As for emission, adding,
+            // polishing or removing it leaves every voxel level intact.
+            h.u64(u64::from(m.flags & !voxel_engine::material::MAT_FINISH));
         }
         let (row, kind, with) = self.generator()?;
         let generator = reg

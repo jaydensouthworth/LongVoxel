@@ -15,7 +15,7 @@ layout(local_size_x = 64) in;
 // Incoming radiance along one cosine-weighted direction. traceThrough stops at
 // the first opaque voxel and measures transparent thickness in tree units.
 vec3 emissionInTree(uint root, float size, vec3 org, vec3 dir, float start, float stop,
-                    float unitM, out vec3 transmission) {
+                    float unitM, out vec3 transmission, bool scatter, inout bool blocked) {
     float entrance, lengthVox;
     uint clearMat;
     bool top;
@@ -27,18 +27,46 @@ vec3 emissionInTree(uint root, float size, vec3 org, vec3 dir, float start, floa
     if (hit.valid) {
         MaterialDef surface = materials[hit.matId];
         radiance += transmission * emittedRadiance(surface.albedo, surface.emission);
+        if (scatter) {
+            vec3 face = hit.normal;
+            vec3 normal = nodeNormal(hit.normalIdx);
+            bool cut = planarSide(surface.flags, hit, normal);
+            if (!cut) normal = face;
+            float facing = max(0., dot(pc.sun.xyz, normal));
+            float exposed = 0.;
+            if (facing > 0.) {
+                vec3 point = org + dir * hit.t + normal * (hit.cellSize * (cut ? 1.1 : 0.51));
+                exposed = traceOcc(root, size, point, pc.sun.xyz, 0.055, 0., 480., 1., true);
+            }
+            float separation = hit.t * unitM;
+            float open = smoothstep(0., 3.5, separation);
+            vec3 diffuse = mix(pc.ambSide.rgb, pc.ambUp.rgb, max(0., normal.y));
+            vec3 reflected = hit.color * (diffuse * (0.09 + open * 0.48)
+                             + pc.sunColor.rgb * (0.72 * exposed * facing));
+            radiance += transmission * min(reflected, pc.ambDown.rgb * 1.35);
+            // Single diffuse reflection from a nearby, lamp-lit surface.
+            // Query only the static lighting tree. Never feed another
+            // cache entry's learned irradiance back into the integrator.
+            if (pc.localLights.x > 0u && separation < BOUNCE_M) {
+                vec3 lit = sampleLocalLights(org + dir * hit.t, normal, face, hit.cellSize, false, false);
+                float falloff = 1. - smoothstep(0.85, BOUNCE_M, separation);
+                vec3 back = hit.color * lit;
+                radiance += transmission * (0.51 * falloff) * back / (vec3(1.) + 1.35 * back);
+            }
+            blocked = true;
+        }
         transmission = vec3(0);
     }
     return radiance;
 }
 
-vec3 sampleEmission(vec3 org, vec3 dir, bool farTree) {
+vec3 sampleEmission(vec3 org, vec3 dir, bool farTree, bool scatter, inout bool blocked) {
     // A fixed 16 m neighbourhood bounds work independently of the world size.
     float reach = 16. / VOXEL_M;
     vec3 transmission = vec3(1), result = vec3(0);
     float leave = 0.;
     if (!farTree) {
-        result = emissionInTree(0u, pc.misc.y, org, dir, 0., reach, VOXEL_M, transmission);
+        result = emissionInTree(0u, pc.misc.y, org, dir, 0., reach, VOXEL_M, transmission, scatter, blocked);
         if (pc.misc3.w <= 0.5 || all(equal(transmission, vec3(0)))) return result;
         vec3 inv = 1. / mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
         vec3 low = vec3(pc.nearRoot.xyz) - org;
@@ -49,7 +77,7 @@ vec3 sampleEmission(vec3 org, vec3 dir, bool farTree) {
     }
     vec3 unused;
     return result + transmission * emissionInTree(floatBitsToUint(pc.misc3.x), pc.farAt.w, org, dir,
-        leave / pc.misc3.z, reach / pc.misc3.z, VOXEL_M * pc.misc3.z, unused);
+        leave / pc.misc3.z, reach / pc.misc3.z, VOXEL_M * pc.misc3.z, unused, false, blocked);
 }
 
 void main() {
@@ -84,14 +112,17 @@ void main() {
     float want = (r.flags & 14u) != 0u ? pc.light.z : lcCoarseWant();
     bool relighting = (v.y & LC_SUN_COUNT) != 0u;
     bool lampMoved = (v.y & LC_LAMP) != 0u;
+    bool keepSun = relighting && (v.y & LC_BOUNCE_ONLY) != 0u;
+    bool indirectOnly = keepSun && float(cnt) >= want;
+    bool scatter = (r.flags & 16u) != 0u;
     v.y &= ~LC_LAMP;
     vec3 geometric = nrm, shading = nrm;
     vec3 incoming = vec3(0);
-    if (usesLocalIrradiance() && (!relighting || lampMoved || float(cnt) < want)) {
+    vec3 receiverAt = r.posS.xyz;
+    if (usesLocalIrradiance() && (!relighting || scatter || lampMoved || float(cnt) < want)) {
         uint face = r.pad & 7u;
         geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
         shading = (r.pad & 8u) == 0u ? nrm : geometric;
-        if (r.pad >= 16u) shading = vec3(unpackSnorm2x16(r.pad & ~15u), 0.).xzy;
         // Several pixels can request the same voxel face. Use the same
         // receiver on every visit so jitter or workgroup order cannot
         // move a lamp's contact shadow across the face. The sky, sun and
@@ -101,8 +132,16 @@ void main() {
             vec3 p = receiver / cs;
             receiver = mix(floor(p) + 0.5, roundEven(p), abs(geometric)) * cs;
         }
-        incoming = sampleLocalLights(receiver, shading, geometric, cs, farTree, volumetric);
-        if (lampMoved && float(cnt) >= want) {
+        // For a smooth, worn slope, sample the lip of each tread.
+        // A ray leaving the centre of a vertical riser horizontally
+        // can see only one side of the stair, even below a high lamp.
+        vec3 bias = geometric;
+        if ((r.pad & 16u) != 0u && cs == s && nrm.y > 0.72 && geometric.y == 0.) {
+            bias = vec3(geometric.x * 0.1, 1., geometric.z * 0.1);
+            receiverAt.y = receiver.y + 0.05 * cs;
+        }
+        incoming = sampleLocalLights(receiver, shading, bias, cs, farTree, volumetric);
+        if (lampMoved && float(cnt) >= want && !(relighting && scatter)) {
             // Lamp radiance is deterministic. Replace it in one visit
             // and retain the separately accumulated indirect term.
             if (pc.localLights.z != 0u) incoming += localUnpack(lcEmission[r.slot]);
@@ -116,10 +155,13 @@ void main() {
     // A face texel starts half a cell out, in the middle of the empty
     // neighbour; a coarse texel starts above the staircase its LOD cells
     // make of the surface.
-    vec3 org = r.posS.xyz + nrm * max(cs, 1.0) * (perFace ? 0.5 : 1.5);
+    vec3 org = receiverAt + nrm * max(cs, 1.0) * (perFace ? 0.5 : 1.5);
     float fl = perFace ? 1.0 : max(0.5 * s, 1.0);
 
-    uint rng = r.seed;
+    // Several pixels can request the same distant lighting texel.
+    // Their queue order depends on the GPU. Give them the same sample
+    // direction for this frame, including after a save or stream.
+    uint rng = farTree ? pcgHash(LC_KEY(r.slot) ^ uint(pc.misc.x) * 0x9E3779B9u) : r.seed;
 
     // sun: a ray toward a random point on the disc (soft penumbra)
     vec3 sunD = pc.sun.xyz;
@@ -155,9 +197,9 @@ void main() {
     // of it goes back into the wall.
     if (perFace) {
         float back = 1.0 - smoothstep(-0.2, 0.3, dot(nrm, sunD));
-        if (back > 0.0) org = r.posS.xyz + nrm * max(cs, 1.0) * (0.5 + back);
+        if (back > 0.0) org = receiverAt + nrm * max(cs, 1.0) * (0.5 + back);
     }
-    {
+    if (!indirectOnly) {
         if (farTree) {
             float cap = sd.y > 0.0 ? min(1250.0, (topFar - org.y) / sd.y) : 1250.0;
             sunVis = traceOcc(root, S, org, sd, kSun, 0.0, cap, fl, true);
@@ -179,18 +221,27 @@ void main() {
     }
 
     float sunAvg = float(v.x & 0xFFFFu);
+    float follow = 0.;
     if (relighting) {
         // Follow a moving disc without restarting the sky or a lamp.
         // Once it rests, accumulate an unbiased estimate at the final
-        // angle. A settled texel needs only the sun ray above.
+        // angle. Finished surfaces also pick up changing *indirect*
+        // daylight. Keep sampling their bounce while relighting.
         uint sampleNumber = (v.y & LC_SUN_COUNT) >> 26;
         float gain = pc.phase.w == 1. ? 0.5 : 1. / float(sampleNumber);
-        sunAvg += (sunVis * 65535. - sunAvg) * gain;
+        if (scatter) {
+            // Avoid replacing a shaded wall with a single bright sample.
+            // At 24 visits the previous irradiance has <1% weight left.
+            follow = 1. / max(4., float(sampleNumber) * 0.42);
+            if (keepSun) gain = 1. / (1. + float(cnt));
+        }
+        if (!indirectOnly) sunAvg += (sunVis * 65535. - sunAvg) * gain;
         if (pc.phase.w != 1.) {
             v.y = (v.y & (LC_RELIGHT - 1u)) |
                 (float(sampleNumber) >= min(want, 31.) ? 0u : (sampleNumber + 1u) << 26);
+            if ((v.y & LC_SUN_COUNT) == 0u) v.y &= ~LC_BOUNCE_ONLY;
         }
-        if (float(cnt) >= want) {
+        if (float(cnt) >= want && !scatter) {
             LC_X(r.slot) = (v.x & 0xFFFF0000u) | uint(clamp(sunAvg, 0., 65535.) + 0.5);
             LC_Y(r.slot) = v.y;
             return;
@@ -199,16 +250,41 @@ void main() {
 
     // sky: cosine-weighted direction, reach grows with the texel so far
     // terrain gets valley-scale occlusion from the same query
-    float a = rand01(rng) * 6.2831853;
-    float z = rand01(rng) * 2.0 - 1.0;
+    vec2 pair = vec2(rand01(rng), rand01(rng));
+    // A wall sees a thin strip of sky between the eaves. Divide the
+    // sphere into strata by height, then permute the azimuth within
+    // those strata. Prefixes still cover both halves of the sphere
+    // while only a few samples have arrived. Subsequent checks after
+    // convergence must stay independent, even with a saturated count.
+    bool wall = (r.flags & 24u) != 0u && cnt < 24u;
+    if (wall) {
+        vec2 strata = vec2((uvec2(11u, 7u) * cnt) % 24u);
+        vec2 turn = unpackUnorm2x16(pcgHash(r.slot));
+        pair = (strata + pair) / 24.;
+        pair.x = fract(pair.x + turn.x);
+        if (turn.y < 0.5) pair.y = 1. - pair.y;
+    }
+    float a = pair.x * 6.2831853;
+    float z = pair.y * 2. - 1.;
     float rr = sqrt(max(1.0 - z * z, 0.0));
     vec3 sphere = vec3(rr * cos(a), rr * sin(a), z);
+    if (wall) sphere = sphere.xzy;
     vec3 kd = normalize(nrm + sphere * 0.98);
-    if (perFace) org = r.posS.xyz + nrm * max(cs, 1.0) * 0.5;
+    if (perFace) org = receiverAt + nrm * max(cs, 1.0) * 0.5;
     if (volumetric) org = r.posS.xyz + kd * (0.87 * cs + 0.5);
     float reach = farTree ? max(4.0, 40.0 * s) : max(400.0, 40.0 * s);
     if (kd.y > 0.0) reach = min(reach, ((farTree ? topFar : topNear) - org.y) / kd.y);
-    float skyVis = traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl, false);
+    bool blocked = false;
+    vec3 indirect = vec3(0);
+    if (hasEmission() || scatter) {
+        vec3 dir = normalize(shading + sphere);
+        if (scatter || volumetric || dot(dir, geometric) > 0.) {
+            vec3 bias = (volumetric ? dir : geometric) * (max(cs, 1.) * 0.501);
+            vec3 point = scatter ? org : r.posS.xyz + bias;
+            indirect = sampleEmission(point, scatter ? kd : dir, farTree, scatter, blocked);
+        }
+    }
+    float skyVis = blocked || indirectOnly ? 0. : traceOcc(root, S, org, kd, 0.15, 0.0, reach, fl, false);
 
     // an inherited value counts as two samples, then fades as real ones arrive
     float prior = (v.y & LC_SEEDED) != 0u ? 2.0 : 0.0;
@@ -222,8 +298,7 @@ void main() {
     // one does. (Two, and not from the sample itself: under a wood's
     // roof a texel in shade sees the sun once in twenty samples, and
     // would flash.)
-    const uint LC_DOUBT = 1u << 25;
-    if (float(cnt) >= want) {
+    if (!relighting && float(cnt) >= want) {
         bool off = abs(sunVis * 65535.0 - sunAvg) > 0.75 * 65535.0;
         if (off && (v.y & LC_DOUBT) != 0u) {
             cnt = 0u;
@@ -237,25 +312,20 @@ void main() {
     }
     if (usesLocalIrradiance()) {
         if (pc.localLights.z != 0u) {
-            vec3 dir = normalize(shading + sphere);
-            vec3 indirect = vec3(0);
-            if (volumetric || dot(dir, geometric) > 0.) {
-                vec3 bias = (volumetric ? dir : geometric) * (max(cs, 1.) * 0.501);
-                indirect = sampleEmission(r.posS.xyz + bias, dir, farTree);
-            }
             if (pc.localLights.x != 0u) {
-                vec3 learned = mix(localUnpack(lcEmission[r.slot]), indirect, w);
+                float localW = max(w, follow);
+                vec3 learned = mix(localUnpack(lcEmission[r.slot]), indirect, localW);
                 lcEmission[r.slot] = localPack(learned);
                 if (lampMoved) incoming += learned;
-                else incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming + indirect, w);
+                else incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming + indirect, localW);
             } else {
-                incoming = mix(localUnpack(LC_LOCAL(r.slot)), indirect, w);
+                incoming = mix(localUnpack(LC_LOCAL(r.slot)), indirect, max(w, follow));
             }
         }
         LC_LOCAL(r.slot) = localPack(incoming);
     }
     if (!relighting) sunAvg += (sunVis * 65535.0 - sunAvg) * w;
-    skyAvg += (skyVis * 65535.0 - skyAvg) * w;
+    if (!indirectOnly) skyAvg += (skyVis * 65535.0 - skyAvg) * w;
     v.x = uint(clamp(sunAvg, 0.0, 65535.0) + 0.5)
         | (uint(clamp(skyAvg, 0.0, 65535.0) + 0.5) << 16);
     v.y = (v.y & 0xFFFFFF00u) | min(cnt + 1u, 255u);

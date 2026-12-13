@@ -357,7 +357,8 @@ pub struct TraceRenderer {
     /// Temporal resolve must also respond to changes under a still camera.
     environment_changed: Option<u64>,
     palette_changed: Option<u64>,
-    emissive_materials: bool,
+    // bit 0 emits, bit 1 receives short-range reflected daylight
+    indirect_materials: u32,
     transparent_materials: bool,
     local_uploaded: [Option<[i64; 3]>; 2],
     // Each in-flight slot accumulates its own writes until it can be reused.
@@ -990,7 +991,7 @@ impl TraceRenderer {
                 sun_changed: None,
                 environment_changed: None,
                 palette_changed: None,
-                emissive_materials: false,
+                indirect_materials: 0,
                 transparent_materials: false,
                 local_uploaded: [None; 2],
                 local_pending: Default::default(),
@@ -1100,8 +1101,8 @@ impl TraceRenderer {
     /// Upload the material table (binding 9). Call before the first frame
     /// and again whenever content re-registers materials.
     pub fn set_materials(&mut self, gpu: &mut Gpu, reg: &MaterialRegistry) -> Result<()> {
-        let emissive = reg.has_emission();
-        if emissive && self.has_point_lights() {
+        let indirect = u32::from(reg.has_emission()) | u32::from(reg.has_finishes()) << 1;
+        if indirect != 0 && self.has_point_lights() {
             self.ensure_emission_cache(gpu)?;
         }
         let bytes = reg.gpu_bytes();
@@ -1131,11 +1132,11 @@ impl TraceRenderer {
             self.palette_changed = Some(self.frame_index);
             self.environment_changed = Some(self.frame_index);
         }
-        if self.emissive_materials || emissive {
+        if self.indirect_materials != 0 || indirect != 0 {
             self.note_world_changed();
             self.local_generation = self.local_generation.wrapping_add(1).max(1);
         }
-        self.emissive_materials = emissive;
+        self.indirect_materials = indirect;
         self.transparent_materials = (1..=u8::MAX).any(|i| reg.is_transparent(i));
         if let Some(old) = self.materials_buf.replace(buf) {
             gpu.destroy_buffer(old);
@@ -1143,7 +1144,7 @@ impl TraceRenderer {
         Ok(())
     }
 
-    // Moving geometry masks individual lamps. In a scene that also emits light,
+    // Moving geometry masks individual lamps. When materials emit or reflect light,
     // keep its sampled bounce separately so a caster leaves that term alone.
     fn ensure_emission_cache(&mut self, gpu: &mut Gpu) -> Result<()> {
         if self.emission_cache.is_some() {
@@ -1184,7 +1185,7 @@ impl TraceRenderer {
         let bytes = node_count as u64 * size_of::<crate::local_light::GpuLightNode>() as u64;
         let max_range = u64::from(gpu.props.limits.max_storage_buffer_range);
         anyhow::ensure!(bytes <= max_range, "local lights exceed the device's storage buffer range");
-        if self.emissive_materials && node_count > 0 {
+        if self.indirect_materials != 0 && node_count > 0 {
             self.ensure_emission_cache(gpu)?;
         }
         if bytes > self.local_buffer.size / 2 {
@@ -1226,11 +1227,17 @@ impl TraceRenderer {
         if self.env != env && self.initialized {
             self.environment_changed = Some(self.frame_index);
             if self.env.sun_radius != env.sun_radius
+                || (self.indirect_materials & 2 != 0
+                    && (self.env.backdrop != env.backdrop || self.env.sun_intensity != env.sun_intensity))
                 || self.env.sun_dir.distance_squared(env.sun_dir) > (0.5 * env.sun_radius).powi(2)
             {
                 self.local_generation = self.local_generation.wrapping_add(1).max(1);
                 self.sun_changed = None;
-            } else if self.env.sun_dir != env.sun_dir {
+            } else if self.env.sun_dir != env.sun_dir
+                || (self.indirect_materials & 2 != 0
+                    && (self.env.ground_albedo != env.ground_albedo || self.env.haze != env.haze
+                        || self.env.haze_height != env.haze_height))
+            {
                 self.sun_changed = Some(self.frame_index);
             }
             self.note_world_changed();
@@ -1416,7 +1423,7 @@ impl TraceRenderer {
     /// The voxels are the world's, as the streamer is told them
     /// (`Streamer::rebuild`): wherever the detailed tree's window stands.
     pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
-        self.blockers.record(self.frame_index, lo, hi, &self.local_tree, self.emissive_materials);
+        self.blockers.record(self.frame_index, lo, hi, &self.local_tree, self.indirect_materials != 0);
         const FRAMES: u32 = 96;
         let hi = hi.map(|v| v + 1);
         let meets = |b: &([i64; 3], [i64; 3], u32)| (0..3).all(|a| b.0[a] <= hi[a] + 16 && b.1[a] + 16 >= lo[a]);
@@ -1713,6 +1720,7 @@ impl TraceRenderer {
         let (latest, blocker_ages) = self.blockers.params(self.frame_index);
         FrameParams {
             blocker_ages,
+            mist: self.env.mist.map_or([[0.; 4]; 2], |b| b.params(setup.camera.pos)),
             pos: cam[0],
             right: cam[1],
             up: cam[2],
@@ -1741,7 +1749,7 @@ impl TraceRenderer {
                 self.trace_mode(setup) as f32,
             ],
             misc3: self.world.far,
-            local_lights: [self.local_tree.len() as u32, self.local_generation, u32::from(self.emissive_materials), 0],
+            local_lights: [self.local_tree.len() as u32, self.local_generation, self.indirect_materials, 0],
             hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
             lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
             refined: self.refined.iter().map(|&(_, b)| b).reduce(crate::place::VoxelBox::union)
