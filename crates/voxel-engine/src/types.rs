@@ -100,6 +100,7 @@ pub struct FrameParams {
     /// both in far-tree units.
     pub far_at: [f32; 4],
     /// Where the detailed tree starts in drawing coordinates (whole voxels).
+    /// w = ticks since the latest local occluder edit, plus one, or zero.
     pub near_root: [i32; 4],
     /// World origins of drawing coordinates in near and far units.
     pub corner: [[i32; 4]; 2],
@@ -134,6 +135,8 @@ pub struct FrameParams {
     pub backdrop: [f32; 4],
     /// Recent LOD refinement in drawing voxels, first W = active.
     pub refined: [[f32; 4]; 2],
+    /// Recent changes in reach of lamps and emitting surfaces, one byte per sector.
+    pub blocker_ages: [[u32; 4]; 64],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

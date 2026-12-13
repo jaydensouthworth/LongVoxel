@@ -578,9 +578,8 @@ fn carried_lamp_replaces_radiance_in_view_and_on_return() -> Result<()> {
     Ok(())
 }
 
-// A character or prop in range of a lamp can cause a whole generation
-// change. Adjacent invocations then all look up the same new key as
-// one of them evicts the previous generation's converged samples.
+// The lamp is below the floor. Editing a shadow caster there must not
+// leave dark cache misses on the sunlit surface directly above.
 #[test]
 #[ignore = "requires Vulkan and the shared GPU measurement slot"]
 fn nearby_edits_leave_no_dark_texels_on_a_sunlit_floor() -> Result<()> {
@@ -645,5 +644,56 @@ fn nearby_edits_leave_no_dark_texels_on_a_sunlit_floor() -> Result<()> {
     std::fs::remove_dir_all(cache)?;
     eprintln!("dark pixels on sunlit floor after each edit {dark:?}");
     assert!(dark.iter().all(|&n| n == 0));
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn successive_edits_only_restart_samples_in_reach_of_the_affected_lamps() -> Result<()> {
+    let (x, z) = (-1_709_233, 1_477_614);
+    let mut scene = room(x, z)?;
+    scene.apply(Change::SetOff {
+        target: Target::Entity(IdText("lamp".into())),
+        off: false,
+    })?;
+    let cache = std::env::temp_dir().join(format!("longvoxel-light-local-{}", std::process::id()));
+    std::fs::create_dir_all(&cache)?;
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: cache.clone(),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let mut gpu = Gpu::new(false)?;
+    let world = GpuWorld::new(&mut gpu, &built.world, 64, 256)?;
+    let mut view = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    view.inner
+        .bind_world(&gpu, &world.nodes, &world.mats, &world.normals, built.info);
+    view.inner.set_materials(&mut gpu, scene.materials())?;
+    let lamp = scene.local_lights().1[0];
+    let mut distant = lamp;
+    distant.position[0] += 106.;
+    view.inner.set_local_lights(&mut gpu, &[lamp, distant])?;
+    let mut setup = frame(x, z);
+    setup.debug = 5.; // number of lighting samples already gathered
+    setup.checkerboard = true;
+    let mut sample = |edit: Option<i64>, frames| -> Result<f64> {
+        for _ in 0..frames {
+            if let Some(dx) = edit {
+                let p = [(x + dx + 4) * 16, 64, (z + 2) * 16];
+                view.note_changed_box(p, p.map(|a| a + 1));
+            }
+            view.render(&gpu, &setup)?;
+        }
+        Ok(patch(&view.read_pixels(&gpu)?, WIDTH / 2, HEIGHT / 2)[0])
+    };
+    let ready = sample(None, 144)?;
+    let far = sample(Some(106), 80)?;
+    let near = sample(Some(0), 80)?;
+    let back = sample(None, 160)?;
+    view.destroy(&mut gpu);
+    world.destroy(&mut gpu);
+    std::fs::remove_dir_all(cache)?;
+    eprintln!("sample count, scaled to 255: {ready:.1} -> {far:.1} -> {near:.1} -> {back:.1}");
+    assert!(ready > 200. && far > 200. && near < 150. && back > 200.);
     Ok(())
 }

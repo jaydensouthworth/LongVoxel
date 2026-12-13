@@ -124,10 +124,36 @@ fn upload(scene: &Scene, gpu: &mut Gpu, r: &mut HeadlessRenderer) -> Result<GpuW
             "packed world at {at:?}"
         );
     }
-    let world = GpuWorld::new(gpu, &built.world, 64, 256)?;
+    let w = &built.world;
+    let world = GpuWorld::new(
+        gpu,
+        w,
+        w.nodes.len() as u32 + 1024,
+        4 * w.materials_packed.len() as u32 + 65536,
+    )?;
     r.inner
         .bind_world(gpu, &world.nodes, &world.mats, &world.normals, built.info);
     Ok(world)
+}
+
+// The shutter does not change the root or its bounds. Replacing
+// descriptors here would also discard the whole cache, masking missed
+// invalidations on a live edit.
+fn refresh(scene: &Scene, gpu: &mut Gpu, world: &GpuWorld) -> Result<()> {
+    let built = scene.build_voxels(&OpenOptions {
+        cache_dir: std::env::temp_dir().join("longvoxel-emission-room-cache"),
+        gen_angle: 0.001,
+        quick: None,
+    })?;
+    let w = &built.world;
+    for (buffer, bytes) in [
+        (&world.nodes, bytemuck::cast_slice(&w.nodes)),
+        (&world.mats, bytemuck::cast_slice(&w.materials_packed)),
+        (&world.normals, bytemuck::cast_slice(&w.normals_packed)),
+    ] {
+        gpu.upload_to_buffer(buffer, 0, bytes)?;
+    }
+    Ok(())
 }
 
 fn mean(bytes: &[u8], x: u32, y: u32, r: u32) -> [f64; 3] {
@@ -230,16 +256,16 @@ fn visible_reflected_and_incident_emission_respect_an_opaque_shutter() -> Result
     // Cover the front with one black voxel of thickness. The emitting voxels
     // still exist inside the casing, and the palette stays bound.
     fill(&scene, [7.9375, 3.9375, -1.0625], [8., 6.0625, 1.0625], 4)?;
-    let shut_world = upload(&scene, &mut gpu, &mut r)?;
+    refresh(&scene, &mut gpu, &dry_world)?;
     r.inner.note_changed_box([639, 63, 495], [640, 96, 528]);
     let blocked = capture(&gpu, &mut r, "shutter", 1.)?;
     // Open only one 6.25 cm voxel in the shutter.
     fill(&scene, [7.9375, 5., 0.], [8., 5.0625, 0.0625], 0)?;
-    let pin_world = upload(&scene, &mut gpu, &mut r)?;
+    refresh(&scene, &mut gpu, &dry_world)?;
     r.inner.note_changed_box([639, 80, 512], [639, 80, 512]);
     let tiny = capture(&gpu, &mut r, "pinhole", 1.)?;
     r.destroy(&mut gpu);
-    for w in [world, dry_world, shut_world, pin_world] {
+    for w in [world, dry_world] {
         w.destroy(&mut gpu);
     }
     for (i, surface) in ["panel", "water", "wall"].iter().enumerate() {

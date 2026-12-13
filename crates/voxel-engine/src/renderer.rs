@@ -349,6 +349,7 @@ pub struct TraceRenderer {
     emission_cache: Option<Buffer>,
     local_tree: crate::local_light::LightTree,
     lamp_motion: crate::local_light::Motion,
+    blockers: crate::local_light::Blockers,
     local_generation: u32,
     /// Last frame that changed only the direction of the sun by a
     /// fraction of the apparent disc. Converged sky samples stay useful.
@@ -985,6 +986,7 @@ impl TraceRenderer {
                 local_tree: Default::default(),
                 local_generation: 0,
                 lamp_motion: Default::default(),
+                blockers: Default::default(),
                 sun_changed: None,
                 environment_changed: None,
                 palette_changed: None,
@@ -1414,10 +1416,7 @@ impl TraceRenderer {
     /// The voxels are the world's, as the streamer is told them
     /// (`Streamer::rebuild`): wherever the detailed tree's window stands.
     pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
-        let m = f64::from(crate::VOXEL_SIZE_M);
-        if self.emissive_materials || self.local_tree.reaches(lo.map(|x| x as f64 * m), hi.map(|x| (x as f64 + 1.) * m)) {
-            self.local_generation = self.local_generation.wrapping_add(1).max(1);
-        }
+        self.blockers.record(self.frame_index, lo, hi, &self.local_tree, self.emissive_materials);
         const FRAMES: u32 = 96;
         let hi = hi.map(|v| v + 1);
         let meets = |b: &([i64; 3], [i64; 3], u32)| (0..3).all(|a| b.0[a] <= hi[a] + 16 && b.1[a] + 16 >= lo[a]);
@@ -1711,7 +1710,9 @@ impl TraceRenderer {
         } else {
             [0.0, 0.0]
         };
+        let (latest, blocker_ages) = self.blockers.params(self.frame_index);
         FrameParams {
+            blocker_ages,
             pos: cam[0],
             right: cam[1],
             up: cam[2],
@@ -1774,7 +1775,7 @@ impl TraceRenderer {
             },
             near_root: {
                 let [x, y, z] = [0, 1, 2].map(|a| (self.corners[0][a] - near_vox[a]) as i32);
-                [x, y, z, 0]
+                [x, y, z, latest]
             },
             corner: [near_vox, self.corners[1]].map(|origin| {
                 let c = corner::wrapped(origin);

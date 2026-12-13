@@ -6,6 +6,8 @@ use bytemuck::{Pod, Zeroable};
 
 mod edit;
 mod motion;
+mod blockers;
+pub(crate) use blockers::Blockers;
 mod upload;
 pub(crate) use motion::Motion;
 pub(crate) use upload::LightWrites;
@@ -199,6 +201,10 @@ impl LightTree {
     /// A changed blocker can affect any receiver inside an intersecting
     /// light's influence. Traverse the same bounds used by the shader.
     pub fn reaches(&self, lo: [f64; 3], hi: [f64; 3]) -> bool {
+        self.visit_reaching(lo, hi, |_| true)
+    }
+
+    fn visit_reaching(&self, lo: [f64; 3], hi: [f64; 3], mut stop: impl FnMut(PointLight) -> bool) -> bool {
         let mut i = 0;
         while i < self.nodes.len() {
             match self.nodes[i] {
@@ -212,7 +218,7 @@ impl LightTree {
                     let d2: f64 = (0..3)
                         .map(|k| (l.position[k] - l.position[k].clamp(lo[k], hi[k])).powi(2))
                         .sum();
-                    if d2 <= f64::from(l.radius_m).powi(2) {
+                    if d2 <= f64::from(l.radius_m).powi(2) && stop(l) {
                         return true;
                     }
                 }

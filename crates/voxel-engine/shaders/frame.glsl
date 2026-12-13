@@ -47,7 +47,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 sheetN;      // liquid lying in sheets (sheet.glsl): x = 1 if there is any - 2 if within a tile of the eye, y = a cell's edge (m), z = its material, w = a tile's edge (m)
     vec4 sheetMap;    // xy = the low corner of the map of its tiles from the eye (m: x, z), z = how high the eye is (m), w = tiles to the map's edge
     vec4 farAt;       // the far tree: xyz = where the near drawing origin stands in it (far units), w = its root's size (far units)
-    ivec4 nearRoot;   // detailed root's low corner in drawing coordinates, voxels
+    ivec4 nearRoot;   // xyz = near root in drawing voxels, w = latest local edit age + 1
     ivec4 corner[2];  // drawing origins in world coordinates, in their own units, wrapped to 32 bits
     vec4 drift[2];    // the tint that drifts over metres, for a place said from each drawing origin: xy = what to add to it in the lattice of 9 m, zw = in that of 47 m (svo.glsl, valueNoise2)
     uvec4 driftK[2];  // ... and x, y = what to add to those lattices' hashes
@@ -60,6 +60,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
     vec4 backdrop;    // xyz = clear colour, w = star brightness or -1 for atmosphere
     vec4 refined[2];  // recently refined near-tree bounds, in drawing voxels
+    uvec4 blockerAges[64]; // 32x32 horizontal sectors, packed bytes
 } pc;
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }

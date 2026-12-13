@@ -183,6 +183,25 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree) {
                  all(lessThanEqual(at, pc.lampMotion[1].xyz + pad)))) y |= LC_LAMP;
         }
     }
+    // Edits used to discard the entire cache when any material could
+    // emit, even if all radiance paths at this point missed the edit.
+    // Test only texels last seen early enough. Keep a prior estimate
+    // until a ray actually wins queue space, including on sparse frames.
+    if (pc.nearRoot.w != 0 && (v.y & 255u) != 0u) {
+        uint since = uint(pc.nearRoot.w);
+        uint visited = lcAge(v.y, slot) + 1u;
+        if (visited >= since) {
+            float scale = farTree ? pc.misc3.z : 1.;
+            if (width * scale <= 64.) {
+                vec2 p = farTree ? (point.xz - pc.farAt.xz) * scale : point.xz;
+                uvec2 cell = (uvec2(ivec2(floor(p))) + uvec2(pc.corner[0].xz)) >> 8u;
+                uint i = ((cell.y & 31u) << 5) | (cell.x & 31u);
+                uint word = pc.blockerAges[i >> 4u][(i >> 2u) & 3u];
+                since = (word >> (8u * (i & 3u))) & 255u;
+            }
+            if (since != 0u && visited >= since) y = (stamp << 8) | LC_SEEDED;
+        }
+    }
     // A different invocation can publish a new fingerprint while this
     // invocation is reading the retired occupant's count. Never put a
     // stale count back over the initial zero of a freshly claimed slot.
