@@ -17,7 +17,7 @@ vec3 decodeNormal(uint encoded) {
     return normalize(n);
 }
 
-vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style) {
+vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occlusion) {
     vec2 at = (gl_FragCoord.xy - cp.origin) / cp.target;
     float terrainM = imageLoad(tOut, ivec2(at * pc.params.zw)).r * VOXEL_M;
     float distanceM = length(relative);
@@ -38,6 +38,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style) {
     if (crowdPointLights && pc.localLights.x>0u) {
         energy += sampleLocalLights(p,normal,normal,1.,false,false);
     }
+    energy *= 1. - occlusion;
     vec3 colour = energy*m.albedo + emittedRadiance(m.albedo,m.emission);
     if ((style&65536u)!=0u) colour = colour*0.75 + vec3(0.1,1.1,0.6);
     return vec4(tonemap(aerialPerspective(colour,relative/distanceM,distanceM)),1.);

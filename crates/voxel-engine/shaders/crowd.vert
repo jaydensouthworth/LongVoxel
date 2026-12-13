@@ -12,6 +12,7 @@ layout(location=0) out vec3 relative;
 layout(location=1) flat out vec3 normal;
 layout(location=2) flat out uint material;
 layout(location=3) flat out uint style;
+layout(location=4) out float occlusion;
 layout(location=6) out float visibility;
 layout(std430, set=1,binding=3) readonly buffer Lighting {uint sunlight[];};
 
@@ -49,6 +50,12 @@ void main() {
     n[(face>>9u)&3u] = (face&256u) != 0u ? 1. : -1.;
     normal = worldTurn(rotate(rotation,n), u.heading);
     relative = u.position + worldTurn(rotate(rotation,position) + offset, u.heading);
+    // Ease out as details become smaller than a pixel. The distant
+    // depth image stores the average silhouette without corner terms.
+    float projected = max(cp.extent.x,cp.extent.y)*cp.target.y/pc.params.x;
+    float depth = dot(relative,pc.forward.xyz);
+    float fade = 1. - smoothstep(projected/128.,projected/38.,depth);
+    occlusion = float((face>>11u)&31u)*(0.72/31.)*fade;
     visibility = unitSun(u.position+vec3(0.,cp.centerY,0.));
     gl_Position = projectPoint(relative);
     material = face&255u;

@@ -14,5 +14,5 @@ void main() {
     float relief = (float(pixel>>24u)*(2./255.)-1.) * cp.radius;
     vec3 surface = relative + eye*relief;
     gl_FragDepth = bodyDepth(dot(surface,pc.forward.xyz));
-    outColor = shadeUnit(surface,normal,pixel&255u,style);
+    outColor = shadeUnit(surface,normal,pixel&255u,style,0.);
 }

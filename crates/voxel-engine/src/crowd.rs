@@ -32,7 +32,7 @@ struct Joint {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct Vertex {
     position: [f32; 3],
-    // material, axis * 2 + positive, part
+    // material (8), axis * 2 + positive (3), corner occlusion (5), part
     face: u32,
 }
 

@@ -4,6 +4,45 @@ use super::{Part, Vertex};
 use anyhow::{ensure, Result};
 use glam::Vec3;
 
+// Count the filled quadrants just outside this face, and give more
+// distant occluders less weight. Adjacent rectangles meet at vertices
+// with identical values even when they have different materials.
+// All samples are in the same rigid part, so this follows every pose.
+fn occlusion(
+    p: [usize; 3],
+    a: usize,
+    positive: bool,
+    dims: [usize; 3],
+    stride: [usize; 3],
+    cells: &[u8],
+) -> u32 {
+    let (u, v) = ((a + 1) % 3, (a + 2) % 3);
+    let mut value = 0;
+    for (layer, weight) in [(0, 7), (1, 2), (2, 1)] {
+        let z = if positive {
+            p[a] + layer
+        } else {
+            p[a].wrapping_sub(layer + 1)
+        };
+        if z >= dims[a] {
+            break;
+        }
+        for x in [p[u].wrapping_sub(layer + 1), p[u] + layer] {
+            if x >= dims[u] {
+                continue;
+            }
+            for y in [p[v].wrapping_sub(layer + 1), p[v] + layer] {
+                if y >= dims[v] {
+                    continue;
+                }
+                let index = stride[a] * z + stride[u] * x + stride[v] * y;
+                value += u32::from(cells[index] != 0) * weight;
+            }
+        }
+    }
+    value.min(31)
+}
+
 pub(super) fn extract(
     part: u32,
     piece: Part<'_>,
@@ -95,9 +134,11 @@ pub(super) fn extract(
                     }
                     let base = vertices.len() as u32;
                     for point in [corner, corner + du, corner + du + dv, corner + dv] {
+                        let p = point.to_array().map(|v| v as usize);
+                        let shade = occlusion(p, a, face & 256 != 0, dim, stride, cells);
                         vertices.push(Vertex {
                             position: (point * voxel_size_m).to_array(),
-                            face: u32::from(face) | (a as u32) << 9 | part << 16,
+                            face: u32::from(face) | (a as u32) << 9 | shade << 11 | part << 16,
                         });
                     }
                     indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -130,10 +171,36 @@ mod tests {
             let id = face[0].face;
             assert_eq!(id >> 16, 31);
             assert_eq!(id & 255, 9);
+            assert!(face.iter().all(|v| (v.face >> 11) & 31 == 0));
             let p = |i: usize| Vec3::from(face[i].position);
             let n = (p(1) - p(0)).cross(p(2) - p(0)).normalize();
             let axis = ((id >> 9) & 3) as usize;
             assert!((n[axis] - if id & 256 == 0 { -1. } else { 1. }).abs() < 1e-5);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn recess_faces_are_darker_at_the_shared_edge() -> Result<()> {
+        // L in the XY plane. The top of the lower ledge meets a step.
+        for row in [[1, 1, 1, 0], [1, 0, 1, 1]] {
+            let mut vertices = Vec::new();
+            extract(17, grid([2, 2, 1], &row), &mut vertices, &mut vec![])?;
+            let upward = row[1] != 0;
+            let ledge = vertices
+                .iter()
+                .filter(|v| {
+                    v.position[1] == crate::VOXEL_SIZE_M as f32
+                        && (v.face >> 9) & 3 == 1
+                        && (v.face & 256 != 0) == upward
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(ledge.len(), 4);
+            for v in ledge {
+                let shadow = (v.face >> 11) & 31;
+                assert_eq!(v.face >> 16, 17);
+                assert_eq!(shadow > 0, v.position[0] == crate::VOXEL_SIZE_M as f32);
+            }
         }
         Ok(())
     }
