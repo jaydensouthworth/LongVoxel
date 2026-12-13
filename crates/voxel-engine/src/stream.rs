@@ -360,6 +360,8 @@ struct NodeAlloc {
     /// Units in use now: what the tree was built with and what has been
     /// given out since, less what has come back.
     used: usize,
+    cap: usize,
+    reserve: usize,
 }
 
 impl NodeAlloc {
@@ -372,6 +374,11 @@ impl NodeAlloc {
             shift,
             top: used,
             used: used as usize,
+            cap: cap as usize,
+            // Let coarsening and edits construct replacements before
+            // releasing the old nodes. Less than one per cent of the
+            // pool, and never more than an eighth of the startup slack.
+            reserve: (cap as usize / 128).min(cap.saturating_sub(used) as usize / 8),
         };
         // what the tree was built with, and what lies beyond the buffer
         a.set(0, used as usize, true);
@@ -380,6 +387,10 @@ impl NodeAlloc {
             a.rescan(page);
         }
         a
+    }
+
+    fn low(&self, margin: usize) -> bool {
+        self.reserve > 0 && self.cap.saturating_sub(self.used) <= self.reserve * margin
     }
 
     fn set(&mut self, from: usize, n: usize, used: bool) {
@@ -951,6 +962,9 @@ pub struct StreamStats {
     pub mats_used: AtomicUsize,
     /// Bytes inside material allocation units held by one or more leaves.
     pub mats_occupied: AtomicUsize,
+    /// The last slots are held for content changes. Some refinements
+    /// may wait until the camera moves and a coarser cut returns space.
+    pub constrained: AtomicBool,
     pub out_of_space: AtomicU64,
     pub passes: AtomicU64,
     /// How far behind the tree is where it is worst: the largest sampled
@@ -1155,6 +1169,8 @@ impl Streamer {
             edit_boxes: Vec::new(),
             gen_angle: init.gen_angle,
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
+            normal_hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
+            reserving: false,
             pending: KeyMap::default(),
             pending_coarsen: KeyMap::default(),
             emptied: SlotMap::default(),
@@ -1351,7 +1367,8 @@ impl Streamer {
         self.shared.idle.store(false, Ordering::Relaxed);
     }
 
-    /// Nothing to do and nothing waiting: the tree matches the camera.
+    /// All schedulable work has reached the camera. Check
+    /// [StreamStats::constrained] for device-limited detail.
     pub fn settled(&self) -> bool {
         self.shared.idle.load(Ordering::Relaxed)
             && self.shared.planned_gen.load(Ordering::Relaxed)
@@ -2249,6 +2266,8 @@ struct Worker {
     palette: Palette,
     gen_angle: f64,
     hysteresis: f64,
+    normal_hysteresis: f64,
+    reserving: bool,
     /// What is being generated right now (see `run`): not handed out
     /// again until it has arrived.
     flying: KeyMap,
@@ -3359,6 +3378,36 @@ impl Worker {
         true
     }
 
+    fn low(&self, margin: usize) -> bool {
+        self.node_alloc.low(margin) || self.mat_alloc.units.low(margin)
+    }
+
+    // First return the extra detail kept behind a moving camera. This
+    // preserves the same sampling angle a fresh build would use. Only if
+    // that proves insufficient, defer speculative splits. Actual edits,
+    // window slabs, continuity probes and coarsening still go through.
+    fn check_room(&mut self) {
+        let was_tight = self.hysteresis != self.normal_hysteresis;
+        let tight = self.low(if was_tight { 8 } else { 4 });
+        let hysteresis = if tight { 1.0 } else { self.normal_hysteresis };
+        let reserve = self.low(if self.reserving { 2 } else { 1 });
+        // Recompute the boundaries on a threshold change. In particular
+        // retry deferred work even when new room came from a stationary
+        // edit, with no camera movement to trigger planning.
+        if self.hysteresis != hysteresis || (self.reserving && !reserve) {
+            self.hysteresis = hysteresis;
+            self.plan_all = true;
+        }
+        self.hold_for_edits(reserve);
+    }
+
+    fn hold_for_edits(&mut self, reserve: bool) {
+        if self.reserving != reserve {
+            self.reserving = reserve;
+            self.shared.stats.constrained.store(reserve, Ordering::Relaxed);
+        }
+    }
+
     /// Take a generated batch into the tree, and queue what that changed
     /// for the GPU.
     fn land(&mut self, results: Vec<(Task, Option<BNode>)>, cam: [f64; 3], built_for: [f64; 3], batch: u64) {
@@ -3396,6 +3445,14 @@ impl Worker {
         while results.peek().is_some() {
             let mut nodes = shared.nodes.write().unwrap();
             for (t, node) in results.by_ref().take(48) {
+                // A single batch can consume the entire margin between
+                // two planning passes. Stop at a whole subtree boundary.
+                if t.kind == Kind::Refine && self.low(1) {
+                    // A later coarsening in this same batch could free
+                    // enough space to resume at the next planning pass.
+                    self.hold_for_edits(true);
+                    continue;
+                }
                 // (made, perhaps, from the world as it was before a
                 // change to it: see `edit_boxes`. Not what was built
                 // again for a change: that is of the world as it was
@@ -3696,6 +3753,7 @@ impl Worker {
     /// Find blocks whose LOD decision changed since the last plan.
     fn plan(&mut self, cam: [f64; 3], pool: &rayon::ThreadPool) {
         use rayon::prelude::*;
+        self.check_room();
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
         let initial = std::mem::take(&mut self.initial);
@@ -3930,7 +3988,11 @@ impl Worker {
         let links = &self.links;
         // still wanted? refresh the priority while at it
         let nodes: &[GpuNode] = &nodes;
+        let reserve = self.reserving;
         let valid = |t: &mut Task| -> bool {
+            if reserve && (t.kind == Kind::Refine || (t.kind == Kind::RefineKids && t.probes == 0)) {
+                return false;
+            }
             let tree = &trees[t.key.tree as usize];
             if t.kind == Kind::Probe {
                 // still exactly an empty slot
@@ -4217,7 +4279,7 @@ impl Worker {
         // runs out - 20-45 thousand refinements turned away over a
         // 1-2 km flight, and the coarsest block waiting at 3.5-4.5 px
         // where it had been 1.3-2.8.)
-        let coarsen_share = coarsen.len().min(if starved { batch_size } else { batch_size / 3 });
+        let coarsen_share = coarsen.len().min(if starved || reserve { batch_size } else { batch_size / 3 });
         // (each check is a walk down the tree: the head of the list is
         // checked on all threads at once)
         let check = |list: &mut [Task]| -> Vec<bool> {
@@ -5274,8 +5336,14 @@ mod shift_tests {
         /// A tree built for `cam` (metres) and handed to a streamer that
         /// keeps exactly what a build makes (no hysteresis).
         fn new(content: Arc<dyn VoxelSource + Send + Sync>, cam: [f64; 3]) -> Self {
+            Self::with_room(content, cam, None)
+        }
+
+        fn with_room(content: Arc<dyn VoxelSource + Send + Sync>, cam: [f64; 3], extra: Option<u32>) -> Self {
             let world = fresh(&content, cam, [0; 3]);
-            let (node_cap, mat_cap) = (world.nodes.len() as u32 * 8 + 4096, world.material_count as u32 * 8 + (1 << 16));
+            let built = world.nodes.len() as u32;
+            let node_cap = built + extra.unwrap_or(built * 7 + 4096);
+            let mat_cap = world.material_count as u32 * 8 + (1 << 16);
             let drawn = Drawn::of(&world, node_cap, mat_cap);
             let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
             let streamer = Streamer::new(StreamInit {
@@ -5664,6 +5732,36 @@ mod shift_tests {
         rig.settle();
 
         assert!(rig.check(true).iter().any(|p| p.block.as_ref().is_some_and(|b| b.2 == [STONE])));
+    }
+
+    #[test]
+    fn tight_streaming_pool_preserves_room_for_world_edits() {
+        let edits = Arc::new(Edited::new(Arc::new(Hills)));
+        let mut high = start();
+        high[1] = 2880.0 / UNITS;
+        let mut rig = Rig::with_room(edits.clone(), high, Some(32 << 10));
+        let limited = |r: &Rig| r.streamer.stats().constrained.load(Ordering::Relaxed);
+        assert!(!limited(&rig));
+        rig.cam = start();
+        rig.settle();
+        assert!(limited(&rig));
+
+        // Put a new sample beside the observer while splits are held.
+        let p = [2130, 2400, 1980];
+        edits.edit(|layer| layer.set(p, STONE));
+        let (lo, hi) = Edited::reach(p, p);
+        rig.streamer.rebuild(0, lo, hi);
+        rig.settle();
+        let tree = laid_out(&rig.drawn, 0, ROOT);
+        assert!(tree.placed.iter().any(|node| {
+            (0..3).all(|i| (node.origin[i]..node.origin[i] + node.size).contains(&p[i]))
+                && node.block.as_ref().is_some_and(|b| b.2 == [STONE])
+        }));
+        assert_eq!(rig.streamer.stats().out_of_space.load(Ordering::Relaxed), 0);
+        rig.cam = high;
+        rig.settle();
+        assert!(!limited(&rig));
+        rig.check(false);
     }
 
     #[test]

@@ -1988,7 +1988,9 @@ impl App {
                     st.nodes_used.load(Relaxed) as f64 / 1e6,
                     st.mats_used.load(Relaxed) as f64 / 1e6,
                     st.mats_occupied.load(Relaxed) as f64 / 1e6,
-                    if st.out_of_space.load(Relaxed) > 0 { " (OUT OF SPACE)" } else { "" },
+                    if st.out_of_space.load(Relaxed) > 0 { " (OUT OF SPACE)" }
+                    else if st.constrained.load(Relaxed) { " (holding room for edits)" }
+                    else { "" },
                 );
             }
             self.last_report = Instant::now();
