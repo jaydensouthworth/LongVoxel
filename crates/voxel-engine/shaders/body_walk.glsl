@@ -96,7 +96,7 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                             tHit = tc;
                             axis = axc;
                             cell = at;
-                            if (ch || (cmeta & META_INLINE_MATERIAL) != 0u) {
+                            if (ch || leafInline(cmeta)) {
                                 mat = cbase;
                             } else {
                                 mat = leafMaterial(cbase, cmeta, 0u);
@@ -115,7 +115,7 @@ bool marchPrefab(uint m, ivec3 dims, vec3 ro, vec3 rd, vec3 inv, float t0, BodyI
                                 tHit = tv;
                                 axis = axv;
                                 cell = at;
-                                if (ch || (cmeta & META_INLINE_MATERIAL) != 0u) {
+                                if (ch || leafInline(cmeta)) {
                                     mat = cbase;
                                 } else {
                                     uint rank = popBelow(cm, vb);

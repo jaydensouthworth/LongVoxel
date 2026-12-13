@@ -4328,10 +4328,10 @@ impl Worker {
                 nodes[idx as usize] = GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: u32::from(material),
-                    meta: crate::world::leaf_meta(avg, class, false, Some(material), false),
+                    meta: crate::world::leaf_meta(avg, class, false, Some(material), crate::world::Palette::Raw),
                 };
             }
-            BNode::Leaf { mask, mut mats, avg, class, sway, pair, .. } => {
+            BNode::Leaf { mask, mut mats, avg, class, sway, palette, .. } => {
                 let off = match mats_at {
                     Some(off) => off,
                     None => {
@@ -4345,9 +4345,9 @@ impl Worker {
                 nodes[idx as usize] = GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: off,
-                    meta: crate::world::leaf_meta(avg, class, sway, None, pair),
+                    meta: crate::world::leaf_meta(avg, class, sway, None, palette),
                 };
-                crate::world::align_leaf_payload(&mut mats, off, pair);
+                crate::world::align_leaf_payload(&mut mats, off, palette != crate::world::Palette::Raw);
                 writes.push(Write {
                     target: Target::Mats,
                     offset: off as u64,

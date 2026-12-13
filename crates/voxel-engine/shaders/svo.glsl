@@ -59,11 +59,22 @@ const uint META_MATERIAL_PAIR = 1u << 29;
 // Specialized off for ordinary raw/single-material worlds. Unspecified
 // pipelines remain able to read independently opened compact geometry.
 layout(constant_id = 7) const bool MATERIAL_PAIRS = true;
+bool leafInline(uint meta) {
+    if (!MATERIAL_PAIRS) return (meta & META_INLINE_MATERIAL) != 0u;
+    return (meta & (META_INLINE_MATERIAL | META_MATERIAL_PAIR)) == META_INLINE_MATERIAL;
+}
 
 // The occupancy mask still selects the occupied voxels of a single-material leaf.
 uint leafMaterial(uint base, uint meta, uint rank) {
-    if ((meta & META_INLINE_MATERIAL) != 0u) return base;
+    if (leafInline(meta)) return base;
     bool pair = MATERIAL_PAIRS && (meta & META_MATERIAL_PAIR) != 0u;
+    if (pair && (meta & META_INLINE_MATERIAL) != 0u) {
+        uint start = (base + 3u) >> 2;
+        uint ids = mats[start];
+        uint choices = mats[start + 1u + (rank >> 4)];
+        uint pick = (choices >> (2u * (rank & 15u))) & 3u;
+        return (ids >> (8u * pick)) & 255u;
+    }
     uint address = base + rank;
     uint index = pair ? ((base + 3u) >> 2) + (rank >> 4) : (address >> 2);
     uint word = mats[index];
@@ -145,8 +156,14 @@ struct Hit {
 #endif
 };
 
-// The eight bytes at `at` in the material bytes: a leaf's sway mask.
-uvec2 swayMask(uint at) {
+// The wind mask follows the logical payload, before the alignment tail.
+uvec2 swayMask(uint base, uint meta, uint cells) {
+    if (MATERIAL_PAIRS && (meta & META_MATERIAL_PAIR) != 0u) {
+        uint first = ((base + 3u) >> 2) + ((cells + 15u) >> 4);
+        if ((meta & META_INLINE_MATERIAL) != 0u) first++;
+        return uvec2(mats[first], mats[first + 1u]);
+    }
+    uint at = base + cells;
     uint w = at >> 2, sh = (at & 3u) * 8u;
     uint a = mats[w], b = mats[w + 1u];
     if (sh == 0u) return uvec2(a, b);
@@ -462,7 +479,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                     down = cV > tc * lodK;
                 } else if ((ch.meta & META_SWAY) != 0u && tc < reach + 2.0) {
                     uint cells = uint(bitCount(ch.mask.x) + bitCount(ch.mask.y));
-                    uvec2 go = swayGo(swayMask(ch.base + cells));
+                    uvec2 go = swayGo(swayMask(ch.base, ch.meta, cells));
                     // The layers of the leaf the ray passes through (it
                     // goes down the mirrored tree): has one of them such
                     // a voxel? Over the blades' heads - most of a
@@ -731,7 +748,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
 // (traceOcc, a leaf just read: without its voxels that sway, if asked)
 #define OCC_PAST_SLIGHT \
     if (pastSlight && (node.meta & (META_LEAF | META_SWAY)) == (META_LEAF | META_SWAY)) { \
-        node.mask &= ~swayMask(node.base + uint(bitCount(node.mask.x) + bitCount(node.mask.y))); \
+        node.mask &= ~swayMask(node.base, node.meta, uint(bitCount(node.mask.x) + bitCount(node.mask.y))); \
         node.meta |= META_SWAYED; \
     }
 // Any-hit occlusion query over [tStart, tCap]. The same walk as traceSVO,

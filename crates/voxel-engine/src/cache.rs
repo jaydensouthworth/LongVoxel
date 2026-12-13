@@ -9,8 +9,10 @@ use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 const INLINE_FORMAT: u64 = 0x4C56_5758_0009;
-/// Latest supported world-cache layout.
-pub const FORMAT: u64 = 0x4C56_5758_000A;
+const PAIR_FORMAT: u64 = 0x4C56_5758_000A;
+/// Compatible reader for v10 pair leaves. A v11 compact world may also
+/// contain four-material leaves and packed leaves with a wind mask.
+pub const FORMAT: u64 = 0x4C56_5758_000B;
 
 pub fn storage_format(material_pairs: bool) -> u64 {
     if material_pairs { FORMAT } else { INLINE_FORMAT }
@@ -19,7 +21,7 @@ pub fn storage_format(material_pairs: bool) -> u64 {
 // v8 uses packed material leaves and v9 also supports inline single materials.
 // The header, node words and compressed pieces of both versions remain readable.
 fn can_read(format: u64) -> bool {
-    matches!(format, 0x4C56_5758_0008 | INLINE_FORMAT | FORMAT)
+    matches!(format, 0x4C56_5758_0008 | INLINE_FORMAT | PAIR_FORMAT | FORMAT)
 }
 
 /// Files kept per kind of tree: the last sets of build parameters used.
@@ -281,7 +283,7 @@ pub fn load(path: &Path, key: u64) -> Result<World> {
     // (read: among the last used)
     let _ = file.set_modified(std::time::SystemTime::now());
     Ok(World {
-        material_pairs: format == FORMAT,
+        material_pairs: matches!(format, PAIR_FORMAT | FORMAT),
         nodes,
         materials_packed,
         normals_packed,
@@ -314,6 +316,15 @@ mod tests {
         let bytes = bytemuck::cast_slice(&loaded.materials_packed);
         assert_eq!(loaded.nodes[0].leaf_material(bytes, 0), 9);
         assert_eq!(loaded.nodes[0].leaf_material(bytes, 7), 241);
+        // A v10 pair still decodes when the new writer can also emit
+        // quads. Its header must request the compact shader variant.
+        let mut old = std::fs::read(&file).unwrap();
+        old[..8].copy_from_slice(&PAIR_FORMAT.to_le_bytes());
+        std::fs::write(&file, old).unwrap();
+        let legacy = load(&file, 2).unwrap();
+        assert!(legacy.material_pairs);
+        let bytes = bytemuck::cast_slice(&legacy.materials_packed);
+        assert_eq!(legacy.nodes[0].leaf_material(bytes, 6), 9);
         world.nodes[0].meta = crate::world::META_LEAF;
         world.nodes[0].base = 0;
         world.material_pairs = false;

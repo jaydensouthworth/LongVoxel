@@ -2,6 +2,20 @@
 
 Set `LV_MATERIAL_PAIRS=1` to use compact leaves on a memory-constrained world. This saved **288,604,604 additional bytes** in the complete Alpine geometry. The RTX 2080 SUPER measured a small decoding cost. Ordinary worlds use the raw/single-material path. The 250 FPS full-rate Alpine floor remains unqualified.
 
+## Current compact layout
+
+The measurements below cover the original v10 pair format. The compact
+writer now uses v11. Each group of up to sixteen occupied cells can have
+its own pair of material IDs. If a group needs more, the writer tries one
+shared four-material palette with two bits per occupied cell. It keeps
+raw bytes whenever the packed representation, including alignment, would
+be as large or larger. Both encodings can carry a wind mask. Occupancy,
+ray cut distances and the finest voxel size stay the same.
+
+The ordinary writer still produces v9. Readers accept v8 through v11,
+including existing pair caches. A compact world enables compact decoding
+even when the process is building new geometry in the ordinary layout.
+
 ## Full Alpine
 
 The ordinary CPU scene builder generated both full trees in 60.5 and 36.3 seconds using four Rayon workers, including flattening and excluding cache writes. The 65.536 km near window has 6.25 cm finest voxels. The 4,194.304 km far window has 16 m finest voxels. These dimensions describe the constructed camera windows. The editor and procedural world can move beyond them.

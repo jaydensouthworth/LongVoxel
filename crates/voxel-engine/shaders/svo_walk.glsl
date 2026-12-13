@@ -228,7 +228,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                     // changed, in the walk's own copy of the node, and
                     // marked as not the leaf's as stored.
                     uint cells = uint(bitCount(node.mask.x) + bitCount(node.mask.y));
-                    node.mask &= ~swayGo(swayMask(node.base + cells));
+                    node.mask &= ~swayGo(swayMask(node.base, node.meta, cells));
                     node.meta |= META_SWAYED;
                 }
 #endif

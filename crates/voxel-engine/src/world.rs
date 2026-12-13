@@ -27,10 +27,14 @@ pub const META_HOMOG: u32 = 1 << 30;
 /// said by a mask kept after the leaf's materials (see `BNode::Leaf`).
 /// (The bits of a homogeneous node's `res`, which a leaf has no use for.)
 pub const META_SWAY: u32 = 1 << 26;
-/// Only on leaves: each occupied cell has the material ID stored in `base`.
+/// On leaves, bits 28 and 29 select the material storage. 00 uses
+/// occupied bytes, 01 names one material in `base`, 10 a pair per
+/// group, and 11 a four-entry palette shared by the whole leaf.
 pub const META_INLINE_MATERIAL: u32 = 1 << 28;
 /// Four bytes encode the palette and occupancy-rank choices for sixteen cells.
 pub const META_MATERIAL_PAIR: u32 = 1 << 29;
+pub const META_MATERIAL_QUAD: u32 = META_INLINE_MATERIAL | META_MATERIAL_PAIR;
+const MATERIAL_FORMAT: u32 = META_MATERIAL_QUAD;
 
 /// Opt-in storage format for memory-constrained worlds. Immutable for one process
 /// so initial builds, background refinements and edit packets agree on the layout.
@@ -51,17 +55,22 @@ pub fn material_pairs_default(prefer: bool) -> bool {
 
 /// Bytes in the material buffer owned by this leaf. Inline leaves use none.
 pub fn leaf_bytes(mask: u64, meta: u32) -> usize {
-    if meta & META_INLINE_MATERIAL != 0 {
+    if meta & MATERIAL_FORMAT == META_INLINE_MATERIAL {
         return 0;
     }
     let cells = mask.count_ones() as usize;
+    let sway = if meta & META_SWAY != 0 { 8 } else { 0 };
     if meta & META_MATERIAL_PAIR != 0 {
         // A byte allocator can place the block at any offset. Reserve up to
         // three bytes of padding so all palette groups are word aligned.
-        3 + 4 * cells.div_ceil(16)
+        3 + 4 * cells.div_ceil(16) + quad_bytes(meta) + sway
     } else {
-        cells + if meta & META_SWAY != 0 { 8 } else { 0 }
+        cells + sway
     }
+}
+
+fn quad_bytes(meta: u32) -> usize {
+    if meta & MATERIAL_FORMAT == META_MATERIAL_QUAD { 4 } else { 0 }
 }
 
 #[repr(C)]
@@ -75,12 +84,17 @@ pub struct GpuNode {
 impl GpuNode {
     /// Exact material of occupied cell `rank` of a leaf, in stored mask order.
     pub fn leaf_material(&self, bytes: &[u8], rank: u32) -> u8 {
-        if self.meta & META_INLINE_MATERIAL != 0 {
+        if self.meta & MATERIAL_FORMAT == META_INLINE_MATERIAL {
             return self.base as u8;
         }
         let base = self.base as usize;
         if self.meta & META_MATERIAL_PAIR != 0 {
-            let at = base.next_multiple_of(4) + 4 * (rank as usize / 16);
+            let start = base.next_multiple_of(4);
+            let at = start + 4 * (rank as usize / 16);
+            if self.meta & MATERIAL_FORMAT == META_MATERIAL_QUAD {
+                let byte = bytes[at + 4 + (rank as usize % 16) / 4];
+                return bytes[start + ((byte >> (2 * (rank % 4))) & 3) as usize];
+            }
             let choices = u16::from_le_bytes([bytes[at + 2], bytes[at + 3]]);
             return bytes[at + usize::from((choices >> (rank % 16)) & 1)];
         }
@@ -103,7 +117,7 @@ impl GpuNode {
 
     /// The base word is a material ID on a homogeneous block or a single-material leaf.
     pub fn has_direct_material(&self) -> bool {
-        self.meta & META_HOMOG != 0 || self.meta & (META_LEAF | META_INLINE_MATERIAL) == (META_LEAF | META_INLINE_MATERIAL)
+        self.meta & META_HOMOG != 0 || self.meta & (META_LEAF | MATERIAL_FORMAT) == (META_LEAF | META_INLINE_MATERIAL)
     }
 }
 
@@ -227,6 +241,11 @@ fn log4(cell: i64) -> u8 {
     (cell.trailing_zeros() / 2) as u8
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Palette {
+    Raw, Pair, Quad,
+}
+
 pub(crate) enum BNode {
     /// A link to a prefab block (see [`PrefabTable`]).
     Shared { link: SharedNode, avg: [f32; 3], normal: [f32; 3], class: u8 },
@@ -234,9 +253,9 @@ pub(crate) enum BNode {
     /// mask's bits - and, if `sway`, eight bytes more: the mask (little
     /// end first) of the cells that move in the wind. When all occupied
     /// cells use one non-swaying material, `inline` holds it and `mats` is empty.
-    /// For a non-swaying palette pair, `mats` holds 16-cell words plus three
-    /// padding bytes. Their alignment is fixed once the allocation base is known.
-    Leaf { mask: u64, mats: Vec<u8>, inline: Option<u8>, pair: bool, avg: [f32; 3], normal: [f32; 3], class: u8, sway: bool },
+    /// Both palettes hold 16-cell words followed by any sway mask and
+    /// three padding bytes. Align when the allocation base is known.
+    Leaf { mask: u64, mats: Vec<u8>, inline: Option<u8>, palette: Palette, avg: [f32; 3], normal: [f32; 3], class: u8, sway: bool },
     /// `res`: see [`homog_res`]. A block that sampled as full at a coarse
     /// resolution may still have structure at a finer one.
     Homog { material: u8, avg: [f32; 3], normal: [f32; 3], class: u8, res: u8 },
@@ -509,20 +528,21 @@ fn sample(
     }
     let n = len as f32;
     let mostly_clear = clear as f32 * 2.0 > n;
-    let (inline, pair, compact) = if sway_mask != 0 {
-        compact[len..len + 8].copy_from_slice(&sway_mask.to_le_bytes());
-        (None, false, compact[..len + 8].to_vec())
-    } else if compact[..len].iter().all(|&m| m == compact[0]) {
-        (Some(compact[0]), false, Vec::new())
-    } else if let Some(words) = material_pairs_enabled().then(|| pack_material_pair(&compact[..len])).flatten() {
-        (None, true, words)
+    let (inline, palette, compact) = if sway_mask == 0 && compact[..len].iter().all(|&m| m == compact[0]) {
+        (Some(compact[0]), Palette::Raw, Vec::new())
+    } else if let Some((palette, words)) = material_pairs_enabled().then(|| pack_leaf(&compact[..len], sway_mask)).flatten() {
+        (None, palette, words)
     } else {
-        (None, false, compact[..len].to_vec())
+        if sway_mask != 0 {
+            compact[len..len + 8].copy_from_slice(&sway_mask.to_le_bytes());
+            len += 8;
+        }
+        (None, Palette::Raw, compact[..len].to_vec())
     };
     Some(BNode::Leaf {
         mask,
         inline,
-        pair,
+        palette,
         sway: sway_mask != 0,
         class: if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
             | if mostly_clear { CLASS_CLEAR } else { 0 },
@@ -735,40 +755,80 @@ pub(crate) fn meta_of(avg: [f32; 3], flags: u32, class: u8, res: u8) -> u32 {
 
 // Each group is one GPU load: two material IDs followed by sixteen selection
 // bits. Refuse payloads that do not save space, including the alignment budget.
-fn pack_material_pair(mats: &[u8]) -> Option<Vec<u8>> {
-    let groups = mats.len().div_ceil(16);
-    if 4 * groups + 3 >= mats.len() { return None; }
-    // Each word carries its own two IDs. A leaf spanning canopy, a
-    // trunk and turf can often use this format even though it contains
-    // more than two materials. Don't allocate until every group fits.
-    let mut words = [0u8; 4 * 4 + 3];
+fn pair_words(mats: &[u8], words: &mut [u8]) -> bool {
+    // IDs belong to the word. The next one may have a different pair.
     for (group, cells) in mats.chunks(16).enumerate() {
         let a = cells[0];
         let mut b = a;
         let mut choices = 0u16;
         for (i, &material) in cells.iter().enumerate().skip(1) {
             if material == a { continue; }
-            if b != a && material != b { return None; }
+            if b != a && material != b { return false; }
             b = material;
             choices |= 1 << i;
         }
         let [lo, hi] = choices.to_le_bytes();
         words[group * 4..][..4].copy_from_slice(&[a, b, lo, hi]);
     }
-    Some(words[..4 * groups + 3].to_vec())
+    true
 }
 
-pub(crate) fn align_leaf_payload(mats: &mut [u8], base: u32, pair: bool) {
-    if pair {
+fn pack_leaf(mats: &[u8], sway: u64) -> Option<(Palette, Vec<u8>)> {
+    let mut len = 4 * mats.len().div_ceil(16);
+    if len + 3 >= mats.len() { return None; }
+    let mut words = [0u8; 4 + 16 + 8 + 3];
+    let format = if pair_words(mats, &mut words) {
+        Palette::Pair
+    } else {
+        len += 4;
+        if len + 3 >= mats.len() { return None; }
+        // Overwrite every word (the pair attempt may be partly complete).
+        words[..4].fill(0);
+        let mut size = 0;
+        for (j, group) in mats.chunks(16).enumerate() {
+            let mut choices = 0u32;
+            for (i, &m) in group.iter().enumerate() {
+                let mut k = 0;
+                while k < size && words[k] != m { k += 1; }
+                if k == size {
+                    if k == 4 { return None; }
+                    words[k] = m;
+                    size += 1;
+                }
+                choices |= (k as u32) << (2 * i);
+            }
+            let start = (j + 1) * 4;
+            words[start..start + 4].copy_from_slice(&choices.to_le_bytes());
+        }
+        Palette::Quad
+    };
+    if sway != 0 {
+        words[len..len + 8].copy_from_slice(&sway.to_le_bytes());
+        len += 8;
+    }
+    Some((format, words[..len + 3].to_vec()))
+}
+
+#[cfg(test)]
+fn pack_material_pair(mats: &[u8]) -> Option<Vec<u8>> {
+    pack_leaf(mats, 0).filter(|v| v.0 == Palette::Pair).map(|v| v.1)
+}
+
+pub(crate) fn align_leaf_payload(mats: &mut [u8], base: u32, packed: bool) {
+    if packed {
         mats.rotate_right((base.wrapping_neg() & 3) as usize);
     }
 }
 
-pub(crate) fn leaf_meta(avg: [f32; 3], class: u8, sway: bool, inline: Option<u8>, pair: bool) -> u32 {
+pub(crate) fn leaf_meta(avg: [f32; 3], class: u8, sway: bool, inline: Option<u8>, palette: Palette) -> u32 {
     let flags = META_LEAF
         | if sway { META_SWAY } else { 0 }
         | if inline.is_some() { META_INLINE_MATERIAL } else { 0 }
-        | if pair { META_MATERIAL_PAIR } else { 0 };
+        | match palette {
+            Palette::Raw => 0,
+            Palette::Pair => META_MATERIAL_PAIR,
+            Palette::Quad => META_MATERIAL_QUAD,
+        };
     meta_of(avg, flags, class, 0)
 }
 
@@ -793,14 +853,14 @@ fn emit(
                 normal = link.normal;
                 link.node
             }
-            BNode::Leaf { mask, mats: mut m, inline, pair, avg, class, sway, .. } => {
+            BNode::Leaf { mask, mats: mut m, inline, palette, avg, class, sway, .. } => {
                 let base = mats.len() as u32;
-                align_leaf_payload(&mut m, base, pair);
+                align_leaf_payload(&mut m, base, palette != Palette::Raw);
                 mats.extend_from_slice(&m);
                 GpuNode {
                     mask: [mask as u32, (mask >> 32) as u32],
                     base: inline.map_or(base, u32::from),
-                    meta: leaf_meta(avg, class, sway, inline, pair),
+                    meta: leaf_meta(avg, class, sway, inline, palette),
                 }
             }
             BNode::Homog { material, avg, class, res, .. } => GpuNode {
@@ -939,13 +999,13 @@ fn spread(node: BNode, t: &Tally, rec: &mut GpuNode, normal: &mut u16, span: Spa
             *normal = link.normal;
             *rec = link.node;
         }
-        BNode::Leaf { mask, mats: m, inline, pair, avg, class, sway, .. } => {
+        BNode::Leaf { mask, mats: m, inline, palette, avg, class, sway, .. } => {
             span.mats.copy_from_slice(&m);
-            align_leaf_payload(span.mats, span.mat_at as u32, pair);
+            align_leaf_payload(span.mats, span.mat_at as u32, palette != Palette::Raw);
             *rec = GpuNode {
                 mask: [mask as u32, (mask >> 32) as u32],
                 base: inline.map_or(span.mat_at as u32, u32::from),
-                meta: leaf_meta(avg, class, sway, inline, pair),
+                meta: leaf_meta(avg, class, sway, inline, palette),
             };
         }
         BNode::Homog { material, avg, class, res, .. } => {
@@ -1607,6 +1667,46 @@ mod leaf_material_tests {
         }
         original[56] = 98;
         assert!(pack_material_pair(&original).is_none());
+    }
+
+    #[test]
+    fn four_material_groups_and_wind_round_trip_at_every_alignment() {
+        for len in 2..=64usize {
+            let mask = u64::MAX >> (64 - len);
+            for unique in [1, 2, 3, 4, 5] {
+                let original: Vec<u8> = (0..len)
+                    .map(|i| [10, 255, 7, 102, 18][i % unique])
+                    .collect();
+                for wind in [0, 0x801008438fffc331 & mask] {
+                    let packed = pack_leaf(&original, wind);
+                    let fits = 4 * len.div_ceil(16) + 3 + if unique > 2 { 4 } else { 0 } < len;
+                    assert_eq!(packed.is_some(), unique < 5 && fits);
+                    let Some((palette, encoded)) = packed else { continue };
+                    let meta = leaf_meta([0.; 3], 0, wind != 0, None, palette);
+                    assert_eq!(leaf_bytes(mask, meta), encoded.len());
+                    for base in 0..4 {
+                        let n = GpuNode { base, mask: [mask as u32, (mask >> 32) as u32], meta };
+                        assert!(!n.has_direct_material());
+                        let mut block = encoded.clone();
+                        align_leaf_payload(&mut block, base, true);
+                        let mut bytes = vec![0; base as usize];
+                        bytes.extend(block);
+                        let logical = n.leaf_payload(&bytes);
+                        assert_eq!(logical, &encoded[..encoded.len() - 3]);
+                        if wind != 0 { assert!(logical.ends_with(&wind.to_le_bytes())); }
+                        for (k, &mat) in original.iter().enumerate() {
+                            assert_eq!(n.leaf_material(&bytes, k as u32), mat);
+                        }
+                    }
+                }
+            }
+        }
+        // Three complete pair words followed by a third colour. The
+        // rejected layout must leave no bits in the new palette.
+        let mut table = [10; 64];
+        table[50..54].fill(20);
+        table[60] = 30;
+        assert_eq!(pack_leaf(&table, 0).unwrap().0, Palette::Quad);
     }
 
     #[test]
