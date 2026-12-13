@@ -35,6 +35,11 @@ pub struct Pillar<'a> {
     start: usize,
 }
 impl Pillar<'_> {
+    /// Occupied half-open intervals, in increasing height order.
+    pub fn runs(&self) -> impl ExactSizeIterator<Item = (i32, i32, u8)> + '_ {
+        self.spans[self.start..].iter().map(|s| (s.lo, s.hi, s.mat))
+    }
+
     #[inline]
     pub fn top(&self) -> Option<i32> {
         (self.spans.len() > self.start).then(|| self.spans.last().unwrap().hi)

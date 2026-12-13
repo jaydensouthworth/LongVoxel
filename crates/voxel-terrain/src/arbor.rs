@@ -1,7 +1,9 @@
 //! Reusable, column-sampled tree geometry. A species author places
 //! limbs and groups of leaves in model metres. Instances can share a
 //! model with distinct scales, orientations and material palettes.
+mod baked;
 use super::Pillar;
+pub use baked::BakedArbor;
 use glam::{Vec2, Vec3, Vec3Swizzles};
 use voxel_engine::VOXEL_SIZE_M;
 
@@ -23,7 +25,10 @@ struct Limb {
 struct Tuft {
     center: Vec3,
     radii: Vec3,
-    inv: Vec2,
+    major: Vec2,
+    minor: Vec2,
+    rise: f32,
+    porous: bool,
     salt: u32,
 }
 /// An arbitrary arrangement of tapering branches and porous ellipsoids.
@@ -117,10 +122,44 @@ impl Arbor {
         self.tufts.push(Tuft {
             center,
             radii,
-            inv: radii.xz().recip(),
+            major: Vec2::X / radii.x,
+            minor: Vec2::Y / radii.z,
+            rise: 0.,
+            porous: false,
             salt,
         });
     }
+    /// A spray of leaves following a branch. The horizontal projection
+    /// is an ellipse from base to tip with `width` as its full cross span.
+    /// Leaves follow the slope of the branch, with a vertical spread of
+    /// `depth`. All lengths are in metres.
+    pub fn spray(&mut self, base: Vec3, tip: Vec3, width: f32, depth: f32, salt: u32) {
+        assert!(base.is_finite() && tip.is_finite() && width.is_finite() && depth.is_finite());
+        assert!(width > 0. && depth > 0.);
+        let delta = (tip - base) * 0.5;
+        let across = delta.xz().try_normalize().unwrap_or(Vec2::X).perp();
+        let along = delta.xz().length();
+        if along < 1e-5 {
+            self.tuft(
+                (base + tip) * 0.5,
+                Vec3::new(width * 0.5, delta.y.abs() + depth * 0.5, width * 0.5),
+                salt,
+            );
+            return;
+        }
+        let reach = delta.xz().abs() + across.abs() * (0.5 * width);
+        self.bins = None;
+        self.tufts.push(Tuft {
+            center: (base + tip) * 0.5,
+            radii: Vec3::new(reach.x, depth * 0.5, reach.y),
+            major: delta.xz() / (along * along),
+            minor: across * (2. / width),
+            rise: delta.y,
+            porous: true,
+            salt,
+        });
+    }
+
     /// Index the horizontal reach of each part of a frequently reused
     /// tree. This does not change paint order or resolution. Adding a
     /// limb or tuft discards the index until the next call.
@@ -229,13 +268,16 @@ impl Arbor {
         let p = (xz * 5.).floor().as_ivec2();
         let key = (p.x as u32).wrapping_mul(0x9e3779b9) ^ (p.y as u32).wrapping_mul(0xd1b54a35);
         for t in candidates(&self.tufts, bin.map(|b| b.tufts.as_slice())) {
-            let rr = ((xz - t.center.xz()) * t.inv).length_squared();
+            let local = xz - t.center.xz();
+            let u = local.dot(t.major);
+            let rr = u * u + local.dot(t.minor).powi(2);
             if rr >= 1. {
                 continue;
             }
             let extent = (1. - rr).sqrt() * t.radii.y;
-            let bottom = at(t.center.y - extent);
-            let top = at(t.center.y + extent);
+            let center = t.center.y + u * t.rise;
+            let bottom = at(center - extent);
+            let top = at(center + extent);
             if step >= 16 {
                 // Use the same model-space clumps and expected porosity
                 // as the finer shells. A solid, flat-coloured ellipsoid
@@ -244,27 +286,44 @@ impl Arbor {
                 let gap = (s & 1023) as f32 * (0.41 / 1023.);
                 if rr + gap < 1. {
                     let v = (1. - rr - gap).sqrt() * t.radii.y;
-                    let middle = at(t.center.y);
+                    let middle = at(center);
                     let light = ((s >> 30) as usize) + 2;
-                    c.fill(at(t.center.y - v), middle, palette.leaves[light - 1]);
-                    c.fill(middle, at(t.center.y + v), palette.leaves[light + 1]);
+                    c.fill(at(center - v), middle, palette.leaves[light - 1]);
+                    c.fill(middle, at(center + v), palette.leaves[light + 1]);
                 }
                 continue;
             }
             // Changing only the rim height produces vertical streaks
             // several metres long. Test small volumes in all three axes.
             // Deep leaves stay connected and the shell breaks into sprays.
-            let cell = (0.172 * n).round().clamp(2., 6.) as i32;
+            let cell = if t.porous {
+                1
+            } else {
+                (0.172 * n).round().clamp(2., 6.) as i32
+            };
             let z = mix(t.salt ^ key);
+            let fine = if t.porous {
+                let q = (xz * n).floor().as_ivec2();
+                mix(z
+                    ^ (q.x as u32).wrapping_mul(0x5bd1e995)
+                    ^ (q.y as u32).wrapping_mul(0x27d4eb2f))
+            } else {
+                z
+            };
             let mut low = bottom;
             while low < top {
                 let k = (low - base).div_euclid(cell);
                 let high = (base + (k + 1) * cell).min(top);
-                let v =
-                    (((low - base) + (high - base)) as f32 * (0.5 / n) - t.center.y) / t.radii.y;
-                let s = mix(z ^ (k as u32).wrapping_mul(0xa511e9b3));
+                let v = (((low - base) + (high - base)) as f32 * (0.5 / n) - center) / t.radii.y;
+                let s = mix(fine ^ (k as u32).wrapping_mul(0xa511e9b3));
                 let energy = rr + v * v;
-                let bite = (s & 1023) as f32 * (0.41 / 1023.);
+                let bite = if t.porous {
+                    // Holes at twig scale, then a finer broken fringe.
+                    let group = mix(z ^ (k.div_euclid(3) as u32).wrapping_mul(0xd1b54a35));
+                    (group & 255) as f32 * (0.48 / 255.) + (s & 255) as f32 * (0.75 / 255.) - 0.21
+                } else {
+                    (s & 1023) as f32 * (0.41 / 1023.)
+                };
                 if energy + bite <= 1. {
                     let tone = ((s >> 30) as i32
                         + 2

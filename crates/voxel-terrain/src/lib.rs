@@ -1,7 +1,7 @@
 //! Optional, deterministic preprocessing for procedural terrain. Operations
 //! are independent of the renderer and can run in source or asset workers.
 mod arbor;
-pub use arbor::{Arbor, Foliage};
+pub use arbor::{Arbor, BakedArbor, Foliage};
 mod filter;
 pub use filter::{limit_grade, relax_grade, smooth};
 mod drainage;
