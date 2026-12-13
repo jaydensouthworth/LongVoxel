@@ -782,7 +782,12 @@ fn uniform_cut(near: f64, far: f64, slot_cell: f64) -> Option<usize> {
         if cell >= slot_cell {
             break;
         }
-        if (i == 0 || cell < near) && far <= 4. * cell {
+        // For a single split the parent alone chooses to subdivide,
+        // from its nearest point. Every child then stops (at size 4,
+        // or because even the nearest child is too far to split).
+        // Deeper cuts must guarantee that *all* parents subdivide.
+        let split = if 4. * cell == slot_cell { near } else { far };
+        if (i == 0 || cell < near) && split <= 4. * cell {
             return Some(i);
         }
     }
@@ -915,6 +920,8 @@ struct Task {
     kind: Kind,
     /// `RefineKids`: which children (bit = x + 4y + 16z).
     kids: u64,
+    /// Missing siblings to build at the full target resolution.
+    probes: u64,
     /// How wrong the block is: sampled cell size over the pixel footprint.
     prio: f32,
     /// Levels to build below the node (refine).
@@ -1889,7 +1896,12 @@ impl PlanCtx<'_> {
             origin,
             size,
         };
-        let mut group: Option<Task> = None;
+        // Keep any outstanding group's depth. New refinements at
+        // other depths can then go out individually without replacing
+        // outstanding probes for missing siblings.
+        let mut group = self.pending.get(&own)
+            .filter(|w| w.kind == Kind::RefineKids)
+            .map(|w| Task { kids: 0, probes: 0, ..*w });
         let mut left = mask;
         while left != 0 {
             // Only what is there: empty stays empty. A block that refining
@@ -1943,6 +1955,7 @@ impl PlanCtx<'_> {
                             levels: 0,
                             cell: 0.0,
                             kids: 0,
+                            probes: 0,
                         });
                     }
                 } else if deep {
@@ -1963,6 +1976,7 @@ impl PlanCtx<'_> {
                         levels: 0,
                         cell: 0.0,
                         kids: 0,
+                        probes: 0,
                     });
                 }
             } else if let Some(sc) = sampled_cell(c, cell) {
@@ -1987,6 +2001,7 @@ impl PlanCtx<'_> {
                             key: own,
                             kind: Kind::RefineKids,
                             kids: 0,
+                            probes: 0,
                             prio: 0.0,
                             levels,
                             cell: sc as f32,
@@ -2005,6 +2020,7 @@ impl PlanCtx<'_> {
                             key,
                             kind: Kind::Refine,
                             kids: 0,
+                            probes: 0,
                             prio,
                             levels,
                             cell: sc as f32,
@@ -2156,13 +2172,33 @@ impl PlanCtx<'_> {
                 // that a block that shows nothing is there before it is
                 // wanted. More of the moving picture was behind for it,
                 // not less: see `KEEP_EMPTY_TO` in place.rs.)
+                let prio = (ccell / (d * ga).max(1e-9)) as f32;
+                // Batch missing siblings at the last two resolutions.
+                // Each still gets a full probe, independent of the depth
+                // of the refinements. Keep potentially large subtrees
+                // separate so the pool can spread their work.
+                if cell == 16 || (cell == 64 && d * ga > 4.) {
+                    let g = group.get_or_insert(Task {
+                        key: own,
+                        kind: Kind::RefineKids,
+                        kids: 0,
+                        probes: 0,
+                        levels: 1,
+                        cell: ccell as f32,
+                        prio,
+                    });
+                    g.probes |= 1u64 << bit;
+                    g.prio = g.prio.max(prio);
+                    continue;
+                }
                 out.push(Task {
                     key,
                     kind: Kind::Probe,
-                    prio: (ccell / (d * ga).max(1e-9)) as f32,
+                    prio,
                     levels: u32::MAX,
                     cell: 0.0,
                     kids: 0,
+                    probes: 0,
                 });
             }
         }
@@ -2171,9 +2207,10 @@ impl PlanCtx<'_> {
             for w in [self.pending.get(&own), self.flying.get(&own)].into_iter().flatten() {
                 if w.kind == Kind::RefineKids && w.levels == g.levels && w.cell == g.cell {
                     g.kids &= !w.kids;
+                    g.probes &= !w.probes;
                 }
             }
-            if g.kids != 0 {
+            if g.kids | g.probes != 0 {
                 out.push(g);
             }
         }
@@ -2777,21 +2814,29 @@ impl Worker {
             use rayon::prelude::*;
             let t0 = std::time::Instant::now();
             let (trees, reg): (&[TreeDesc], &MaterialRegistry) = (&trees, &reg);
-            // (Every task a job of its own: the list runs from the
-            // heaviest - a parent's worth of blocks to build - to
-            // coarsenings that take microseconds, and split by
-            // position alone it leaves one thread with all the work.)
+            // A stack of blocks in the same column often needs just
+            // one surface query. Give the generation workers neighbouring
+            // tasks together after priority selection. Process small
+            // blocks before their ancestors within this batch.
+            let mut batch = batch;
+            batch.sort_unstable_by_key(|t| {
+                let [x, y, z] = t.key.origin;
+                (t.key.tree, t.key.size, z, x, y)
+            });
             let results: Vec<(Task, Option<BNode>)> = batch
                 .into_par_iter()
-                .with_max_len(1)
+                .with_max_len(16)
                 .flat_map_iter(|t| {
                     let tree = &trees[t.key.tree as usize];
                     if t.kind == Kind::RefineKids {
                         // each child named, as a refinement of its own
                         let cs = t.key.size / 4;
                         return (0..64i64)
-                            .filter(|b| t.kids >> b & 1 == 1)
+                            // Y varies fastest to reuse vertical spans in the source.
+                            .map(|i| (i & 48) | (i & 3) << 2 | ((i >> 2) & 3))
+                            .filter(|b| (t.kids | t.probes) >> b & 1 == 1)
                             .map(|b| {
+                                let probe = t.probes >> b & 1 != 0;
                                 let o = [
                                     t.key.origin[0] + (b & 3) * cs,
                                     t.key.origin[1] + ((b >> 2) & 3) * cs,
@@ -2803,11 +2848,14 @@ impl Worker {
                                         origin: o,
                                         size: cs,
                                     },
-                                    kind: Kind::Refine,
+                                    kind: if probe { Kind::Probe } else { Kind::Refine },
+                                    levels: if probe { u32::MAX } else { t.levels },
                                     kids: 0,
+                                    probes: 0,
                                     ..t
                                 };
-                                let node = subdivide(
+                                let build = if probe { build_node } else { subdivide };
+                                let node = build(
                                     tree.source.as_ref(),
                                     &BuildParams {
                                         depth: tree.depth,
@@ -2818,7 +2866,7 @@ impl Worker {
                                     reg,
                                     o,
                                     cs,
-                                    t.levels,
+                                    kid.levels,
                                     None,
                                 );
                                 (kid, node)
@@ -2896,7 +2944,7 @@ impl Worker {
                 self.pending_coarsen.remove(&key);
                 self.pending.insert(
                     key,
-                    Task { key, kind: Kind::Rebuild, prio, levels: u32::MAX, cell: 0.0, kids: 0 },
+                    Task { key, kind: Kind::Rebuild, prio, levels: u32::MAX, cell: 0.0, kids: 0, probes: 0 },
                 );
                 self.fresh.push(key);
             }
@@ -3261,7 +3309,7 @@ impl Worker {
         let mut queue = |origin: [i64; 3], size: i64, pending: &mut KeyMap, fresh: &mut Vec<Key>| {
             let key = Key { tree: t, origin, size };
             let prio = (1e30 / (1.0 + aabb_dist(&anchor, origin, size))) as f32;
-            pending.insert(key, Task { key, kind: Kind::Rebuild, prio, levels: u32::MAX, cell: 0.0, kids: 0 });
+            pending.insert(key, Task { key, kind: Kind::Rebuild, prio, levels: u32::MAX, cell: 0.0, kids: 0, probes: 0 });
             fresh.push(key);
             queued += 1;
         };
@@ -3577,6 +3625,7 @@ impl Worker {
                             levels: t.levels.saturating_add(extra),
                             cell: 0.0,
                             kids: 0,
+                            probes: 0,
                         });
                         self.fresh.push(key);
                     }
@@ -3608,6 +3657,7 @@ impl Worker {
                         levels: u32::MAX,
                         cell: 0.0,
                         kids: 0,
+                        probes: 0,
                     },
                 );
             }
@@ -3812,6 +3862,11 @@ impl Worker {
                     }
                 }
             }
+            // Changes to the source invalidate the old tree and cover
+            // any LOD work at the same key.
+            if self.pending.get(&t.key).is_some_and(|w| w.kind == Kind::Rebuild) {
+                continue;
+            }
             if t.kind == Kind::Coarsen {
                 self.pending.remove(&t.key);
                 self.pending_coarsen.insert(t.key, t);
@@ -3826,6 +3881,7 @@ impl Worker {
                             && w.cell == t.cell =>
                     {
                         w.kids |= t.kids;
+                        w.probes |= t.probes;
                         w.prio = w.prio.max(t.prio);
                     }
                     _ => {
@@ -3922,8 +3978,9 @@ impl Worker {
                     }
                 }
                 t.kids = keep;
+                t.probes &= !mask;
                 t.prio = prio;
-                return keep != 0;
+                return keep | t.probes != 0;
             }
             let d = aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size);
             match t.kind {
@@ -4043,7 +4100,7 @@ impl Worker {
             let a = &anchors[t.key.tree as usize];
             let d = aabb_dist(a, t.key.origin, t.key.size);
             let px = t.cell as f64 / (d * ga).max(1e-9);
-            if px < 0.98 {
+            if px < 0.98 && t.probes == 0 {
                 return None;
             }
             // in view: within a generous cone of the view direction, or
@@ -4191,7 +4248,7 @@ impl Worker {
                 continue;
             }
             if if i < head { ok[i] } else { valid(&mut t) } {
-                load += (t.kids.count_ones() as usize).max(1);
+                load += ((t.kids | t.probes).count_ones() as usize).max(1);
                 batch.push(t);
             }
         }
@@ -4710,6 +4767,9 @@ mod alloc_tests {
     #[test]
     fn empty_probes_are_reusable_only_at_a_uniform_cut_and_until_edited() {
         assert_eq!(uniform_cut(0., 4., 4.), Some(0));
+        assert_eq!(uniform_cut(4., 4.2, 4.), Some(0));
+        assert_eq!(uniform_cut(16., 16.2, 16.), Some(1));
+        assert_eq!(uniform_cut(16., 16.2, 64.), None);
         assert_eq!(uniform_cut(3.9, 4.001, 16.), None);
         assert_eq!(uniform_cut(4., 5., 16.), None);
         assert_eq!(uniform_cut(4.1, 7., 16.), Some(1));
