@@ -265,6 +265,121 @@ impl Shots {
     }
 }
 
+// Diagnostic for tearing, ghosting and frame pacing. Read the completed
+// swap image before presentation, including the GPU overlays. LV_DUMP_FRAMES
+// points at a directory. While its "record" file exists, dump one raw
+// RGBA8 frame per submission. Each file names its frame, elapsed microseconds
+// and extent. Never enable this I/O during a performance measurement.
+pub(super) struct Sequence {
+    dir: PathBuf,
+    trigger: PathBuf,
+    start: std::time::Instant,
+    slots: [Sample; super::FRAMES_IN_FLIGHT],
+}
+
+#[derive(Default)]
+struct Sample {
+    shots: Shots,
+    output: Option<PathBuf>,
+}
+
+impl Sequence {
+    pub fn configured() -> Option<Self> {
+        let dir = PathBuf::from(std::env::var_os("LV_DUMP_FRAMES")?);
+        Some(Self {
+            trigger: dir.join("record"),
+            dir,
+            start: std::time::Instant::now(),
+            slots: Default::default(),
+        })
+    }
+
+    pub fn prepare(
+        &mut self,
+        gpu: &mut Gpu,
+        surface: &SurfaceImages,
+        scene: &Scene,
+        slot: usize,
+        frame: u64,
+    ) -> Result<()> {
+        if !self.trigger.is_file() {
+            return Ok(());
+        }
+        let sample = &mut self.slots[slot];
+        let extent = surface.extent;
+        if let Some(c) = &sample.shots.copy {
+            if c.area.extent != extent || c.format != surface.format {
+                gpu.destroy_buffer(sample.shots.copy.take().unwrap().bytes);
+            }
+        }
+        if let Some(c) = &mut sample.shots.copy {
+            c.submitted = false;
+        } else {
+            sample.shots.request(true)?;
+            sample
+                .shots
+                .prepare(gpu, surface, vk::Rect2D::default(), scene, slot)?;
+        }
+        let elapsed = self.start.elapsed().as_micros();
+        sample.output = Some(self.dir.join(format!(
+            "{frame:012}-{elapsed:012}-{}x{}.rgba",
+            extent.width, extent.height
+        )));
+        Ok(())
+    }
+
+    pub fn record(
+        &self,
+        slot: usize,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        image: vk::Image,
+        shown: &mut (Layout, Stage, Access),
+    ) {
+        let sample = &self.slots[slot];
+        if sample.output.is_some() {
+            sample.shots.record(d, cb, image, shown);
+        }
+    }
+
+    pub fn submitted(&mut self, slot: usize) {
+        self.slots[slot].shots.submitted(slot);
+    }
+
+    // Called only on a signalled slot or with the device idle.
+    pub fn ready(&mut self, slot: usize) -> Result<()> {
+        use std::io::Write;
+        let sample = &mut self.slots[slot];
+        let Some(path) = sample.output.take() else {
+            return Ok(());
+        };
+        let Some(c) = sample.shots.copy.as_mut().filter(|c| c.submitted) else {
+            return Ok(());
+        };
+        let size = c.bytes.size as usize;
+        let data = c
+            .bytes
+            .mapped_slice_mut()
+            .context("Frame buffer unmapped")?;
+        let pixels = &mut data[..size];
+        rgba(c.format, pixels);
+        std::fs::File::create_new(&path)
+            .and_then(|mut f| f.write_all(pixels))
+            .with_context(|| format!("Dumping frame to {}", path.display()))
+    }
+
+    pub fn destroy(mut self, gpu: &mut Gpu) {
+        for i in 0..self.slots.len() {
+            if let Err(e) = self.ready(i) {
+                log::warn!("{e:#}");
+            }
+            if let Some(c) = self.slots[i].shots.copy.take() {
+                gpu.destroy_buffer(c.bytes);
+            }
+        }
+    }
+}
+
 pub(super) fn report(result: Result<PathBuf>) -> String {
     match result {
         Ok(path) => {

@@ -1283,3 +1283,29 @@ flight, mean resolve time was 0.4932/0.4961 ms with the release rule and
 executable that reported loading each selected module. An earlier invocation
 without module overrides was excluded. The difference was within the spread
 between control runs, so the release keeps its existing rounding rule.
+
+## Checking the final frame before presentation
+
+For a short visual check, set `LV_DUMP_FRAMES` to a fresh directory when
+starting the windowed viewer. While `record` exists in that directory the
+viewer copies each complete swapchain image, including game UI, before
+presentation. Create the marker once the camera is ready. Remove it to stop.
+Wait for the next two frames or exit the viewer normally so pending copies
+finish. Use one take at one window size per directory.
+
+```sh
+# With the viewer running with LV_DUMP_FRAMES=/tmp/lv-take
+touch /tmp/lv-take/record
+# After a short take
+rm /tmp/lv-take/record
+python3 tools/measure/clip.py /tmp/lv-take /tmp/review.mp4 --fps 60
+```
+
+These are uncompressed RGBA8 frames (about 8 MB each at 1920×1080).
+Watch free space and turn off frame dumps for timing runs. Writes are
+synchronous once each in-flight slot's normal fence signals. The file name
+gives the submission index, elapsed microseconds sampled when preparing the
+copy and window dimensions. The encoder requires ffmpeg with libx264. It
+uses the latest completed image for each timestamp. Add `--all-frames` to
+inspect every source frame at a fixed playback rate. Neither mode combines
+pixels from different frames.

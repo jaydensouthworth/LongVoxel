@@ -266,6 +266,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         formation_preview: Default::default(),
         orders:None,
         shots: Default::default(),
+        sequence: screenshots::Sequence::configured(),
         bench_order:0,
         deferred_input: Default::default(),
         speed: 40.0,
@@ -374,6 +375,7 @@ struct App {
     formation_preview: formation_preview::Queue,
     orders: Option<orders::Orders>,
     shots: screenshots::Shots,
+    sequence: Option<screenshots::Sequence>,
     bench_order:usize,
     deferred_input: std::collections::VecDeque<WindowEvent>,
     speed: f32, // m/s
@@ -962,6 +964,7 @@ impl App {
         let device = &self.gpu.as_ref().unwrap().device;
         unsafe { device.wait_for_fences(&[fence], true, u64::MAX)?; }
         let t_fence = Instant::now();
+        if let Some(s) = &mut self.sequence { s.ready(slot)?; }
         if let Some(result) = self.shots.ready(self.gpu.as_mut().unwrap(), Some(slot)) {
             let message = screenshots::report(result);
             if self.editor.docked() { self.editor.status(Some(message)); }
@@ -1257,6 +1260,10 @@ impl App {
                 }
                 ghost = Some(swap.ghost.as_mut().unwrap().prepare(gpu, slot, instance)?);
             }
+        }
+        if let Some(s) = &mut self.sequence {
+            let surface = &self.swap.as_ref().unwrap().surface;
+            s.prepare(self.gpu.as_mut().unwrap(), surface, &self.scene, slot, self.frame_idx)?;
         }
         if self.shots.wanted() {
             let surface = &self.swap.as_ref().unwrap().surface;
@@ -1682,6 +1689,7 @@ impl App {
                 );
             }
             self.shots.record(d, cb, swap_img, &mut shown);
+            if let Some(s) = &self.sequence { s.record(slot, d, cb, swap_img, &mut shown); }
             let to_present = vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(shown.1)
                 .src_access_mask(shown.2)
@@ -1839,6 +1847,7 @@ impl App {
                 fence,
             )?;
             self.shots.submitted(slot);
+            if let Some(s) = &mut self.sequence { s.submitted(slot); }
             swap.bodies.mesh_frame_submitted(parity);
             self.last_submit = Instant::now();
             self.frames[slot].timings = Some((frame_no, parity));
@@ -2240,6 +2249,7 @@ impl App {
             }
         }
         if let Some(gpu) = &mut self.gpu {
+            if let Some(s) = self.sequence.take() { s.destroy(gpu); }
             if let Some(result) = self.shots.ready(gpu, None) { screenshots::report(result); }
             if let Some(task) = self.rebuild.take() { task.destroy(gpu); }
             self.editor.destroy(gpu);
