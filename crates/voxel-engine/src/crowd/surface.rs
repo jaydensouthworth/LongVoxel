@@ -162,6 +162,7 @@ pub(super) fn sculpt(piece: Part<'_>, vertices: &mut [Vertex], amount: f32) {
             .round()
             .as_ivec3();
         let mut gradient = Vec3::ZERO;
+        let mut solid = 0.;
         for k in -2..=1 {
             let z = p.z + k;
             if z < 0 || z >= d {
@@ -180,11 +181,27 @@ pub(super) fn sculpt(piece: Part<'_>, vertices: &mut [Vertex], amount: f32) {
                     }
                     if piece.cells[(x + (y + z * h) * w) as usize] != 0 {
                         let delta = Vec3::new(i as f32 + 0.5, j as f32 + 0.5, k as f32 + 0.5);
-                        gradient -= delta * (weight * weights[(i + 2) as usize]);
+                        let w = weight * weights[(i + 2) as usize];
+                        gradient -= delta * w;
+                        solid += w;
                     }
                 }
             }
         }
+        // A staircase approximating a convex curve has recesses
+        // along every tread. Counting them on the face planes gives
+        // dark parallel stripes. In the rounded limit only count the
+        // local volume in excess of a flat half-space. This estimate
+        // is identical for all faces meeting at the vertex.
+        let half = 0.5 * (2_f32 + 2. * weights[0]).powi(3);
+        // A 45-degree digital plane also has an extra half row of
+        // occupied cells along its inner edge, e.g. x + y == -1.
+        let extra = (1. + weights[0] * weights[0]) / (2. * (1. + weights[0]).powi(2));
+        let recess = ((solid / half - 1. - extra) / (1. - extra)).clamp(0., 1.) * 31.;
+        let old = ((v.face >> 11) & 31) as f32;
+        let shade = (old + amount * (recess - old)).round() as u32;
+        v.face = (v.face & !(31 << 11)) | (shade << 11);
+
         let a = ((v.face >> 9) & 3) as usize;
         let mut n = Vec3::ZERO;
         n[a] = if v.face & 256 != 0 { 1. } else { -1. };
@@ -259,6 +276,37 @@ mod tests {
                 let shadow = (v.face >> 11) & 31;
                 assert_eq!(v.face >> 16, 17);
                 assert_eq!(shadow > 0, v.position[0] == crate::VOXEL_SIZE_M as f32);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sculpted_diagonal_loses_stripes_but_keeps_the_corner() -> Result<()> {
+        for diagonal in [false, true] {
+            let cells: Vec<u8> = (0..64)
+                .map(|i| {
+                    let (x, y) = (i % 4, (i / 4) % 4);
+                    let pigment = if i / 16 < 2 { 1 } else { 2 };
+                    pigment
+                        * if diagonal {
+                            u8::from(x + y <= 3)
+                        } else {
+                            u8::from(x < 2 || y < 2)
+                        }
+                })
+                .collect();
+            let part = grid([4; 3], &cells);
+            let mut v = Vec::new();
+            extract(1, part, &mut v, &mut vec![])?;
+            // A material seam supplies vertices halfway along this edge.
+            let point = [2. * part.voxel_size_m; 3];
+            v.retain(|a| a.position == point && (a.face >> 9) & 3 != 2);
+            assert!(v.len() >= 2);
+            sculpt(part, &mut v, 1.);
+            for a in v {
+                let ao = (a.face >> 11) & 31;
+                assert_eq!(ao == 0, diagonal, "{ao}");
             }
         }
         Ok(())
