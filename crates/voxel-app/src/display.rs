@@ -75,6 +75,7 @@ mod tests {
             target_fps: 120.,
             presentation: Presentation::VSync,
             trace_rate: TraceRate::Half,
+            min_trace_rate: TraceRate::Quarter,
         };
         saved.save(&path).unwrap();
         let resolve = |flags: &str| {

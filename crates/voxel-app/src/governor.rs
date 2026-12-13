@@ -84,6 +84,7 @@ pub struct Governor {
     floor_ms: f32,
     cadence: Cadence,
     rate: usize,
+    slowest: usize,
     /// Moving average for the rate in use, based on completed frames.
     work_ms: Option<f32>,
     /// Keep the window in wall seconds even when vsync limits presents.
@@ -112,6 +113,7 @@ impl Governor {
             floor_ms: 1000.0 / floor_fps.max(1.0),
             cadence: Cadence::default(),
             rate: EIGHTH,
+            slowest: RATES - 1,
             work_ms: None,
             recent: VecDeque::new(),
             span_s: 0.0,
@@ -135,6 +137,15 @@ impl Governor {
     /// Record the mode actually submitted, including full-rate lens resets.
     pub fn submitted(&mut self, mode: usize) {
         self.frames[mode] += 1;
+    }
+
+    /// Limit the longest sample cycle, including the very first frame.
+    /// The controller still measures the actual intervals if even the
+    /// slowest permitted mode cannot meet its time budget.
+    pub fn with_slowest(mut self, mode: usize) -> Self {
+        self.slowest = mode.min(RATES - 1);
+        self.rate = self.rate.min(self.slowest);
+        self
     }
 
     /// A completed frame's scheduling, tracing and shading cost. Ignore
@@ -225,12 +236,12 @@ impl Governor {
             if self.age_s < IGNORE_S {
                 return self.rate;
             }
-            if self.age_s >= WARM_S && self.rate == EIGHTH {
+            if self.age_s >= WARM_S && self.rate == EIGHTH.min(self.slowest) {
                 self.recent.clear();
                 self.span_s = 0.;
             }
         }
-        let can_drop = self.rate + 1 < RATES && (self.age_s >= WARM_S || self.rate < EIGHTH);
+        let can_drop = self.rate < self.slowest && (self.age_s >= WARM_S || self.rate < EIGHTH);
         self.since_switch_s += dt_s;
         self.recent.push_back(Sample {
             wall_s: dt_s,
@@ -306,6 +317,26 @@ impl Governor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_floor_survives_startup_overload_and_recovery() {
+        for cap in 0..RATES {
+            let mut g = Governor::new(175.).with_slowest(cap);
+            for _ in 0..720 {
+                assert!(g.frame(0.012) <= cap);
+            }
+            assert_eq!(g.rate, cap);
+            for _ in 0..14_000 {
+                g.observe_work(0.2);
+                assert!(g.frame(0.002) <= cap);
+            }
+            assert_eq!(g.rate, 0);
+            for _ in 0..86 {
+                assert!(g.frame(0.010) <= cap);
+            }
+            assert_eq!(g.rate, cap);
+        }
+    }
 
     #[test]
     fn cheap_scenes_can_use_every_pixel_and_a_cut_throttles_promptly() {

@@ -26,6 +26,9 @@ pub enum Presentation {
 #[serde(default, deny_unknown_fields)]
 pub struct Graphics {
     pub trace_rate: TraceRate,
+    /// Least frequent fresh samples allowed in adaptive mode. A fixed
+    /// trace rate always takes precedence.
+    pub min_trace_rate: TraceRate,
     pub target_fps: f32,
     pub presentation: Presentation,
     pub fullscreen: bool,
@@ -35,6 +38,7 @@ impl Default for Graphics {
     fn default() -> Self {
         Self {
             trace_rate: TraceRate::Adaptive,
+            min_trace_rate: TraceRate::Sixteenth,
             target_fps: 280.,
             presentation: Presentation::Uncapped,
             fullscreen: false,
@@ -44,6 +48,10 @@ impl Default for Graphics {
 
 impl Graphics {
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.min_trace_rate != TraceRate::Adaptive,
+            "graphics min_trace_rate must be a fixed rate"
+        );
         ensure!(
             self.target_fps.is_finite() && self.target_fps >= 1.,
             "graphics target_fps must be finite and at least 1"

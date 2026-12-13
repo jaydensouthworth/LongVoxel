@@ -7,7 +7,16 @@ use voxel_scene::graphics::{Graphics, Presentation, TraceRate};
 use winit::window::Fullscreen;
 
 pub(super) fn governor(settings: Graphics) -> Option<Governor> {
-    (settings.trace_rate == TraceRate::Adaptive).then(|| Governor::new(settings.target_fps))
+    (settings.trace_rate == TraceRate::Adaptive).then(|| {
+        let mode = match settings.min_trace_rate {
+            TraceRate::Full => 0,
+            TraceRate::Half => 1,
+            TraceRate::Quarter => 2,
+            TraceRate::Eighth => 3,
+            TraceRate::Sixteenth | TraceRate::Adaptive => 4,
+        };
+        Governor::new(settings.target_fps).with_slowest(mode)
+    })
 }
 
 /// FIFO waits on the display even when the GPU has finished. A missing
@@ -136,6 +145,7 @@ impl App {
         let previous = self.cfg.display.settings;
         if previous.trace_rate != settings.trace_rate
             || previous.target_fps != settings.target_fps
+            || previous.min_trace_rate != settings.min_trace_rate
             || previous.presentation != settings.presentation
         {
             self.governor = governor(settings);

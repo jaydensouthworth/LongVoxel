@@ -23,7 +23,7 @@ const MODES: [Presentation; 3] = [
 const LINK: [u8; 3] = [145, 214, 222];
 const FIRST_ROW: f64 = 44.;
 const STEP: f64 = 30.;
-const SAVE: usize = 4;
+const SAVE: usize = 5;
 
 pub(in crate::viewer) enum GraphicsAction {
     Close,
@@ -57,9 +57,12 @@ impl GraphicsMenu {
             1 if g.trace_rate == TraceRate::Adaptive => {
                 g.target_fps = (g.target_fps + 10. * dir as f32).max(1.);
             }
-            1 => return None,
-            2 => g.presentation = cycle(&MODES, g.presentation, dir),
-            3 => g.fullscreen = !g.fullscreen,
+            2 if g.trace_rate == TraceRate::Adaptive => {
+                g.min_trace_rate = cycle(&RATES[1..], g.min_trace_rate, dir);
+            }
+            1 | 2 => return None,
+            3 => g.presentation = cycle(&MODES, g.presentation, dir),
+            4 => g.fullscreen = !g.fullscreen,
             _ => return Some(GraphicsAction::Save),
         }
         Some(GraphicsAction::Change(g))
@@ -69,7 +72,7 @@ impl GraphicsMenu {
         if let Some(controls) = &self.controls {
             return controls.panel(scale);
         }
-        let size = [WIDTH, 231].map(|s| (f64::from(s) * scale).ceil() as u32);
+        let size = [WIDTH, 261].map(|s| (f64::from(s) * scale).ceil() as u32);
         let mut p = Panel {
             rgba: [25, 31, 37, 255].repeat((size[0] * size[1]) as usize),
             size,
@@ -79,7 +82,7 @@ impl GraphicsMenu {
         p.text(147., 12., 15., "Controls", LINK);
         p.text(281., 12., 15., "Esc  Close", LINK);
         let g = self.settings;
-        let rate = match g.trace_rate {
+        let rate = |mode| match mode {
             TraceRate::Adaptive => "Adaptive",
             TraceRate::Full => "Every pixel",
             TraceRate::Half => "1/2",
@@ -98,8 +101,16 @@ impl GraphicsMenu {
             Presentation::VSync => "VSync",
         };
         for (i, (label, value)) in [
-            ("Pixels traced per frame", rate),
+            ("Pixels traced per frame", rate(g.trace_rate)),
             ("Adaptive target", target.as_str()),
+            (
+                "Minimum tracing",
+                if g.trace_rate == TraceRate::Adaptive {
+                    rate(g.min_trace_rate)
+                } else {
+                    "Fixed rate"
+                },
+            ),
             ("Presentation", mode),
             (
                 "Window",
@@ -115,7 +126,7 @@ impl GraphicsMenu {
         .enumerate()
         {
             let y = (FIRST_ROW + i as f64 * STEP) as f32;
-            let editable = i != 1 || g.trace_rate == TraceRate::Adaptive;
+            let editable = !matches!(i, 1 | 2) || g.trace_rate == TraceRate::Adaptive;
             let color = if self.row == i {
                 ACCENT
             } else if !editable {
@@ -137,7 +148,7 @@ impl GraphicsMenu {
         } else {
             self.status.clone()
         };
-        p.column(15., 359., 202., 15., &status, LINK);
+        p.column(15., 359., 232., 15., &status, LINK);
         p
     }
 }
@@ -299,6 +310,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn minimum_sampling_cycles_only_through_fixed_rates() {
+        let mut editor = Editor::default();
+        editor.show_graphics(Graphics::default(), false, "Mailbox");
+        let keys = ModifiersState::empty();
+        editor.graphics_key(KeyCode::ArrowDown, keys);
+        editor.graphics_key(KeyCode::ArrowDown, keys);
+        for rate in &RATES[1..] {
+            let Some(GraphicsAction::Change(next)) = editor.graphics_key(KeyCode::ArrowRight, keys)
+            else {
+                panic!("missing rate");
+            };
+            assert_eq!(next.min_trace_rate, *rate);
+            assert_eq!(next.trace_rate, TraceRate::Adaptive);
+            editor.graphics_changed(next);
+        }
+    }
+
+    #[test]
     fn controls_use_the_visible_letterboxed_dpi_scaled_panel() {
         let mut editor = Editor::default();
         let settings = Graphics::default();
@@ -323,6 +352,10 @@ mod tests {
         editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
         assert!(editor
             .graphics_key(KeyCode::ArrowRight, ModifiersState::empty())
+            .is_none());
+        editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
+        assert!(editor
+            .graphics_key(KeyCode::ArrowLeft, ModifiersState::empty())
             .is_none());
         editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
         let Some(GraphicsAction::Change(next)) =
