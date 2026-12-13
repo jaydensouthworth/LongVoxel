@@ -125,6 +125,20 @@ impl<T> Storage<T> {
         &self.owners
     }
 
+    /// Packed components, in the same order as [`Self::entities`].
+    /// Structural changes can move a component. Keep the entity when
+    /// referring to it beyond this borrow, even across other storages.
+    pub fn values(&self) -> &[T] {
+        &self.dense
+    }
+
+    /// Lend the packed data directly to a solver or parallel slice
+    /// operation. The owner of each slot stays fixed, so swapping the
+    /// values also exchanges which entity has which value.
+    pub fn values_mut(&mut self) -> &mut [T] {
+        &mut self.dense
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (Entity, &T)> {
         self.owners.iter().copied().zip(self.dense.iter())
     }
@@ -498,6 +512,30 @@ mod tests {
     struct Pos(f32);
     #[derive(Debug, PartialEq, Clone, Copy)]
     struct Vel(f32);
+
+    #[test]
+    fn packed_values_follow_their_owners_across_removal_and_reuse() {
+        let mut w = World::new();
+        let a = w.spawn((Pos(1.0),));
+        let b = w.spawn((Pos(2.0), Vel(1.0)));
+        let c = w.spawn((Pos(3.0),));
+        assert!(w.despawn(b));
+        let d = w.spawn((Pos(4.0),));
+        {
+            let mut p = w.write::<Pos>();
+            assert_eq!(p.entities(), [a, c, d]);
+            for v in p.values_mut() {
+                v.0 *= 2.0;
+            }
+        }
+        let p = w.read::<Pos>();
+        assert_eq!(p.values(), [Pos(2.0), Pos(6.0), Pos(8.0)]);
+        for (&e, v) in p.entities().iter().zip(p.values()) {
+            assert_eq!(p.get(e), Some(v));
+        }
+        assert_eq!(p.get(b), None);
+        assert!(w.read::<Vel>().values().is_empty());
+    }
 
     #[test]
     fn components_come_and_go_with_their_entities() {
