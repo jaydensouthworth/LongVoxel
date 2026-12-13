@@ -37,15 +37,8 @@ impl Step {
 /// is proportional to the area between two distant groups of people.
 #[derive(Default)]
 pub struct Traffic {
-    heads: Vec<u32>,
-    prev: Vec<u32>,
+    neighbours: super::Proximity,
     pairs: Vec<(u32, u32)>,
-}
-const EMPTY: u32 = u32::MAX;
-
-#[inline]
-fn cell(x: i32, y: i32, mask: usize) -> usize {
-    ((x as usize).wrapping_mul(0x9e37_79b1) ^ (y as usize).wrapping_mul(0x83d2_ea0b)) & mask
 }
 
 impl Traffic {
@@ -78,39 +71,23 @@ impl Traffic {
         if reach <= 0. || iterations == 0 {
             return;
         }
-        self.heads
-            .resize((steps.len() * 4).next_power_of_two().max(16), EMPTY);
-        self.heads.fill(EMPTY);
-        self.prev.clear();
         self.pairs.clear();
-        let mask = self.heads.len() - 1;
-        let scale = 1. / (reach * 2.);
-        for (i, a) in steps.iter().enumerate() {
-            let tile = (a.at * scale).floor().as_ivec2();
-            let key = cell(tile.x, tile.y, mask);
-            self.prev.push(self.heads[key]);
-            for dy in -1..=1 {
-                for dx in -1..=1 {
-                    let x = tile.x + dx;
-                    let y = tile.y + dy;
-                    let mut j = self.heads[cell(x, y, mask)];
-                    while j != EMPTY {
-                        let b = &steps[j as usize];
-                        let v = a.at - b.at;
-                        if v.length_squared() <= (2. * reach) * (2. * reach)
-                            && a.feet < b.feet + b.height
-                            && b.feet < a.feet + a.height
-                            && (b.at * scale).floor().as_ivec2() == glam::ivec2(x, y)
-                            && a.inverse_mass + b.inverse_mass > 0.
-                        {
-                            self.pairs.push((i as u32, j));
-                        }
-                        j = self.prev[j as usize];
-                    }
+        let pairs = &mut self.pairs;
+        self.neighbours.pairs(
+            steps,
+            2. * reach,
+            |s| Some(s.at),
+            |i, j| {
+                let a = &steps[i];
+                let b = &steps[j];
+                if a.feet < b.feet + b.height
+                    && b.feet < a.feet + a.height
+                    && a.inverse_mass + b.inverse_mass > 0.
+                {
+                    pairs.push((i as u32, j as u32));
                 }
-            }
-            self.heads[key] = i as u32;
-        }
+            },
+        );
         for pass in 0..iterations {
             let mut settled = true;
             for k in 0..self.pairs.len() {
