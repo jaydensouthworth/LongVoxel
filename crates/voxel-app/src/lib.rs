@@ -1932,7 +1932,8 @@ fn stream_test(
     let node_cap = (world.nodes.len() as f64 * 1.5) as u32 + (4 << 20);
     let mat_cap = (world.material_count as f64 * 1.5) as u32 + (64 << 20);
     let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
-    let streamer = Streamer::new(StreamInit {
+    let sampled = vec![gen_angle; trees.len()];
+    let streamer = Streamer::from_generated(StreamInit {
         nodes: world.nodes,
         normals,
         mats_used: world.material_count as u32,
@@ -1943,7 +1944,7 @@ fn stream_test(
         gen_angle,
         built_for: from.to_array(),
         hysteresis: Some(1.0),
-    });
+    }, sampled);
     // (--edit-test) Before the camera goes: a few voxels put in the air
     // where it is going, forty metres over the ground there - a piece of
     // a wall, with nothing of the world's in its cell - and the streamer
@@ -2368,7 +2369,8 @@ fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, g
     let node_cap = (world.nodes.len() as f64 * 1.5) as u32 + (4 << 20);
     let mat_cap = (world.material_count as f64 * 1.5) as u32 + (64 << 20);
     let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
-    let streamer = Streamer::new(StreamInit {
+    let sampled = vec![gen_angle; trees.len()];
+    let streamer = Streamer::from_generated(StreamInit {
         nodes: world.nodes,
         normals,
         mats_used: world.material_count as u32,
@@ -2379,7 +2381,7 @@ fn shift_test(world: World, trees: Vec<TreeDesc>, registry: &MaterialRegistry, g
         gen_angle,
         built_for: from.to_array(),
         hysteresis: Some(1.0),
-    });
+    }, sampled);
     // (the rest of the world as it was built - its materials, a gigabyte
     // - is of no use here, and a fresh build wants the room)
     drop((world.materials_packed, world.normals_packed));
@@ -3559,7 +3561,7 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
     // still making up the difference measures that.
     let may_quick = args.quick_bias > 1.0
         && !args.no_stream
-        && args.stream_test.is_none()
+        && args.stream_test.is_none() && !args.shift_test
         && args.quick_start.unwrap_or(args.view && args.bench_secs <= 0.0);
     // The scene's trees, from the cache or built (voxel-scene, scene.rs):
     // the near one of its voxel stack, and the far one if its world has
@@ -3708,7 +3710,7 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
         gpu_world.bytes() as f64 / 1e9
     );
     let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
-    let streamer = Streamer::new(StreamInit {
+    let streamer = Streamer::from_generated(StreamInit {
         nodes: std::mem::take(&mut world.nodes),
         normals,
         mats_used: world.material_count as u32,
@@ -3720,7 +3722,7 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
         built_for: pos.to_array(),
         // without hysteresis a settled tree is exactly a fresh build
         hysteresis: args.exact_stream.then_some(1.0),
-    });
+    }, built.sampled_angles);
     live::queue_placements(&streamer, placements, cam_pos.to_array());
     drop(world);
     // The trees are windows on the world, and follow the camera: of a

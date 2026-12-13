@@ -60,6 +60,7 @@ pub(super) struct Generated {
 pub(super) struct Launch {
     staged: Candidate,
     trees: Vec<TreeDesc>,
+    sampled_angles: Vec<f64>,
     info: WorldInfo,
     settings: Settings,
 }
@@ -173,6 +174,7 @@ impl Settings {
             launch: Launch {
                 staged,
                 trees: built.trees,
+                sampled_angles: built.sampled_angles,
                 info: built.info,
                 settings: self,
             },
@@ -200,7 +202,7 @@ impl Launch {
             None
         };
         let count = self.trees.len();
-        let streamer = Streamer::new(StreamInit {
+        let streamer = Streamer::from_generated(StreamInit {
             nodes: world.nodes,
             normals: bytemuck::cast_slice(&world.normals_packed).to_vec(),
             mats_used: world.material_count as u32,
@@ -211,7 +213,7 @@ impl Launch {
             gen_angle: s.angle,
             built_for: s.at,
             hysteresis: s.exact.then_some(1.0),
-        });
+        }, self.sampled_angles);
         if s.follow {
             for tree in 0..count {
                 streamer.follow(tree, true);

@@ -82,6 +82,8 @@ pub struct Built {
     pub world: World,
     /// The detailed tree first.
     pub trees: Vec<TreeDesc>,
+    /// Actual angle sampled for each root, including partial cache hits.
+    pub sampled_angles: Vec<f64>,
     pub far_root: Option<u32>,
     pub info: WorldInfo,
     /// Nodes and material bytes the trees will come to once whatever was
@@ -1778,6 +1780,8 @@ impl Scene {
                 *n = n.max(f64::from(hint));
             }
         }
+        let cut = |quick: bool| if quick { gen_angle * opt.quick.unwrap_or(1.) } else { gen_angle };
+        let mut sampled_angles = vec![cut(near_quick)];
         let mut trees = vec![TreeDesc {
             root: 0,
             depth: world_def.depth,
@@ -1834,6 +1838,7 @@ impl Scene {
                 } else {
                     self.procedural_tree(opt, "far", far_terrain, far_params(gen_angle), &mut deferred)?
                 };
+                sampled_angles.push(cut(far_quick));
                 room[0] += far_world.nodes.len() as f64 * grown(far_quick);
                 room[1] += far_world.material_count as f64 * grown(far_quick);
                 far_top = far_world.top_vox() as f32 + 64.0;
@@ -1870,7 +1875,7 @@ impl Scene {
             corners,
         };
         self.edit_storage_status()?;
-        Ok(Built { world, trees, far_root, info, room, deferred })
+        Ok(Built { world, trees, sampled_angles, far_root, info, room, deferred })
     }
 }
 

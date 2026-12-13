@@ -766,8 +766,32 @@ type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
 /// nodes pass after pass while a threshold goes by them, and asking
 /// each time was two thirds of a pass. In parts, each behind a lock of
 /// its own - nodes are looked through on several threads.
+#[derive(Clone, Copy, Default)]
+struct Slots {
+    kept: u64,
+    // A probe with the same cut through an unchanged source has the
+    // same answer. Keep only uniform cuts. A slot crossing an LOD
+    // boundary can gain a branch when that boundary moves within it.
+    empty: [u64; 4],
+}
+
+/// Level of a subtree in which *all* leaves would be sampled with
+/// the same cell size. A true voxel is the smallest possible cell.
+fn uniform_cut(near: f64, far: f64, slot_cell: f64) -> Option<usize> {
+    for (i, cell) in [1., 4., 16., 64.].into_iter().enumerate() {
+        if cell >= slot_cell {
+            break;
+        }
+        if (i == 0 || cell < near) && far <= 4. * cell {
+            return Some(i);
+        }
+    }
+    None
+}
+
+type SlotPart = std::sync::Mutex<HashMap<Key, Slots, std::hash::BuildHasherDefault<KeyHasher>>>;
 struct SlotCache {
-    parts: Vec<std::sync::Mutex<HashMap<Key, u64, std::hash::BuildHasherDefault<KeyHasher>>>>,
+    parts: Vec<SlotPart>,
 }
 
 impl SlotCache {
@@ -775,22 +799,60 @@ impl SlotCache {
         Self { parts: (0..64).map(|_| Default::default()).collect() }
     }
 
-    fn get(&self, key: Key, ask: impl FnOnce() -> u64) -> u64 {
+    fn part(&self, key: Key) -> &SlotPart {
         use std::hash::{Hash, Hasher};
         let mut h = KeyHasher::default();
         key.hash(&mut h);
-        let part = &self.parts[(h.finish() >> 20) as usize % self.parts.len()];
+        &self.parts[(h.finish() >> 20) as usize % self.parts.len()]
+    }
+
+    fn get(&self, key: Key, ask: impl FnOnce() -> Slots) -> Slots {
+        let part = self.part(key);
         if let Some(&m) = part.lock().unwrap().get(&key) {
             return m;
         }
-        let m = ask();
+        let slots = ask();
         let mut part = part.lock().unwrap();
-        // (no more of it than is of use: what is near the camera now)
-        if part.len() > 1 << 16 {
+        if part.len() >= 1 << 15 {
             part.clear();
         }
-        part.insert(key, m);
-        m
+        part.insert(key, slots);
+        slots
+    }
+
+    fn record(&self, parent: Key, bit: u64, level: usize) {
+        if let Some(slots) = self.part(parent).lock().unwrap().get_mut(&parent) {
+            slots.empty[level] |= bit;
+        }
+    }
+
+    // Keys are in window coordinates. A shift drops the cache. For
+    // edits invalidate the intersecting entries (including ancestors),
+    // bounding the work for world-sized operations.
+    fn invalidate(&mut self, tree: u8, edge: i64, lo: [i64; 3], hi: [i64; 3]) {
+        let mut size = 64;
+        let mut budget = 1024;
+        let min = lo.map(|x| x.max(0));
+        let max = hi.map(|x| x.min(edge - 1));
+        if (0..3).any(|i| min[i] > max[i]) {
+            return;
+        }
+        while size <= edge {
+            for z in min[2] / size..=max[2] / size {
+                for y in min[1] / size..=max[1] / size {
+                    for x in min[0] / size..=max[0] / size {
+                        if budget == 0 {
+                            *self = Self::new();
+                            return;
+                        }
+                        let key = Key { tree, size, origin: [x * size, y * size, z * size] };
+                        self.part(key).lock().unwrap().remove(&key);
+                        budget -= 1;
+                    }
+                }
+            }
+            size *= 4;
+        }
     }
 }
 
@@ -1008,6 +1070,13 @@ pub struct StreamInit {
 
 impl Streamer {
     pub fn new(init: StreamInit) -> Self {
+        Self::from_generated(init, Vec::new())
+    }
+
+    /// Take over freshly sampled roots, in tree order. Each angle is
+    /// the actual build cut at `built_for`, including any coarser quick
+    /// start. Unknown or partially edited snapshots should use `new`.
+    pub fn from_generated(init: StreamInit, angles: Vec<f64>) -> Self {
         let near_root_size = init.trees[0].size() as u64;
         // Each tree's content goes behind a window with its corner where
         // the tree was built. From here on the trees' sources are these.
@@ -1082,6 +1151,7 @@ impl Streamer {
             emptied: SlotMap::default(),
             looked: LookMap::default(),
             slots: SlotCache::new(),
+            initial: angles,
             recheck: Vec::new(),
             recheck_moved: Vec::new(),
             last_cam: init.built_for,
@@ -1692,6 +1762,7 @@ struct PlanCtx<'a> {
     /// The trees' sources: asked what an empty slot may hold after all.
     trees: &'a [TreeDesc],
     slots: &'a SlotCache,
+    initial: &'a [f64],
     /// (the smallest cells each tree's source keeps anything out of
     /// the tree for: `VoxelSource::keeps_from`)
     keeps: Vec<i64>,
@@ -1758,6 +1829,7 @@ impl PlanCtx<'_> {
         size: i64,
         anchor: &[f64; 3],
         delta: f64,
+        previous: Option<&[f64; 3]>,
         near: &[(f64, f64)],
         out: &mut Vec<Task>,
         frontier: &mut Option<&mut Vec<(u32, [i64; 3], i64)>>,
@@ -1878,7 +1950,7 @@ impl PlanCtx<'_> {
                         // small enough to hand to another thread whole
                         Some(f) if cell <= PLAN_FRONTIER => f.push((cidx, co, cell)),
                         _ => self.visit(
-                            nodes, tree, cidx, co, cell, anchor, delta, &sub[..nm], out, frontier,
+                            nodes, tree, cidx, co, cell, anchor, delta, previous, &sub[..nm], out, frontier,
                         ),
                     }
                 }
@@ -1979,6 +2051,25 @@ impl PlanCtx<'_> {
                     if !mine[..nm].iter().any(|&(lo2, hi2, s)| s <= ccell && d2 <= hi2 && f2 >= lo2) {
                         continue;
                     }
+                    // For a big step the distance bound includes the
+                    // entire sphere behind the player. Only revisit an
+                    // empty slot if its actual cut can have changed.
+                    // A recheck after a delayed build has a different
+                    // starting point, so it never takes this shortcut.
+                    if let Some(prev) = previous.filter(|_| delta > cell as f64) {
+                        let co = [origin[0] + i as i64 * cell, origin[1] + j as i64 * cell, origin[2] + k as i64 * cell];
+                        let before = aabb_dist(prev, co, cell) * ga;
+                        let now = d2.sqrt() * ga;
+                        if before > ccell && now > ccell {
+                            continue;
+                        }
+                        if let Some(level) = uniform_cut(now, f2.sqrt() * ga, ccell) {
+                            let far = before + 3f64.sqrt() * cell as f64 * ga;
+                            if uniform_cut(before, far, ccell) == Some(level) {
+                                continue;
+                            }
+                        }
+                    }
                 } else if ccell * ccell < d2 * ga * ga {
                     // (a look through the whole tree: those whose cells
                     // are too coarse for where they are)
@@ -1986,10 +2077,37 @@ impl PlanCtx<'_> {
                 }
                 near_enough |= 1u64 << bit;
             }
-            let kept = if near_enough != 0 && keeps {
-                self.slots.get(own, || self.trees[tree].source.kept_slots(origin, size)) & near_enough
+            let slots = if near_enough != 0 && keeps {
+                self.slots.get(own, || {
+                    let kept = self.trees[tree].source.kept_slots(origin, size);
+                    let mut slots = Slots { kept, ..Default::default() };
+                    if let Some(&cut) = self.initial.get(tree) {
+                        // This node was subdivided in the incoming tree.
+                        // Its missing children were sampled too. Reuse only
+                        // proofs wholly inside one of that tree's LOD rings.
+                        let mut absent = kept & !mask;
+                        while absent != 0 {
+                            let bit = absent.trailing_zeros() as usize;
+                            absent &= absent - 1;
+                            let (i, j, k) = (bit & 3, (bit >> 2) & 3, bit >> 4);
+                            let d = (near2[0][i] + near2[1][j] + near2[2][k]).sqrt();
+                            let f = (far2[0][i] + far2[1][j] + far2[2][k]).sqrt();
+                            if let Some(level) = uniform_cut(d * cut, f * cut, ccell) {
+                                slots.empty[level] |= 1 << bit;
+                            }
+                        }
+                    }
+                    slots
+                })
             } else {
+                Slots::default()
+            };
+            // Even a split cut is already correct for this very first
+            // plan when the tree was generated at the target angle.
+            let kept = if self.initial.get(tree) == Some(&ga) {
                 0
+            } else {
+                slots.kept & near_enough
             };
             let mut slight = kept | (gone & near_enough);
             while slight != 0 {
@@ -2015,6 +2133,14 @@ impl PlanCtx<'_> {
                     continue;
                 }
                 let d = (near2[0][i] + near2[1][j] + near2[2][k]).sqrt();
+                if kept >> bit & 1 != 0 {
+                    let far = (far2[0][i] + far2[1][j] + far2[2][k]).sqrt();
+                    if uniform_cut(d * ga, far * ga, ccell)
+                        .is_some_and(|level| slots.empty[level] >> bit & 1 != 0)
+                    {
+                        continue;
+                    }
+                }
                 // (a slot that is here only for having been found empty:
                 // not unless it is near enough for finer cells than it
                 // was last looked into with - `Worker::looked`)
@@ -2143,6 +2269,7 @@ struct Worker {
     /// asked for all of them again: twenty thousand looks into air.)
     looked: LookMap,
     slots: SlotCache,
+    initial: Vec<f64>,
     /// Regions whose content was just replaced: their new blocks may need
     /// refining again (a camera that jumped is several levels behind).
     recheck: Vec<Key>,
@@ -2425,6 +2552,15 @@ impl Worker {
             })
             .expect("spawn pack thread");
         self.say_room();
+        if !self.initial.is_empty() && self.trees.iter().any(|t| t.source.keeps_from() != i64::MAX) {
+            // Do this on the background worker at the original camera,
+            // before accepting any changes or window shifts.
+            self.plan_all = true;
+            self.plan(self.last_cam, &pool);
+            self.checked_all = self.pending.is_empty() && self.pending_coarsen.is_empty();
+        } else {
+            self.initial.clear();
+        }
         // the batch being generated, if any
         // (with it: what it was cut for - where the camera was - and its
         // tasks' keys, which leave `flying` when it has been taken in)
@@ -2747,6 +2883,7 @@ impl Worker {
             let c = self.corners[tree as usize];
             let (lo, hi) = ([0, 1, 2].map(|a| lo[a] - c[a]), [0, 1, 2].map(|a| hi[a] - c[a]));
             self.edit_boxes.push((self.sends, tree, lo, hi));
+            self.slots.invalidate(tree, desc.size(), lo, hi);
             keys.clear();
             touched_by(&nodes, &self.links, desc.root, desc.size(), lo, hi, &mut keys);
             let anchor = desc.anchor(eye);
@@ -3310,6 +3447,14 @@ impl Worker {
                         let parent = Key { tree: t.key.tree, origin: t.key.origin.map(|o| o.div_euclid(ps) * ps), size: ps };
                         let c = [0, 1, 2].map(|a| (t.key.origin[a] - parent.origin[a]) / t.key.size);
                         let bit = 1u64 << (c[0] + 4 * c[1] + 16 * c[2]);
+                        if t.levels == u32::MAX && t.key.size / 4 >= tree.source.keeps_from() {
+                            // The diagonal overestimates the far distance,
+                            // so any proof made here is conservative.
+                            let far = d + 3f64.sqrt() * t.key.size as f64;
+                            if let Some(level) = uniform_cut(d * ga, far * ga, (t.key.size / 4) as f64) {
+                                self.slots.record(parent, bit, level);
+                            }
+                        }
                         let known = self.emptied.get(&parent).is_some_and(|m| m & bit != 0);
                         if with <= 1 || tree.source.kept_empty(t.key.origin, t.key.size) {
                             // (looked into to the voxel: there is nothing
@@ -3498,6 +3643,7 @@ impl Worker {
         use rayon::prelude::*;
         let shared = self.shared.clone();
         let nodes = shared.nodes.read().unwrap();
+        let initial = std::mem::take(&mut self.initial);
         let all = std::mem::take(&mut self.plan_all);
         let ctx = PlanCtx {
             ga: self.gen_angle,
@@ -3510,6 +3656,7 @@ impl Worker {
             looked: &self.looked,
             trees: &self.trees,
             slots: &self.slots,
+            initial: &initial,
             keeps: self.trees.iter().map(|t| t.source.keeps_from()).collect(),
             keeps_to: self.trees.iter().map(|t| t.source.keeps_to()).collect(),
             thresholds: lod_thresholds(self.gen_angle, self.hysteresis),
@@ -3551,6 +3698,7 @@ impl Worker {
                     tree.size(),
                     &anchor,
                     delta,
+                    (!all).then_some(&prev),
                     &ctx.thresholds,
                     &mut found,
                     &mut Some(&mut frontier),
@@ -3558,6 +3706,8 @@ impl Worker {
                 jobs.extend(frontier.into_iter().map(|(idx, o, sz)| (ti, idx, o, sz, anchor, delta)));
             }
         }
+        let moving_jobs = if all { 0 } else { jobs.len() };
+        let last_cam = self.last_cam;
         // Regions to look at again: the walk examines the children of a
         // node, so a region that is one block (it came back uniform, or
         // has been merged into one since) is looked at from the node
@@ -3615,10 +3765,12 @@ impl Worker {
             // seconds where it made 88.)
             jobs.par_iter()
                 .with_max_len(4)
-                .map(|&(ti, idx, o, sz, anchor, delta)| {
+                .enumerate()
+                .map(|(index, &(ti, idx, o, sz, anchor, delta))| {
                     let mut out = Vec::new();
+                    let prev = (index < moving_jobs).then(|| trees[ti].anchor(last_cam));
                     ctx.visit(
-                        nodes_ref, ti, idx, o, sz, &anchor, delta, &ctx.thresholds, &mut out, &mut None,
+                        nodes_ref, ti, idx, o, sz, &anchor, delta, prev.as_ref(), &ctx.thresholds, &mut out, &mut None,
                     );
                     out
                 })
@@ -4554,6 +4706,37 @@ impl Worker {
 #[cfg(test)]
 mod alloc_tests {
     use super::*;
+
+    #[test]
+    fn empty_probes_are_reusable_only_at_a_uniform_cut_and_until_edited() {
+        assert_eq!(uniform_cut(0., 4., 4.), Some(0));
+        assert_eq!(uniform_cut(3.9, 4.001, 16.), None);
+        assert_eq!(uniform_cut(4., 5., 16.), None);
+        assert_eq!(uniform_cut(4.1, 7., 16.), Some(1));
+        assert_eq!(uniform_cut(4.1, 7., 4.), None);
+        assert_eq!(uniform_cut(65., 255., 256.), Some(3));
+        assert_eq!(uniform_cut(257., 300., 1024.), None);
+
+        let mut cache = SlotCache::new();
+        let child = Key { tree: 1, origin: [128, 64, 0], size: 64 };
+        let parent = Key { tree: 1, origin: [0; 3], size: 256 };
+        let other = Key { tree: 0, ..child };
+        let next = Key { origin: [192, 64, 0], ..child };
+        for k in [child, parent, other, next] {
+            cache.get(k, || Slots { kept: 15, ..Default::default() });
+            cache.record(k, 8, 0);
+            cache.record(k, 4, 2);
+            assert_eq!(cache.get(k, || unreachable!()).empty, [8, 0, 4, 0]);
+        }
+        cache.invalidate(1, 1024, [128, 60, -1], [191, 66, 2]);
+        for k in [child, parent] {
+            assert_eq!(cache.get(k, || Slots { kept: 2, ..Default::default() }).kept, 2);
+            assert_eq!(cache.get(k, || unreachable!()).empty, [0; 4]);
+        }
+        for k in [other, next] {
+            assert_eq!(cache.get(k, || unreachable!()).empty, [8, 0, 4, 0]);
+        }
+    }
 
     /// A stream of numbers that is the same every run.
     struct Rng(u64);
