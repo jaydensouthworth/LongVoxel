@@ -643,8 +643,7 @@ void main() {
                 // frame is the next best guess at its depth.
                 float fw = dot(dir, pc.prevForward.xyz);
                 if (fw > 1e-3) {
-                    vec2 q0 = (vec2(dot(dir, pc.prevRight.xyz) / (fw * pc.params.x * pc.params.y),
-                                    -dot(dir, pc.prevUp.xyz) / (fw * pc.params.x)) * 0.5 + 0.5)
+                    vec2 q0 = (previousNdc(dir, fw) * 0.5 + 0.5)
                         * res;
                     if (all(greaterThanEqual(q0, vec2(0.0))) && all(lessThan(q0, res))) {
                         float tOwn = imageLoad(tPrev, ivec2(q0)).r - pc.tops.z;

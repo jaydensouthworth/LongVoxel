@@ -5,8 +5,8 @@ vec3 prevRay(vec2 pixelCenter, vec2 res) {
     vec2 uv = pixelCenter / res * 2.0 - 1.0;
     uv.y = -uv.y;
     return normalize(pc.prevForward.xyz
-                     + uv.x * pc.params.x * pc.params.y * pc.prevRight.xyz
-                     + uv.y * pc.params.x * pc.prevUp.xyz);
+                     + uv.x * pc.prevUp.w * pc.params.y * pc.prevRight.xyz
+                     + uv.y * pc.prevUp.w * pc.prevUp.xyz);
 }
 
 // Everything here works relative to the cameras. World coordinates are
@@ -26,8 +26,7 @@ bool toPrev(vec3 v, vec2 res, out vec2 pos, out float dist) {
     dist = length(v);
     pos = vec2(0.0);
     if (fwd <= 1e-3) return false;
-    vec2 ndc = vec2(dot(v, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y),
-                    -dot(v, pc.prevUp.xyz) / (fwd * pc.params.x));
+    vec2 ndc = previousNdc(v, fwd);
     pos = (ndc * 0.5 + 0.5) * res;
     return true;
 }

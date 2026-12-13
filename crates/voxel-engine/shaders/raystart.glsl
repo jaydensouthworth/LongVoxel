@@ -76,8 +76,7 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
     float fwd = dot(dir, pc.prevForward.xyz);
     if (pc.misc.x > 0.5 && fwd > 1e-3 && rest != 1) {
         // where this ray's direction was on screen last frame
-        vec2 pp = (vec2(dot(dir, pc.prevRight.xyz) / (fwd * pc.params.x * pc.params.y),
-                        -dot(dir, pc.prevUp.xyz) / (fwd * pc.params.x)) * 0.5 + 0.5)
+        vec2 pp = (previousNdc(dir, fwd) * 0.5 + 0.5)
             * vec2(res);
         float rB = min(min(pp.x, float(res.x) - pp.x), min(pp.y, float(res.y) - pp.y));
 
@@ -145,8 +144,7 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
                 float f1 = dot(v1, pc.prevForward.xyz);
                 vec2 off = vec2(0.0);
                 if (f1 > 1e-3 && travel > 0.0) {
-                    off = (vec2(dot(v1, pc.prevRight.xyz) / (f1 * pc.params.x * pc.params.y),
-                                -dot(v1, pc.prevUp.xyz) / (f1 * pc.params.x)) * 0.5 + 0.5)
+                    off = (previousNdc(v1, f1) * 0.5 + 0.5)
                         * vec2(res) - pp;
                 }
                 float par1 = length(off);

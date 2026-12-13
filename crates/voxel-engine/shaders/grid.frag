@@ -53,7 +53,7 @@ void main() {
     // gas compositor, prefer the pixel's own recent rays at rest.
     float held = imageLoad(tNear, ip).r;
     bool rest = (floatBitsToUint(held) & NEAR_AGE_MASK) < NEAR_HOLD_REST / 2u && pc.pos.xyz == pc.prevPos.xyz
-        && pc.forward.xyz == pc.prevForward.xyz && pc.up.xyz == pc.prevUp.xyz;
+        && pc.forward.xyz == pc.prevForward.xyz && pc.up == pc.prevUp;
     float scene = (rest ? nearDepth(held) : imageLoad(tOut, ip).r) * VOXEL_M;
     float bias = 0.0005 + scene * pixelAngle * (rest ? 1.15 : 3.25);
     if ((t - scene) * abs(d) > bias) discard;

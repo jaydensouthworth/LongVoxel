@@ -197,13 +197,48 @@ impl Default for WorldInfo {
     }
 }
 
-/// Are two frames' cameras one camera: in the same place of the window,
-/// looking the same way? (How high over the world's datum each says its
-/// eye is, beside its place, is not asked: that is the eye's place in
-/// the world, which a window's move may round by a step while the camera
-/// in the window is where it was - `TraceRenderer::eyes`.)
+// Keep the vertical lens with the basis. This spare component is part of
+// the rest test and travels with Last, including across a window shift.
+// An aspect change discards history in set_viewport_aspect.
+fn view_basis(camera: &Camera) -> [[f32; 4]; 3] {
+    let b = camera.basis();
+    [
+        b.x_axis.extend(0.).to_array(),
+        b.y_axis.extend((camera.fov_y * 0.5).tan()).to_array(),
+        b.z_axis.extend(0.).to_array(),
+    ]
+}
+
+/// Do the two frames use the same position, orientation and lens?
+/// Ignore the eye's height above the datum in pos.w. Shifting the
+/// window may round it even when the camera hasn't moved in the window.
 fn same_view(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
     a[0][..3] == b[0][..3] && a[1..] == b[1..]
+}
+
+#[test]
+fn a_zoom_changes_history_even_with_a_stationary_eye() {
+    let original = Camera { pos: DVec3::ZERO, yaw: 0.72, pitch: -0.16, fov_y: 1.2 };
+    let zoomed = Camera { fov_y: 0.43, ..original };
+    let pose = |c: &Camera| {
+        let [right, up, forward] = view_basis(c);
+        [[0.; 4], right, up, forward]
+    };
+    let before = pose(&original);
+    let now = pose(&zoomed);
+    assert!(!same_view(&before, &now));
+    let pixel = [1552., 164.];
+    let ray = zoomed.viewport_ray([1920, 1080], pixel).unwrap();
+    // The projected point in the wide shot is closer to the centre.
+    let project = |basis: [[f32; 4]; 4]| {
+        let dot = |i: usize| ray.dot(glam::Vec3::from_slice(&basis[i]).as_dvec3());
+        let f = 540. / (dot(3) * f64::from(basis[2][3]));
+        [960. + f * dot(1), 540. - f * dot(2)]
+    };
+    let at = project(before);
+    assert!(at[0] < pixel[0] - 300. && at[1] > pixel[1] + 200.);
+    assert!(ray.distance(original.viewport_ray([1920, 1080], at).unwrap()) < 1e-6);
+    assert!((project(now)[0] - pixel[0]).abs() < 0.001);
 }
 
 /// The frame before: where its camera was told to be, the eye it was
@@ -1353,7 +1388,7 @@ impl TraceRenderer {
         }
     }
 
-    /// A camera cut or lens change makes the previous screen projection unusable.
+    /// Explicit cuts invalidate screen history. Continuous zoom keeps the previous lens.
     /// Image layouts, frame-slot parity and world lighting stay on the normal frame sequence.
     pub fn discard_camera_history(&mut self) {
         self.last = None;
@@ -1467,8 +1502,7 @@ impl TraceRenderer {
     /// the world position represented by the current floating-point eye.
     fn eyes(&self, camera: &Camera, origin: [i64; 3]) -> ([[f32; 4]; 4], [[f32; 4]; 4], DVec3) {
         let at = DVec3::from(origin.map(|v| v as f64 * crate::VOXEL_SIZE_M as f64));
-        let b = camera.basis();
-        let basis = [b.x_axis.extend(0.0).to_array(), b.y_axis.extend(0.0).to_array(), b.z_axis.extend(0.0).to_array()];
+        let basis = view_basis(camera);
         let target = match self.last {
             Some(last) if last.told == camera.pos => last.eye,
             _ => camera.pos,
@@ -1662,7 +1696,7 @@ impl TraceRenderer {
             zone[0] = (middle[0] - near_m.x) as f32;
             zone[1] = (middle[1] - near_m.z) as f32;
         }
-        let tan_half_fov = (setup.camera.fov_y * 0.5).tan();
+        let tan_half_fov = cam[2][3];
         let beam = if setup.beam && !setup.eye_submerged && setup.debug != 3.0
             && (2.0 * tan_half_fov / self.height as f32)
                 * (if setup.lod_bias > 0.0 { setup.lod_bias } else { 1.0 }) < 1.0
@@ -1894,8 +1928,7 @@ impl TraceRenderer {
         bodies: Option<&crate::bodies::BodyRenderer>,
         beside_trace: impl FnOnce(usize, vk::DescriptorSet),
     ) -> Result<usize> {
-        // Sparse resolve can only reuse samples from the same lens. Seed every
-        // pixel on an explicit cut, then resume the requested trace rate.
+        // Seed every pixel on an explicit cut, then resume the requested trace rate.
         let full;
         let setup = if self.initialized && self.last.is_none() {
             full = FrameSetup { checkerboard: false, quarter: false, eighth: false, sixteenth: false, ..*setup };

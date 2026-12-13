@@ -217,7 +217,7 @@ void main() {
     // drawn and one in 2,900 as it is now.)
     float held = imageLoad(tNear, ip).r;
     bool rest = (floatBitsToUint(held) & NEAR_AGE_MASK) < NEAR_HOLD_REST / 2u && pc.pos.xyz == pc.prevPos.xyz
-        && pc.forward.xyz == pc.prevForward.xyz && pc.up.xyz == pc.prevUp.xyz;
+        && pc.forward.xyz == pc.prevForward.xyz && pc.up == pc.prevUp;
     ivec2 last = ivec2(pc.params.zw) - 1;
     float scene = (rest ? nearDepth(held) : imageLoad(tOut, ip).r) * VOXEL_M;
     float nearest = scene, farthest = scene;

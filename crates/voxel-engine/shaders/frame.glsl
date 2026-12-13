@@ -8,11 +8,11 @@
 layout(std140, binding = 12) uniform Frame {
     vec4 pos;         // xyz = camera position (meters, from the near drawing origin), w = how high it is over the world's datum (m)
     vec4 right;
-    vec4 up;
+    vec4 up;          // xyz = camera up, w = tan(fovy/2)
     vec4 forward;
     vec4 prevPos;     // previous frame's camera
     vec4 prevRight;
-    vec4 prevUp;
+    vec4 prevUp;      // w = tan(previous fovy/2), even when only zoom changed
     vec4 prevForward;
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
@@ -94,6 +94,13 @@ bool throughChange(vec3 ro, vec3 dir, float tMost) {
         if (t0 <= min(t1, tMost)) return true;
     }
     return false;
+}
+
+// Projecting a current ray into history must use the old lens for
+// both the trace start and resolve. Aspect changes reset the history.
+vec2 previousNdc(vec3 v, float depth) {
+    return vec2(dot(v, pc.prevRight.xyz) / (depth * pc.prevUp.w * pc.params.y),
+               -dot(v, pc.prevUp.xyz) / (depth * pc.prevUp.w));
 }
 
 vec3 cameraRay(vec2 uv) {

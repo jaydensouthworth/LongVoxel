@@ -50,7 +50,7 @@ void main() {
     ivec2 ip = clamp(ivec2(at * dims), ivec2(0), dims - 1);
     float held = imageLoad(tNear, ip).r;
     bool rest = (floatBitsToUint(held) & NEAR_AGE_MASK) < NEAR_HOLD_REST / 2u
-        && pc.pos.xyz == pc.prevPos.xyz && pc.forward.xyz == pc.prevForward.xyz && pc.up.xyz == pc.prevUp.xyz;
+        && pc.pos.xyz == pc.prevPos.xyz && pc.forward.xyz == pc.prevForward.xyz && pc.up == pc.prevUp;
     float scene = (rest ? nearDepth(held) : imageLoad(tOut, ip).r) * VOXEL_M;
     if (obj.bodies != 0u) {
         float z = texelFetch(bodyDepths, ivec2(gl_FragCoord.xy), 0).r;
