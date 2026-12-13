@@ -211,6 +211,26 @@ impl Layers {
         i64::from(low) - (step * 2).max(grade + step)
     }
 
+    /// Which of 64 consecutive vertical bands contain material in any
+    /// column. Band i starts at `y + i * edge`. Exclude whole bands
+    /// ending at or below the display cut, as in [Self::child_mask_y].
+    /// A slice of ground, a bridge and a canopy can share this summary
+    /// without treating the air gaps as occupied or storing their cells.
+    pub fn occupied_y(&self, y: i64, edge: i64, cut: i64) -> u64 {
+        assert!(edge > 0);
+        let band = |at: i64| at.saturating_sub(y).div_euclid(edge);
+        let first = band(cut).max(0);
+        let mut bits = 0;
+        for span in &self.spans {
+            let lo = band(i64::from(span.lo)).max(first);
+            let hi = band(i64::from(span.hi) - 1).min(63);
+            if lo <= hi {
+                bits |= (u64::MAX << lo) & (u64::MAX >> (63 - hi));
+            }
+        }
+        bits
+    }
+
     /// Conservative Y bits of a [voxel_engine::source::VoxelSource::child_mask]
     /// for one column of four child blocks. Shift by `x + 16*z` to place
     /// these bits. `edge` is a child block's side in voxels. Use the cut
@@ -285,6 +305,32 @@ impl Layers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn occupied_bands_match_detailed_samples_even_across_zero() {
+        let mut l = Layers::default();
+        l.build(0, 0, 1, |x, z, column| {
+            column.fill(-57, 1, 1);
+            column.fill(11, 20, 4);
+            if x == z {
+                column.fill(272, 301, 2);
+            }
+        });
+        for edge in [1, 4, 16, 64] {
+            for cut in [i64::MIN, -16, -9, 0, 19, 300, 400] {
+                let y = -127;
+                let bands = l.occupied_y(y, edge, cut);
+                for i in 0..64 {
+                    let lo = y + i * edge;
+                    let full = lo + edge > cut
+                        && (lo..lo + edge).any(|a| {
+                            l.sample(a, 1, &mut [0; 64], &mut [0.; 3]) & 0x000f_000f_000f_000f != 0
+                        });
+                    assert_eq!(bands >> i & 1 != 0, full, "{lo} edge {edge} cut {cut}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn render_cut_keeps_cellars_and_physics() {
         let mut layers = Layers::default();
