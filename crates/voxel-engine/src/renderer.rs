@@ -32,6 +32,9 @@ use gpu_allocator::MemoryLocation;
 /// Lighting-cache capacity in texels (must match LC_SLOTS_LOG2 in
 /// lightcache.glsl).
 const LC_SLOTS: u64 = 1 << 24;
+/// Extra device memory when point lights and emissive materials coexist.
+/// A world may acquire its first light long after the first frame.
+pub const EMISSION_CACHE_BYTES: u64 = 4 * LC_SLOTS;
 /// Lighting requests the queue can hold; the per-frame budget is a
 /// runtime setting below this.
 const REQ_CAPACITY: u32 = 1 << 19;
@@ -1147,7 +1150,7 @@ impl TraceRenderer {
         unsafe { gpu.device.device_wait_idle()?; }
         let buffer = gpu.create_buffer(
             "terrain emissive irradiance",
-            4 * LC_SLOTS,
+            EMISSION_CACHE_BYTES,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         )?;

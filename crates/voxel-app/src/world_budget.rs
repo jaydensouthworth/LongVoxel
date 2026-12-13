@@ -1,6 +1,6 @@
 //! Initial procedural detail and streaming capacity on the device's current heap.
 use anyhow::{ensure, Result};
-use voxel_engine::{place::VoxelBox, world::World};
+use voxel_engine::{place::VoxelBox, renderer::EMISSION_CACHE_BYTES, world::World};
 use voxel_scene::{Built, OpenOptions, Scene};
 
 #[derive(Clone, Copy)]
@@ -10,9 +10,11 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// The old world and renderer are still resident. Only a margin for
-    /// allocation granularity, uploads and other GPU users remains to reserve.
-    pub fn replacement(free: u64) -> Self { Self { free, renderer: 192 << 20 } }
+    /// The old renderer is resident but the incoming scene may add its
+    /// first point light. Reserve it even for a currently unlit scene.
+    pub fn replacement(free: u64) -> Self {
+        Self { free, renderer: (192 << 20) + EMISSION_CACHE_BYTES }
+    }
 
     pub fn new(free: u64, width: u32, height: u32) -> Self {
         // Light cache (256 MiB), requests (24 MiB), sheet atlas (32 MiB),
@@ -20,12 +22,16 @@ impl Budget {
         // present even at low resolution.
         // The 144 bytes per tile-rounded pixel include 86 image bytes, 32 ray
         // bytes, 12 mirror bytes, the depth pyramid, body depth and presentation.
-        // Keep the existing 192 MiB margin for allocator blocks and other users.
+        // 1440p on the 8 GiB Vulkan device needed ~1.45 GB beyond
+        // geometry before the first local light. Allow for swap images,
+        // the UI, streaming uploads and transient allocator blocks here.
+        // These are already resident during a scene replacement.
         let pixels =
             (u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))).saturating_mul(1024);
         Self {
             free,
-            renderer: ((384 + 10 + 192) * (1u64 << 20)).saturating_add(pixels.saturating_mul(144)),
+            renderer: (Self::replacement(free).renderer + ((384 + 10 + 320) << 20))
+                .saturating_add(pixels.saturating_mul(176)),
         }
     }
 
@@ -213,6 +219,18 @@ mod tests {
     use super::*;
     use std::path::Path;
     use voxel_scene::{Overrides, Project, Registry};
+
+    #[test]
+    fn first_lamp_fits_after_launch_or_scene_replacement() {
+        // A 1440p visit with the renderer, compositor and crowded street
+        // in flight occupied 1.45 GB before binding its first lamp.
+        let free = 5312 << 20;
+        let b = Budget::new(free, 2560, 1440);
+        assert!(b.available() >= 3_500_000_000);
+        assert!(b.available() + 1_450_000_000 + EMISSION_CACHE_BYTES <= free);
+        assert!(Budget::replacement(free).available() + (192 << 20) + EMISSION_CACHE_BYTES <= free);
+        assert_eq!(Budget::new(1, u32::MAX, u32::MAX).available(), 0);
+    }
 
     #[test]
     fn descending_from_a_sparse_view_reserves_materials_for_dense_leaves() {
