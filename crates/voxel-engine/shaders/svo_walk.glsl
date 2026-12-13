@@ -185,7 +185,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             // passed at this level, in this turn, and not gone into to be
             // left in the next. (Most of the nodes such a ray comes to
             // hold the surface it left, and nothing above it.)
-            bool into = !oct && !isLeaf && !isHomog && cV > F;
+            bool into = !oct && !isLeaf && !isHomog && (cV > F || (node.meta & META_INTERFACE) != 0u);
             uint below = 0u;
             Node under;
             if (into) {
@@ -202,7 +202,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             }
             if (into) {
 #else
-            if (!oct && !isLeaf && !isHomog && cV > F) {
+            if (!oct && !isLeaf && !isHomog && (cV > F || (node.meta & META_INTERFACE) != 0u)) {
 #endif
                 // interior child still larger than the footprint: descend
 #ifdef TRACE_STATS
@@ -218,7 +218,10 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 node = readNode(nodeIdx);
 #endif
                 e -= 2;
-                oct = cV * 0.5 <= F;
+                // An averaged node may be mostly sand even when
+                // every top voxel is water. Keep walking until the
+                // two materials are separable.
+                oct = cV * 0.5 <= F && (node.meta & META_INTERFACE) == 0u;
 #ifdef SVO_WALK_SWAY
                 if ((node.meta & (META_LEAF | META_SWAY)) == (META_LEAF | META_SWAY)
                     && !oct && tc < pc.wind2.x) {
@@ -327,7 +330,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         h.color = metaColor(node.meta);
         h.foliage = ((node.meta >> 24) & 1u) != 0u;
         h.clear = (node.meta & META_CLEAR) != 0u;
-        if (h.clear) h.matId = node.meta & 0xFFu; // which transparent matter
+        if (h.clear) h.matId = mediumOf(node); // which transparent matter
     } else if (isLeaf) {
         uint rank = popBelow(node.mask, bit);
 #ifdef SVO_WALK_SWAY
@@ -363,11 +366,12 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         // if it is a hit, 0.2 ms; and such a block not gone into
         // but passed at its parent's level, 0.15.)
         uint childIdx = node.base + popBelow(node.mask, bit);
-        uint cm = readNode(childIdx).meta;
+        Node child = readNode(childIdx);
+        uint cm = child.meta;
         h.color = metaColor(cm);
         h.foliage = ((cm >> 24) & 1u) != 0u;
         h.clear = (cm & META_CLEAR) != 0u;
-        if (h.clear) h.matId = cm & 0xFFu;
+        if (h.clear) h.matId = mediumOf(child);
         h.normalIdx = childIdx;
     }
     return h;

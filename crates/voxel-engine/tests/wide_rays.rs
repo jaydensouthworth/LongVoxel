@@ -1,4 +1,4 @@
-//! Exercise the far side of 12-bit pixel and 4096-tile boundaries.
+//! Exercise pixel, tile and optical boundaries during ray traversal.
 use anyhow::Result;
 use glam::DVec3;
 use voxel_engine::{
@@ -94,15 +94,25 @@ fn with_red_ground(
 ) -> Result<()> {
     let mut materials = MaterialRegistry::new();
     materials.set(1, "red", Material::hard([0.9, 0.03, 0.01], 0., 0.));
+    with_world(w, h, &RedGround, &materials, exercise)
+}
+
+fn with_world(
+    w: u32,
+    h: u32,
+    source: &dyn VoxelSource,
+    materials: &MaterialRegistry,
+    exercise: impl FnOnce(&Gpu, &mut HeadlessRenderer, FrameSetup) -> Result<()>,
+) -> Result<()> {
     let world = build_world(
-        &RedGround,
+        source,
         &BuildParams {
             depth: 4,
             anchor_vox: [128., 272., 128.],
             gen_angle: 0.,
             prefabs: None,
         },
-        &materials,
+        materials,
     );
     let mut gpu = Gpu::new(false)?;
     let buffers = GpuWorld::new(&mut gpu, &world, 1, 4)?;
@@ -119,7 +129,7 @@ fn with_red_ground(
         },
     );
     let result = (|| -> Result<()> {
-        view.inner.set_materials(&mut gpu, &materials)?;
+        view.inner.set_materials(&mut gpu, materials)?;
         view.inner.set_environment(Environment::default());
         view.set_effects(&mut gpu, Default::default())?;
         let frame = FrameSetup {
@@ -216,4 +226,57 @@ fn moving_viewport_matches_a_dedicated_target_including_the_last_row_and_column(
         );
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn clear_surface_survives_averaged_and_collapsed_cells() -> Result<()> {
+    // A red bed under a blue medium. Across x=128 the layer goes
+    // from one homogeneous 4³ cell deep to a single row in a mixed
+    // leaf. The low albedo byte of blue encodes the *red* material id.
+    struct Shelf;
+    impl VoxelSource for Shelf {
+        fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
+            if o[1] >= 192 {
+                RegionClass::Empty
+            } else if o[1] + size <= 188 {
+                RegionClass::Solid(1)
+            } else {
+                RegionClass::Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], d: i64, mats: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+            assert_eq!(d, 1);
+            if o[1] >= 192 {
+                return 0;
+            }
+            let bottom = if o[0] < 128 { 188 } else { 191 };
+            for (i, m) in mats.iter_mut().enumerate() {
+                *m = if o[1] + ((i >> 2) & 3) as i64 >= bottom { 2 } else { 1 };
+            }
+            u64::MAX
+        }
+    }
+
+    let mut materials = MaterialRegistry::new();
+    materials.set(1, "bed", Material::hard([0.8, 0.01, 0.01], 0., 0.));
+    materials.set(2, "blue", Material::clear([1. / 65025., 0.12, 0.9], [48.; 3], 0.02));
+    with_world(128, 96, &Shelf, &materials, |gpu, view, mut frame| {
+        frame.debug = 0.;
+        // Same view, with footprints of ~0.5, ~2.5 and ~5 voxels.
+        for bias in [1., 5., 10.] {
+            frame.lod_bias = bias;
+            view.inner.discard_camera_history();
+            for _ in 0..4 {
+                view.render(gpu, &frame)?;
+            }
+            let rgba = view.read_pixels(gpu)?;
+            for y in [24, 72] {
+                let i = 4 * (y * 128 + 64);
+                let pixel = &rgba[i..i + 3];
+                assert!(pixel[2] > pixel[0], "lost blue surface at {y}, bias {bias}: {pixel:?}");
+            }
+        }
+        Ok(())
+    })
 }

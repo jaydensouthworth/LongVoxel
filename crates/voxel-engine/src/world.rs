@@ -82,6 +82,12 @@ pub struct GpuNode {
 }
 
 impl GpuNode {
+    /// Material of a transparent node, including a shared prefab root.
+    /// Keep aligned with mediumOf in svo.glsl.
+    pub(crate) fn medium(&self) -> u8 {
+        if self.meta & META_HOMOG != 0 { self.base as u8 } else { self.meta as u8 }
+    }
+
     /// Exact material of occupied cell `rank` of a leaf, in stored mask order.
     pub fn leaf_material(&self, bytes: &[u8], rank: u32) -> u8 {
         if self.meta & MATERIAL_FORMAT == META_INLINE_MATERIAL {
@@ -221,6 +227,21 @@ const CLASS_FOLIAGE: u8 = 1;
 /// its "colour" names the transparent material (see [`clear_avg`]).
 const CLASS_CLEAR: u8 = 2;
 
+/// At least one transparent AND at least one opaque cell. A thin film
+/// can cover the entire top face without occupying half the volume.
+/// Keep this information through aggregation so a primary ray can
+/// still find both surfaces. Bit 27 belongs to the resolution on a
+/// homogeneous node, which by definition has no such interface.
+const CLASS_INTERFACE: u8 = 8;
+pub(crate) fn packed_class(meta: u32) -> u8 {
+    let mask = if meta & META_HOMOG == 0 { 3 | CLASS_INTERFACE } else { 3 };
+    (meta >> 24) as u8 & mask
+}
+
+pub(crate) fn interface_bit(clear: u32, count: usize, children: u8) -> u8 {
+    if clear > 0 && clear < count as u32 { CLASS_INTERFACE } else { children & CLASS_INTERFACE }
+}
+
 /// The stored colour of a mostly transparent node: nothing is ever
 /// shaded with it, so it carries the material id instead (exactly, in the
 /// red byte of the sqrt-encoded meta).
@@ -320,6 +341,7 @@ impl BNode {
     fn clear_material(&self) -> u8 {
         match self {
             BNode::Homog { material, .. } => *material,
+            BNode::Shared { link, .. } => link.node.medium(),
             _ => (self.avg()[0].max(0.0).sqrt() * 255.0 + 0.5) as u8,
         }
     }
@@ -386,7 +408,7 @@ pub(crate) fn build_node(
                     link,
                     avg: meta_avg(link.node.meta),
                     normal: oct_decode(link.normal),
-                    class: ((link.node.meta >> 24) & 3) as u8,
+                    class: packed_class(link.node.meta),
                 });
             }
         }
@@ -528,6 +550,7 @@ fn sample(
     }
     let n = len as f32;
     let mostly_clear = clear as f32 * 2.0 > n;
+    let boundary = interface_bit(clear, len, 0);
     let (inline, palette, compact) = if sway_mask == 0 && compact[..len].iter().all(|&m| m == compact[0]) {
         (Some(compact[0]), Palette::Raw, Vec::new())
     } else if let Some((palette, words)) = material_pairs_enabled().then(|| pack_leaf(&compact[..len], sway_mask)).flatten() {
@@ -545,7 +568,8 @@ fn sample(
         palette,
         sway: sway_mask != 0,
         class: if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
-            | if mostly_clear { CLASS_CLEAR } else { 0 },
+            | if mostly_clear { CLASS_CLEAR } else { 0 }
+            | boundary,
         mats: compact,
         avg: if mostly_clear {
             clear_avg(clear_mat)
@@ -636,9 +660,11 @@ fn assemble(reg: &MaterialRegistry, results: impl IntoIterator<Item = Option<BNo
     let mut foliage = 0u32;
     let (mut clear, mut clear_mat) = (0u32, 0u8);
     let mut shown = [None; 64];
+    let mut classes = 0;
     for (i, r) in results.into_iter().enumerate() {
         if let Some(child) = r {
             mask |= 1u64 << i;
+            classes |= child.class();
             if child.class() & CLASS_CLEAR != 0 {
                 clear += 1;
                 // (of no material: a block kept with nothing drawn in
@@ -676,7 +702,8 @@ fn assemble(reg: &MaterialRegistry, results: impl IntoIterator<Item = Option<BNo
         top_mean(mask, |bit| shown[bit]).unwrap_or([acc[0] / opaque, acc[1] / opaque, acc[2] / opaque])
     };
     let class = if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
-        | if mostly_clear { CLASS_CLEAR } else { 0 };
+        | if mostly_clear { CLASS_CLEAR } else { 0 }
+        | interface_bit(clear, children.len(), classes);
     let nlen = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2])
         .sqrt()
         .max(1e-6);
@@ -747,7 +774,7 @@ pub(crate) fn meta_of(avg: [f32; 3], flags: u32, class: u8, res: u8) -> u32 {
     let q = |v: f32| ((v.clamp(0.0, 1.0).sqrt() * 255.0) + 0.5) as u32;
     flags
         | ((res as u32 & 0xF) << 26)
-        | ((class as u32 & 0x3) << 24)
+        | (u32::from(class & (CLASS_FOLIAGE | CLASS_CLEAR | CLASS_INTERFACE)) << 24)
         | (q(avg[2]) << 16)
         | (q(avg[1]) << 8)
         | q(avg[0])
@@ -1707,6 +1734,38 @@ mod leaf_material_tests {
         table[50..54].fill(20);
         table[60] = 30;
         assert_eq!(pack_leaf(&table, 0).unwrap().0, Palette::Quad);
+    }
+
+    #[test]
+    fn a_thin_interface_survives_even_when_all_children_are_classified_opaque() {
+        let params = BuildParams { depth: 2, anchor_vox: [0.0; 3], gen_angle: 0.0, prefabs: None };
+        let mut reg = MaterialRegistry::new();
+        reg.set(17, "stone", Material::solid([0.4; 3], 0.0, 0.0));
+        reg.set(39, "glass", Material::clear([0.02; 3], [0.3; 3], 0.04));
+        for (cells, want) in [
+            ([17, 17], 0),
+            ([17, 39], CLASS_INTERFACE),
+            ([39, 39], CLASS_CLEAR),
+        ] {
+            let world = build_world(&TwoCells(cells), &params, &reg);
+            assert_eq!(world.nodes.len(), 65);
+            for node in &world.nodes {
+                assert_eq!(packed_class(node.meta), want);
+            }
+        }
+        for res in 0..=RES_EXACT {
+            let meta = meta_of([0.1; 3], META_HOMOG, CLASS_CLEAR, res);
+            assert_eq!(packed_class(meta), CLASS_CLEAR);
+            assert_eq!(homog_res(meta), res);
+            let node = GpuNode { mask: [u32::MAX; 2], base: 39, meta };
+            let shared = BNode::Shared {
+                link: SharedNode { node, normal: 0 },
+                avg: meta_avg(meta),
+                normal: [0., 1., 0.],
+                class: packed_class(meta),
+            };
+            assert_eq!(shared.clear_material(), 39);
+        }
     }
 
     #[test]

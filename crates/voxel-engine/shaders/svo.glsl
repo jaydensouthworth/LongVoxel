@@ -40,8 +40,7 @@ const uint MAT_HARD_FACES = 2u;
 const uint MAT_TRANSPARENT = 4u;
 const uint MAT_SWAY = 8u;
 const uint MAT_PLANAR = 16u;
-// node meta, bit 25: most of the node's content is transparent (its low
-// byte then names the material)
+// node meta, bit 25: most of the node's content is transparent.
 const uint META_CLEAR = 1u << 25;
 // Optical depth (in the least absorbed colour) beyond which nothing is
 // taken to show through a transparent body: under 2% of the light.
@@ -49,12 +48,23 @@ const float CLEAR_DEPTH = 4.0;
 
 const uint META_LEAF = 1u << 31;
 const uint META_HOMOG = 1u << 30;
+
+// Only a clear aggregate repurposes the red albedo byte. A block
+// collapsed to one material keeps that material in base, including
+// when the ray takes the child whole from its parent.
+uint mediumOf(Node n) {
+    return (n.meta & META_HOMOG) != 0u ? n.base : (n.meta & 0xFFu);
+}
+
 // (on a leaf of true voxels: some of them move in the wind; which, the
 // eight bytes after its materials say)
 const uint META_SWAY = 1u << 26;
-// (never stored: the sway walk's mark, on its own copy of a leaf, that
-// the mask it holds is without the voxels the wind moves)
-const uint META_SWAYED = 1u << 27;
+// Mixed transparent/opaque content on a leaf or an interior node.
+// Preserve the interface along primary and refracted rays. On a leaf
+// this flag also requires using the stored mask for rank, so a local
+// copy whose mask has had wind-blown voxels removed can set it too.
+const uint META_INTERFACE = 1u << 27;
+const uint META_SWAYED = META_INTERFACE;
 const uint META_INLINE_MATERIAL = 1u << 28;
 const uint META_MATERIAL_PAIR = 1u << 29;
 // Specialized off for ordinary raw/single-material worlds. Unspecified
@@ -650,6 +660,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 one = true;
             } else if (oct) {
                 cm = node.meta;
+                matId = mediumOf(node);
             } else if (isLeaf) {
                 uint rank = popBelow(node.mask, bit);
                 matId = leafMaterial(node.base, node.meta, rank);
@@ -658,7 +669,8 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 nIdx = node.base + popBelow(node.mask, bit);
                 Node ch = readNode(nIdx);
                 cm = ch.meta;
-                if (cV > F) {
+                matId = mediumOf(ch);
+                if (cV > F || (ch.meta & (META_HOMOG | META_INTERFACE)) == META_INTERFACE) {
                     // One block of transparent matter is crossed from here
                     // as the single cell it is (a lake is mostly such
                     // blocks, and a low ray runs a long way in them: one
@@ -673,7 +685,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                         nodeIdx = nIdx;
                         node = ch;
                         e -= 2;
-                        oct = cV * 0.5 <= F;
+                        oct = cV * 0.5 <= F && (node.meta & META_INTERFACE) == 0u;
                         continue;
                     }
                 }
@@ -710,7 +722,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             // what those frames are made of.)
             if (clearT < 0.0) {
                 clearT = tc;
-                clearMat = one ? matId : (cm & 0xFFu);
+                clearMat = matId;
                 // (mirrored, the ray always enters through a high side:
                 // that side looks up if the ray was going down)
                 clearTop = axis == 1 && !flip.y;

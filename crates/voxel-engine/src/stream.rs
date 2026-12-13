@@ -36,7 +36,7 @@ use crate::material::MaterialRegistry;
 use crate::source::VoxelSource;
 use crate::window::Windowed;
 use crate::world::{
-    aabb_dist, build_node, class_of, clearance, homog_res, meta_avg, meta_of, oct_decode,
+    aabb_dist, build_node, class_of, clearance, homog_res, interface_bit, meta_avg, meta_of, oct_decode, packed_class,
     oct_encode, sample_cut, subdivide, submerged, top_mean, BNode, BuildParams, GpuNode, PrefabTable,
     META_HOMOG, META_LEAF, META_SWAY, RES_EXACT,
 };
@@ -1526,14 +1526,16 @@ fn visible_colour(kids: &[GpuNode], mask: u64, colour: impl Fn(&GpuNode) -> [f32
 fn summed_with(kids: &[GpuNode], normals: &[u16], mask: u64, colour: impl Fn(&GpuNode) -> [f32; 3]) -> (u32, u16) {
     let mut nsum = [0f32; 3];
     let (mut foliage, mut clear, mut clear_mat) = (0u32, 0u32, 0u8);
+    let mut classes = 0;
     for (k, n) in kids.iter().zip(normals) {
         // (bit 24: mostly foliage; bit 25: mostly transparent, and then
         // the colour's low byte, or a solid block's `base`, is the
         // material that is - see world.rs)
-        let class = (k.meta >> 24) & 3;
+        let class = packed_class(k.meta);
+        classes |= class;
         if class & 2 != 0 {
             clear += 1;
-            let m = if k.meta & META_HOMOG != 0 { k.base as u8 } else { k.meta as u8 };
+            let m = k.medium();
             if m != 0 || clear_mat == 0 {
                 clear_mat = m;
             }
@@ -1542,7 +1544,7 @@ fn summed_with(kids: &[GpuNode], normals: &[u16], mask: u64, colour: impl Fn(&Gp
         for c in 0..3 {
             nsum[c] += d[c];
         }
-        foliage += class & 1;
+        foliage += u32::from(class & 1);
     }
     let n = kids.len() as f32;
     let mostly_clear = clear as f32 * 2.0 > n;
@@ -1552,7 +1554,7 @@ fn summed_with(kids: &[GpuNode], normals: &[u16], mask: u64, colour: impl Fn(&Gp
     } else {
         visible_colour(kids, mask, colour).unwrap_or([0.0; 3])
     };
-    let class = (foliage as f32 * 2.0 > n) as u8 | (mostly_clear as u8) << 1;
+    let class = (foliage as f32 * 2.0 > n) as u8 | (mostly_clear as u8) << 1 | interface_bit(clear, kids.len(), classes);
     let len = (nsum[0] * nsum[0] + nsum[1] * nsum[1] + nsum[2] * nsum[2]).sqrt().max(1e-6);
     (meta_of(avg, 0, class, 0), oct_encode(nsum.map(|v| v / len)))
 }
@@ -5104,6 +5106,32 @@ mod shift_tests {
         reg.set(STONE, "stone", Material::solid([0.4, 0.38, 0.35], 0.1, 0.1));
         reg.set(WATER, "water", Material::clear([0.02, 0.05, 0.06], [0.4, 0.1, 0.05], 0.02));
         reg
+    }
+
+    #[test]
+    fn streamed_parents_keep_thin_interfaces_until_replaced() {
+        let stone = GpuNode {
+            mask: [u32::MAX; 2],
+            base: STONE.into(),
+            meta: meta_of([0.4; 3], META_HOMOG, 0, RES_EXACT),
+        };
+        let water = GpuNode {
+            base: WATER.into(),
+            meta: meta_of([0.02; 3], META_HOMOG, 2, RES_EXACT),
+            ..stone
+        };
+        let parent = |a, b| GpuNode {
+            meta: summed(&[a, b], &[0, 0], 3).0,
+            mask: [3, 0],
+            base: 0,
+        };
+        let edge = parent(stone, water);
+        let bit = interface_bit(1, 2, 0);
+        assert_ne!(bit, 0);
+        assert_eq!(packed_class(edge.meta), bit);
+        assert_eq!(packed_class(parent(edge, stone).meta), bit);
+        assert_eq!(packed_class(parent(stone, stone).meta), 0);
+        assert_eq!(packed_class(parent(water, water).meta), 2);
     }
 
     /// The tree's anchor for a camera (metres), with its window at
