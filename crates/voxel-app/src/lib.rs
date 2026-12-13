@@ -3592,7 +3592,10 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
     };
     let adapt = may_quick && cached_start && args.view && args.bench_secs <= 0.0 && !cpu_only;
     let early_gpu = adapt.then(start_gpu).transpose()?;
-    let budget = |gpu: &Gpu| gpu.memory_available().map(|free| world_budget::Budget::new(free, args.width, args.height));
+    let budget = |gpu: &Gpu| gpu.memory_available().map(|free| {
+        world_budget::Budget::new(free, args.width, args.height)
+            .with_actors(client.as_ref().and_then(|c| c.actors.as_ref()))
+    });
     let (built, placements) = if let Some((_, gpu)) = &early_gpu {
         world_budget::streamed(&scene, &open, || budget(gpu))?
     } else if cached_start {

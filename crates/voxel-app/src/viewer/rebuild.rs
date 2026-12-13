@@ -412,7 +412,16 @@ impl App {
                     }
                     Candidate::Open(..) | Candidate::Game(..) => {
                         WorldUpload::replacement_budget(gpu)
-                            .map(|free| Budget::new(free, self.cfg.width, self.cfg.height))
+                            .map(|free| {
+                                let actors = match &result.launch.staged {
+                                    Candidate::Game(_, ActorSet::Replace(next), _) => Some(next),
+                                    Candidate::Game(_, ActorSet::Shared, _) => {
+                                        self.cfg.client.as_ref().and_then(|c| c.actors.as_ref())
+                                    }
+                                    _ => None,
+                                };
+                                Budget::new(free, self.cfg.width, self.cfg.height).with_actors(actors)
+                            })
                     }
                 };
                 let [nodes, mats] = world_budget::capacities(

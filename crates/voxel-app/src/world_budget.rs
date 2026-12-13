@@ -17,7 +17,7 @@ impl Budget {
     }
 
     pub fn new(free: u64, width: u32, height: u32) -> Self {
-        // Light cache (256 MiB), requests (24 MiB), sheet atlas (32 MiB),
+        // Light cache (256 MiB), requests and claims (26 MiB), sheet atlas (32 MiB),
         // queues, cloud baking (10 MiB) and body/particle buffers are
         // present even at low resolution.
         // The 144 bytes per tile-rounded pixel include 86 image bytes, 32 ray
@@ -30,9 +30,24 @@ impl Budget {
             (u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))).saturating_mul(1024);
         Self {
             free,
-            renderer: (Self::replacement(free).renderer + ((384 + 10 + 320) << 20))
+            renderer: (Self::replacement(free).renderer + ((384 + 12 + 320) << 20))
                 .saturating_add(pixels.saturating_mul(176)),
         }
+    }
+
+    /// Game-owned models are installed after the world. Account for
+    /// the actual library and its contact depth image before apportioning
+    /// spare streaming space. The two instance streams are host visible.
+    pub fn with_actors(mut self, actors: Option<&crate::runtime::Actors>) -> Self {
+        if let Some(actors) = actors {
+            let mut extra = 0;
+            for m in &actors.models {
+                self.renderer = self.renderer.saturating_add(m.bytes() as u64);
+                if m.has_refinement() { extra = 1536 * 1536 * 4; }
+            }
+            self.renderer = self.renderer.saturating_add(extra);
+        }
+        self
     }
 
     fn available(self) -> u64 {
