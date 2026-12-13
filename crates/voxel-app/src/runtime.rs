@@ -156,6 +156,26 @@ pub struct Actors {
     pub capacity: usize,
 }
 
+pub(crate) struct Refresh {
+    pub lo: [i64; 3],
+    pub hi: [i64; 3],
+    pub detail_only: bool,
+}
+
+impl Refresh {
+    // The stream, walker and simulation all take inclusive boxes. A
+    // sample exactly on the far boundary belongs to the next box.
+    fn new(min: DVec3, max: DVec3, detail_only: bool) -> Option<Self> {
+        if !min.is_finite() || !max.is_finite() || !min.cmplt(max).all() {
+            return None;
+        }
+        let metres = f64::from(voxel_engine::VOXEL_SIZE_M);
+        let lo = (min / metres).floor().as_i64vec3().to_array();
+        let hi = (max / metres).ceil().as_i64vec3().to_array().map(|i| i.saturating_sub(1));
+        Some(Self { lo, hi, detail_only })
+    }
+}
+
 /// Runtime frame. The host owns the camera, display and live scene. Games
 /// choose their own simulation clock and policy for loss of focus.
 pub struct Frame<'a> {
@@ -175,7 +195,7 @@ pub struct Frame<'a> {
     /// Declare a discontinuous view change. The renderer must not reuse
     /// any samples from the previous projection on this frame.
     pub camera_cut: bool,
-    dirty: &'a mut Vec<([i64; 3], [i64; 3])>,
+    dirty: &'a mut Vec<Refresh>,
     request: &'a mut Option<Request>,
     particles: Option<&'a mut ParticleRenderer>,
 }
@@ -193,13 +213,14 @@ impl Frame<'_> {
     /// Request a fresh sample after the game changes a procedural layer.
     /// World metres, half-open. Includes both near and distant trees.
     pub fn invalidate(&mut self, min: DVec3, max: DVec3) {
-        let metres = f64::from(voxel_engine::VOXEL_SIZE_M);
-        if min.is_finite() && max.is_finite() && min.cmplt(max).all() {
-            self.dirty.push((
-                (min / metres).floor().as_i64vec3().to_array(),
-                (max / metres).ceil().as_i64vec3().to_array(),
-            ));
-        }
+        self.dirty.extend(Refresh::new(min, max, false));
+    }
+
+    /// Same coordinates and collision updates as [Self::invalidate].
+    /// Use only when the procedural source changes the detailed tree
+    /// and guarantees identical samples in every distant tree.
+    pub fn invalidate_detail(&mut self, min: DVec3, max: DVec3) {
+        self.dirty.extend(Refresh::new(min, max, true));
     }
 }
 
@@ -269,7 +290,7 @@ pub(crate) struct Client {
     pub actors: Option<Actors>,
     pub batch: Batch,
     pub input: Controls,
-    pub dirty: Vec<([i64; 3], [i64; 3])>,
+    pub dirty: Vec<Refresh>,
     pub request: Option<Request>,
 }
 
@@ -328,6 +349,21 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn procedural_refresh_respects_exclusive_edges_on_either_side_of_zero() {
+        let cell = f64::from(voxel_engine::VOXEL_SIZE_M);
+        let a = DVec3::new(-1., -0.25, 2.5) * cell;
+        let b = DVec3::new(0., 0.25, 3.) * cell;
+        for detail_only in [false, true] {
+            let r = Refresh::new(a, b, detail_only).unwrap();
+            assert_eq!(r.lo, [-1, -1, 2]);
+            assert_eq!(r.hi, [-1, 0, 2]);
+            assert_eq!(r.detail_only, detail_only);
+        }
+        for bad in [DVec3::NAN, DVec3::splat(f64::INFINITY), a, a - DVec3::X] {
+            assert!(Refresh::new(a, bad, true).is_none());
+        }
+    }
     #[test]
     fn focus_loss_cancels_unconsumed_input() {
         let mut c = Controls::default();

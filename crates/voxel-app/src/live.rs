@@ -166,6 +166,8 @@ pub enum Who {
     Breaker(Change),
     /// A direct edit, including a brush stroke in an editor.
     Hand,
+    /// A procedural change confined to the detailed source.
+    Detail,
 }
 
 /// A scene's simulation, as a [`Live`] holds it.
@@ -771,7 +773,11 @@ impl Live {
     /// was not the simulation's own doing.
     pub fn changed<R: Picture>(&mut self, lo: [i64; 3], hi: [i64; 3], who: Who, renderer: Option<&mut R>) {
         if let Some((world, _)) = &mut self.walking { world.forget(lo, hi); }
-        self.streamer.rebuild_world(lo, hi);
+        if matches!(who, Who::Detail) {
+            self.streamer.rebuild(0, lo, hi);
+        } else {
+            self.streamer.rebuild_world(lo, hi);
+        }
         if let Some(renderer) = renderer {
             renderer.note_changed_box(lo, hi);
         }
@@ -792,7 +798,7 @@ impl Live {
                 }
                 self.tell(change);
             }
-            Who::Hand => {
+            Who::Hand | Who::Detail => {
                 let edit = voxel_sim::voxels::VoxelsChanged { lo, hi };
                 self.act(move |world| edit.apply(world));
             }
@@ -1076,6 +1082,12 @@ pub(crate) mod tests {
         assert_eq!(material(), 0);
         live.changed(p, p, Who::Hand, None::<&mut Told>);
         assert_eq!(live.sim().unwrap().world.resource_mut::<voxel_sim::voxels::WorldVoxels>().at(p).1, 2);
+
+        scene.voxels().unwrap().edit(|layer| layer.set(p, 0));
+        let mut picture = Told::default();
+        live.changed(p, p, Who::Detail, Some(&mut picture));
+        assert_eq!(picture.noted, [(p, p)]);
+        assert_eq!(live.sim().unwrap().world.resource_mut::<voxel_sim::voxels::WorldVoxels>().at(p).1, 0);
     }
 
     /// The viewer's frames, with the simulation on a thread of its own,

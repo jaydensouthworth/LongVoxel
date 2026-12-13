@@ -1076,8 +1076,9 @@ impl App {
             if cut {
                 self.renderer.as_mut().unwrap().discard_camera_history();
             }
-            for (lo, hi) in client.dirty.drain(..) {
-                self.live.as_mut().unwrap().changed(lo, hi, Who::Hand, self.renderer.as_mut());
+            for r in client.dirty.drain(..) {
+                let who = if r.detail_only { Who::Detail } else { Who::Hand };
+                self.live.as_mut().unwrap().changed(r.lo, r.hi, who, self.renderer.as_mut());
             }
             self.exit_requested |= quit;
             if self.locked != lock { self.set_locked(lock); }
