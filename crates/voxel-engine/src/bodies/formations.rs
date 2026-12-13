@@ -2,7 +2,7 @@
 //! independent ranges in the mapped instance stream match frame fences.
 use super::{BodyRenderer, LightingPipelines, Program, STAGES};
 use crate::{
-    crowd::{DrawUnit, Frame, Model},
+    crowd::{live_capacity, DrawUnit, Frame, Model, PartTransform},
     gpu::{Buffer, Gpu},
 };
 use anyhow::{ensure, Context, Result};
@@ -108,6 +108,7 @@ impl Resident {
     fn new(
         gpu: &mut Gpu,
         instances: &Buffer,
+        unit_bytes: u64,
         sun: &Buffer,
         set: vk::DescriptorSet,
         source: &Model,
@@ -138,7 +139,7 @@ impl Resident {
         let infos = [
             [vk::DescriptorBufferInfo::default()
                 .buffer(instances.raw)
-                .range(instances.size)],
+                .range(unit_bytes)],
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer.raw)
                 .range(pose.len() as u64)],
@@ -149,8 +150,18 @@ impl Resident {
             [vk::DescriptorBufferInfo::default()
                 .buffer(sun.raw)
                 .range(sun.size)],
+            // With no live poses this is a valid, unused alias of the
+            // instance buffer. No extra allocation for a baked crowd.
+            [vk::DescriptorBufferInfo::default()
+                .buffer(instances.raw)
+                .offset(if instances.size > unit_bytes {
+                    unit_bytes
+                } else {
+                    0
+                })
+                .range(vk::WHOLE_SIZE)],
         ];
-        let writes = std::array::from_fn::<_, 4, _>(|i| {
+        let writes = std::array::from_fn::<_, 5, _>(|i| {
             vk::WriteDescriptorSet::default()
                 .dst_set(set)
                 .dst_binding(i as u32)
@@ -178,6 +189,7 @@ impl Resident {
 
 pub(super) struct CrowdDraw {
     capacity: usize,
+    live_parts: usize,
     instances: Buffer,
     sun: Buffer,
     pool: vk::DescriptorPool,
@@ -193,13 +205,20 @@ impl CrowdDraw {
             .max(64)
             .checked_next_power_of_two()
             .context("crowd capacity overflow")?;
-        let bytes = capacity
+        let unit_bytes = capacity
             .checked_mul(2 * size_of::<DrawUnit>())
             .context("crowd size overflow")?;
+        let live_parts = live_capacity(sources)?;
+        let pose_bytes = 2 * live_parts * size_of::<PartTransform>();
         ensure!(
-            bytes <= gpu.props.limits.max_storage_buffer_range as usize,
-            "crowd instances exceed device limit"
+            unit_bytes.max(pose_bytes) <= gpu.props.limits.max_storage_buffer_range as usize,
+            "crowd instances or poses exceed device limit"
         );
+        // Two power-of-two arrays of at least 64 32-byte instances
+        // align the pose stream to any supported storage buffer offset.
+        let bytes = unit_bytes
+            .checked_add(pose_bytes)
+            .context("crowd stream size overflow")?;
         let instances = gpu.create_buffer(
             "crowd-units",
             bytes as u64,
@@ -219,7 +238,7 @@ impl CrowdDraw {
             }
         };
         // The same pipeline layout as other body passes. Only the first
-        // four storage bindings are accessed by these shaders.
+        // five storage bindings are accessed by these shaders.
         let n = sources.len() as u32;
         let sizes = [
             vk::DescriptorPoolSize {
@@ -257,13 +276,21 @@ impl CrowdDraw {
                 )?
             };
             for (source, set) in sources.iter().zip(sets) {
-                models.push(Resident::new(gpu, &instances, &sun, set, source)?);
+                models.push(Resident::new(
+                    gpu,
+                    &instances,
+                    unit_bytes as u64,
+                    &sun,
+                    set,
+                    source,
+                )?);
             }
             Pipelines::new(gpu, bodies.layout, bodies.format, bodies.depth.format)
         })();
         match init {
             Ok(pipelines) => Ok(Self {
                 capacity,
+                live_parts,
                 instances,
                 sun,
                 pool,
@@ -313,13 +340,21 @@ impl CrowdDraw {
             frame.buffers().len() == self.models.len(),
             "different crowd model table"
         );
+        ensure!(
+            frame.posed_parts() <= self.live_parts,
+            "different crowd pose budget"
+        );
         let bytes = size_of::<DrawUnit>();
         let mut first = self.capacity * parity;
         let dst = self
             .instances
             .mapped_slice_mut()
             .context("crowd buffer is not mapped")?;
-        for (model, [near, far]) in self.models.iter_mut().zip(frame.buffers()) {
+        for (model, (stride, [near, far])) in self.models.iter_mut().zip(frame.buffers()) {
+            ensure!(
+                stride == 0 || stride == model.parts as usize,
+                "crowd pose does not match the installed skeleton"
+            );
             model.ranges[parity] = Range {
                 first: first as u32,
                 detail: (near.len() / bytes) as u32,
@@ -331,6 +366,9 @@ impl CrowdDraw {
                 first += data.len() / bytes;
             }
         }
+        let poses = frame.pose_bytes();
+        let at = 2 * self.capacity * bytes + parity * self.live_parts * size_of::<PartTransform>();
+        dst[at..at + poses.len()].copy_from_slice(poses);
         self.visible[parity] = true;
         self.sight[parity] = frame.sight;
         Ok(())
@@ -362,7 +400,9 @@ impl CrowdDraw {
                 if detail + distant == 0 {
                     continue;
                 }
-                let shape = m.params(first);
+                // Graphics uses gl_InstanceIndex for units. The compute
+                // pass instead needs the first instance of each dispatch.
+                let shape = m.params((parity * self.live_parts) as u32);
                 d.cmd_push_constants(cb, layout, STAGES, 16, bytemuck::bytes_of(&shape));
                 d.cmd_bind_descriptor_sets(
                     cb,

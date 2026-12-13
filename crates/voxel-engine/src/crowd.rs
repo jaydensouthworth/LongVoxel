@@ -1,6 +1,7 @@
 //! Instanced voxel characters. The asset owns one surface mesh, a sampled
 //! joint palette and a set of directional depth images derived from the
-//! same mesh. Moving a character only changes one instance record.
+//! same mesh. A shared animation costs only one instance record per
+//! character. Nearby actors can additionally stream individual poses.
 mod atlas;
 mod surface;
 use crate::types::Camera;
@@ -14,6 +15,56 @@ use glam::{DVec3, Quat, Vec2, Vec3, Vec3A};
 pub struct Pose {
     pub rotation: Quat,
     pub translation: Vec3,
+}
+
+/// Transform of one visible piece, relative to the character. Column
+/// lengths scale the original voxel grid along its local axes. The last
+/// component of each column holds one component of the translation.
+/// Unassigned pieces are hidden, which allows optional layers and props.
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+#[repr(C)]
+pub struct PartTransform {
+    columns: [[f32; 4]; 3],
+}
+
+impl PartTransform {
+    /// Scale the authored part about its low corner *before* rotating it.
+    /// A uniform zero scale hides a piece. Reflections would reverse winding.
+    #[inline]
+    pub fn scaled(pose: Pose, scale: Vec3) -> Self {
+        debug_assert!(pose.translation.is_finite() && pose.rotation.is_normalized());
+        debug_assert!(scale.is_finite() && (scale.min_element() > 0. || scale == Vec3::ZERO));
+        let r = glam::Mat3::from_quat(pose.rotation);
+        Self {
+            columns: [
+                (r.x_axis * scale.x).extend(pose.translation.x).to_array(),
+                (r.y_axis * scale.y).extend(pose.translation.y).to_array(),
+                (r.z_axis * scale.z).extend(pose.translation.z).to_array(),
+            ],
+        }
+    }
+}
+
+impl From<Pose> for PartTransform {
+    #[inline]
+    fn from(pose: Pose) -> Self {
+        Self::scaled(pose, Vec3::ONE)
+    }
+}
+
+// The sign bit of the normalised phase is free. For a live pose the
+// lower 24 bits address a part in the current frame, leaving seven
+// phase bits for the directional shadow. Static batches keep full f32
+// interpolation and the same 32 byte instance record as before.
+const LIVE: u32 = 1 << 31;
+const PART_LIMIT: usize = 1 << 24;
+
+pub(crate) fn live_capacity(models: &[Model]) -> Result<usize> {
+    let sum = models
+        .iter()
+        .fold(0usize, |n, m| n.saturating_add(m.live_parts));
+    ensure!(sum <= PART_LIMIT, "crowd pose address space exhausted");
+    Ok(sum)
 }
 
 /// Per-part transforms in sample-major order. The last sample precedes
@@ -53,6 +104,8 @@ pub struct Model {
     joints: Vec<Joint>,
     atlas: Vec<u32>,
     phases: usize,
+    live_parts: usize,
+    pose_margin: f32,
     center_y: f32,
     radius: f32,
     width: f32,
@@ -157,6 +210,8 @@ impl Model {
             radius,
             height,
             width: 2. * radius_xz_sq.sqrt(),
+            live_parts: 0,
+            pose_margin: 0.,
             atlas: Vec::new(),
         };
         model.atlas = atlas::bake(&model)?;
@@ -181,6 +236,25 @@ impl Model {
                 .map(|q| u32::from_le_bytes(q.try_into().unwrap())),
         );
         Ok(index)
+    }
+
+    /// Contribute space for this many individual poses per frame to
+    /// the model table's shared pool. Call before installing the models.
+    /// Budget 48 bytes per part per frame, with two frames in flight.
+    /// Other models may use spare space. Positions should stay within
+    /// the baked bounds expanded by `margin_m` for frustum culling.
+    pub fn reserve_poses(&mut self, count: usize, margin_m: f32) -> Result<()> {
+        ensure!(
+            margin_m.is_finite() && margin_m >= 0.,
+            "invalid pose margin"
+        );
+        ensure!(
+            count <= PART_LIMIT / self.part_count(),
+            "crowd pose capacity overflow"
+        );
+        self.live_parts = self.part_count() * count;
+        self.pose_margin = margin_m;
+        Ok(())
     }
 
     fn palettes(&self) -> u16 {
@@ -247,7 +321,7 @@ pub struct Instance {
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct DrawUnit {
     position: [f32; 3],
-    phase: f32,
+    motion: u32,
     facing: [f32; 2],
     style: u32,
     gradient: u32,
@@ -271,6 +345,7 @@ impl Counts {
 
 #[derive(Default)]
 struct Batch {
+    posed_stride: usize,
     geometry: Vec<DrawUnit>,
     distant: Vec<DrawUnit>,
 }
@@ -280,18 +355,31 @@ struct Batch {
 #[derive(Default)]
 pub struct Frame {
     batches: Vec<Batch>,
+    poses: Vec<PartTransform>,
     culled: usize,
     // Bytes 44..64 of CrowdPass. Height, eye-relative actor anchor and radius.
     pub(crate) sight: [f32; 5],
 }
 
 impl Frame {
-    pub(crate) fn buffers(&self) -> impl ExactSizeIterator<Item = [&[u8]; 2]> {
+    /// Number of individual part transforms used this frame.
+    pub fn posed_parts(&self) -> usize {
+        self.poses.len()
+    }
+
+    pub(crate) fn pose_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.poses)
+    }
+
+    pub(crate) fn buffers(&self) -> impl ExactSizeIterator<Item = (usize, [&[u8]; 2])> {
         self.batches.iter().map(|batch| {
-            [
-                bytemuck::cast_slice(&batch.geometry),
-                bytemuck::cast_slice(&batch.distant),
-            ]
+            (
+                batch.posed_stride,
+                [
+                    bytemuck::cast_slice(&batch.geometry),
+                    bytemuck::cast_slice(&batch.distant),
+                ],
+            )
         })
     }
 
@@ -306,8 +394,10 @@ impl Frame {
     pub fn clear(&mut self) {
         for b in &mut self.batches {
             b.geometry.clear();
+            b.posed_stride = 0;
             b.distant.clear();
         }
+        self.poses.clear();
         self.culled = 0;
         self.sight = [0.; 5];
     }
@@ -336,6 +426,7 @@ impl Frame {
         let x = y * w as f32 / h as f32;
         Ok(Collector {
             frame: self,
+            live_parts: live_capacity(models)?,
             models,
             eye: camera.pos,
             right: basis.x_axis.into(),
@@ -351,6 +442,7 @@ impl Frame {
 /// Built once per view. Call push for each simulation instance.
 pub struct Collector<'a> {
     frame: &'a mut Frame,
+    live_parts: usize,
     models: &'a [Model],
     eye: DVec3,
     right: Vec3A,
@@ -399,6 +491,42 @@ impl Collector<'_> {
         gradient: Vec2,
         palette: u16,
     ) {
+        self.submit(
+            model,
+            unit,
+            gradient,
+            palette,
+            None::<fn(&mut [PartTransform])>,
+        );
+    }
+
+    /// Pose one character after culling and detail selection. The callback
+    /// receives one entry per part in bake order. Leave a piece at its
+    /// default value to hide it. Supply the nearest matching cycle in
+    /// `unit.phase` for distant views, ground shadows and overflow.
+    ///
+    /// Returns true if the callback ran. See [Model::reserve_poses].
+    #[inline]
+    pub fn push_posed(
+        &mut self,
+        model: usize,
+        unit: Instance,
+        gradient: Vec2,
+        palette: u16,
+        pose: impl FnOnce(&mut [PartTransform]),
+    ) -> bool {
+        self.submit(model, unit, gradient, palette, Some(pose))
+    }
+
+    #[inline]
+    fn submit(
+        &mut self,
+        model: usize,
+        unit: Instance,
+        gradient: Vec2,
+        palette: u16,
+        pose: Option<impl FnOnce(&mut [PartTransform])>,
+    ) -> bool {
         let m = &self.models[model];
         assert!(
             palette == 0 || palette <= m.palettes(),
@@ -408,13 +536,35 @@ impl Collector<'_> {
         let center = delta + Vec3A::Y * m.center_y;
         let z = self.forward.dot(center);
         let screen = Vec2::new(self.right.dot(center), self.up.dot(center)).abs();
-        let limit = self.tan * z + self.margin * m.radius;
-        if z < -m.radius || screen.cmpgt(limit).any() {
+        let radius = if pose.is_some() {
+            m.radius + m.pose_margin
+        } else {
+            m.radius
+        };
+        let limit = self.tan * z + self.margin * radius;
+        if z < -radius || screen.cmpgt(limit).any() {
             self.frame.culled += 1;
-            return;
+            return false;
         }
+        let phase = if unit.phase.is_sign_negative() {
+            unit.phase.rem_euclid(1.).abs()
+        } else {
+            unit.phase
+        };
+        let mut motion = phase.to_bits();
         let batch = &mut self.frame.batches[model];
         let instances = if z < m.height.max(m.width) * self.detail + m.radius {
+            if let Some(write) = pose {
+                let start = self.frame.poses.len();
+                let end = start + m.part_count();
+                if end <= self.live_parts {
+                    batch.posed_stride = m.part_count();
+                    self.frame.poses.resize(end, PartTransform::default());
+                    write(&mut self.frame.poses[start..end]);
+                    let sample = (phase * 128.).round() as u32 & 127;
+                    motion = LIVE | (sample << 24) | start as u32;
+                }
+            }
             &mut batch.geometry
         } else {
             &mut batch.distant
@@ -422,7 +572,7 @@ impl Collector<'_> {
         let [src, dst] = unit.uniform;
         instances.push(DrawUnit {
             position: delta.into(),
-            phase: unit.phase,
+            motion,
             facing: unit.facing.to_array(),
             style: u32::from(src)
                 | u32::from(dst) << 8
@@ -430,6 +580,7 @@ impl Collector<'_> {
                 | (u32::from(palette) << 17),
             gradient: pack_gradient(gradient),
         });
+        motion & LIVE != 0
     }
 }
 
@@ -442,6 +593,66 @@ fn pack_gradient(v: Vec2) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pose_budget_only_spent_on_visible_geometry() -> Result<()> {
+        assert_eq!(std::mem::size_of::<DrawUnit>(), 32);
+        assert_eq!(std::mem::size_of::<PartTransform>(), 48);
+        let p = Pose {
+            translation: Vec3::new(0., 0.3, 0.1),
+            rotation: Quat::IDENTITY,
+        };
+        let mut model = Model::bake(&[([1; 3], &[2])], &[p; SAMPLES])?;
+        assert!(model.reserve_poses(usize::MAX, 0.).is_err());
+        assert!(model.reserve_poses(2, f32::NAN).is_err());
+        model.reserve_poses(2, 0.35)?;
+        let models = [model];
+        let mut frame = Frame::default();
+        let camera = Camera {
+            pos: DVec3::new(-1e6, 0.3, 1e6),
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 1.,
+        };
+        let make = |d| Instance {
+            at: camera.pos + DVec3::X * d - DVec3::Y * 0.3,
+            facing: Vec2::X,
+            phase: 0.625,
+            uniform: [0; 2],
+            selected: false,
+        };
+        for _ in 0..2 {
+            let mut out = frame.begin(&models, camera, [1920, 1080])?;
+            for d in [-1., 101.] {
+                assert!(!out.push_posed(0, make(d), Vec2::ZERO, 0, |_| panic!()));
+            }
+            for d in [1., 1.25] {
+                assert!(out.push_posed(0, make(d), Vec2::ZERO, 0, |pieces| {
+                    assert_eq!(pieces.len(), 1);
+                    assert_eq!(pieces[0].columns, [[0.; 4]; 3]);
+                    pieces[0] = PartTransform::scaled(p, Vec3::new(2., 3., d as f32));
+                }));
+            }
+            assert!(!out.push_posed(0, make(0.93), Vec2::ZERO, 0, |_| panic!()));
+            out.push(0, make(1.));
+            assert_eq!(frame.posed_parts(), 2);
+            assert_eq!(frame.poses[1].columns[2], [0., 0., 1.25, 0.1]);
+            let visible = &frame.batches[0].geometry;
+            assert_eq!(
+                frame.counts(),
+                Counts {
+                    geometry: 4,
+                    distant: 1,
+                    culled: 1
+                }
+            );
+            assert_eq!(visible[0].motion, LIVE | (80 << 24));
+            assert_eq!(visible[1].motion, visible[0].motion | 1);
+            assert_eq!(visible[2].motion, 0.625f32.to_bits());
+            assert_eq!(visible[2].motion, visible[3].motion);
+        }
+        Ok(())
+    }
 
     #[test]
     fn sight_is_camera_relative_and_only_applies_to_one_frame() -> Result<()> {

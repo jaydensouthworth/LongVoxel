@@ -290,3 +290,101 @@ fn overview_changes_every_company_and_restores_the_ground() -> Result<()> {
     assert!(covered * 100 >= feet.len() * 99);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn live_pose_offsets_and_scales_are_independent_on_both_frames() -> Result<()> {
+    use voxel_engine::crowd::{PartTransform, Pose, SAMPLES};
+    let mut gpu = Gpu::new(false)?;
+    let root = DVec3::new(-2000000., 8., 2000000.);
+    let eye = root + DVec3::new(3.75, 1., 0.);
+    let scene = scene(eye)?;
+    let camera = Camera {
+        pos: eye,
+        yaw: std::f32::consts::PI,
+        pitch: 0.,
+        fov_y: 38f32.to_radians(),
+    };
+    let cell = scene.material("shell").unwrap();
+    let mut model = Model::bake(
+        &[([6, 8, 4], &[cell; 192])],
+        &[Pose {
+            translation: Vec3::new(-0.1875, 0.96, -0.125),
+            rotation: glam::Quat::IDENTITY,
+        }; SAMPLES],
+    )?;
+    model.reserve_poses(2, 0.6)?;
+    let models = [model];
+    let mut r = HeadlessRenderer::new(&mut gpu, SMALL[0], SMALL[1])?;
+    let terrain = world(&scene, &mut gpu, &mut r)?;
+    r.set_crowd(&mut gpu, &models, 3)?;
+    let blank = draw(&mut r, &gpu, camera, None, "live-empty")?;
+    let mut f = Frame::default();
+    let mut areas = Vec::new();
+    for step in 0..6 {
+        let mut out = f.begin(&models, camera, SMALL)?;
+        for side in [-1, 0, 1] {
+            let instance = Instance {
+                at: root + DVec3::Z * f64::from(side),
+                facing: Vec2::X,
+                phase: 0.25,
+                uniform: [0; 2],
+                selected: false,
+            };
+            if side == 0 {
+                out.push(0, instance);
+            } else {
+                let tall = (step % 2 == 0) == (side < 0);
+                out.push_posed(0, instance, Vec2::ZERO, 0, |parts| {
+                    parts[0] = PartTransform::scaled(
+                        Pose {
+                            translation: Vec3::new(-0.1875, 1., -0.125),
+                            rotation: glam::Quat::IDENTITY,
+                        },
+                        Vec3::new(1., if tall { 1.64 } else { 0.3 }, 1.),
+                    );
+                });
+            }
+        }
+        r.set_crowd_frame(&f)?;
+        r.render(&gpu, &setup(camera))?;
+        let pixels = r.read_pixels(&gpu)?;
+        // Above the horizon. A floor shadow cannot affect this count.
+        let mut columns = [0usize; 3];
+        for (i, differs) in mask(&blank, &pixels)
+            .into_iter()
+            .take((SMALL[0] * SMALL[1] / 2) as usize)
+            .enumerate()
+        {
+            if differs {
+                let x = i % SMALL[0] as usize;
+                columns[usize::from(x > 242) + usize::from(x > 398)] += 1;
+            }
+        }
+        areas.push(columns);
+    }
+    r.destroy(&mut gpu);
+    terrain.destroy(&mut gpu);
+    for a in &areas {
+        // The outer boxes expose a side as well as their fronts. The
+        // projected area ratio follows their heights (1.64 / 0.30).
+        let (low, high) = (a[0].min(a[2]), a[0].max(a[2]));
+        assert!((2500..3700).contains(&a[1]), "{areas:?}");
+        assert!(
+            (1000..1550).contains(&low) && (6400..8150).contains(&high),
+            "{areas:?}"
+        );
+        assert!(
+            (5.0..6.0).contains(&(high as f32 / low as f32)),
+            "{areas:?}"
+        );
+    }
+    for pair in areas.windows(2) {
+        assert_ne!(
+            pair[0][0] > pair[0][2],
+            pair[1][0] > pair[1][2],
+            "{areas:?}"
+        );
+    }
+    Ok(())
+}

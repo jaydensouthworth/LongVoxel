@@ -16,6 +16,7 @@ layout(location=4) out float occlusion;
 layout(location=5) flat out float coverage;
 layout(location=6) out float visibility;
 layout(std430, set=1,binding=3) readonly buffer Lighting {uint sunlight[];};
+layout(std430, set=1,binding=4) readonly buffer LivePoses {mat3x4 live[];};
 
 float layer(uint bits, vec2 at) {
     vec4 v = vec4((uvec4(bits) >> uvec4(0,1,2,3)) & 1u);
@@ -57,18 +58,29 @@ float sightCoverage(vec3 root) {
 
 void main() {
     Unit u = units[gl_InstanceIndex];
-    float t = fract(u.phase)*64.;
-    uint a = uint(t), b = (a+1u)&63u;
     uint part = face>>16u;
-    PartPose p = poses[a*cp.parts + part];
-    PartPose q = poses[b*cp.parts + part];
-    vec4 end = dot(p.rotation,q.rotation) < 0. ? -q.rotation : q.rotation;
-    vec4 rotation = normalize(mix(p.rotation,end,fract(t)));
-    vec3 offset = mix(p.translation.xyz,q.translation.xyz,fract(t));
-    vec3 n = vec3(0);
+    vec3 n = vec3(0), at;
     n[(face>>9u)&3u] = (face&256u) != 0u ? 1. : -1.;
-    normal = worldTurn(rotate(rotation,n), u.heading);
-    relative = u.position + worldTurn(rotate(rotation,position) + offset, u.heading);
+    if ((u.motion & 0x80000000u) != 0u) {
+        mat3x4 pose = live[cp.first + (u.motion & 0xffffffu) + part];
+        mat3 axes = mat3(pose);
+        at = axes * position + vec3(pose[0].w, pose[1].w, pose[2].w);
+        // Faces are axis-aligned in part space. Each normal follows
+        // exactly one column, even with independent limb lengths.
+        n = axes * n;
+        n *= inversesqrt(max(dot(n,n), 1e-15));
+    } else {
+        float t = fract(uintBitsToFloat(u.motion))*64.;
+        uint a = uint(t), b = (a+1u)&63u;
+        PartPose p = poses[a*cp.parts + part];
+        PartPose q = poses[b*cp.parts + part];
+        vec4 end = dot(p.rotation,q.rotation) < 0. ? -q.rotation : q.rotation;
+        vec4 rotation = normalize(mix(p.rotation,end,fract(t)));
+        at = rotate(rotation,position) + mix(p.translation.xyz,q.translation.xyz,fract(t));
+        n = rotate(rotation,n);
+    }
+    normal = worldTurn(n, u.heading);
+    relative = u.position + worldTurn(at, u.heading);
     // Ease out as details become smaller than a pixel. The distant
     // depth image stores the average silhouette without corner terms.
     float projected = max(cp.extent.x,cp.extent.y)*cp.target.y/pc.params.x;

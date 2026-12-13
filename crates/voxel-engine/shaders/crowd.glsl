@@ -1,12 +1,13 @@
 // Shared with src/crowd.rs and src/crowd/atlas.rs. The model and all
-// animation samples are resident. Only the instance array is streamed.
+// default animation samples are resident. An optional stream overrides
+// individual poses within the geometric detail range.
 layout(push_constant) uniform CrowdPass {
     vec2 target;
     vec2 origin;
     float centerY;
     float radius;
     uint parts;
-    uint first;
+    uint first; // first unit for compute, first live part for drawing
     vec2 extent; // horizontal radius and vertical half extent
     uint phases;
     float sightHeight;
@@ -15,7 +16,7 @@ layout(push_constant) uniform CrowdPass {
 
 struct Unit {
     vec3 position;
-    float phase;
+    uint motion; // float phase, or 1 | fallback phase (7) | pose offset (24)
     vec2 heading;
     uint style;
     uint gradient;
@@ -43,7 +44,9 @@ uint viewOf(Unit u, vec3 toward, vec3 right) {
     float s = dot(u.heading, right.xz);
     uint yaw = uint(int(round(atan(s,c) * (16.0 / 6.28318530718)))) & 15u;
     uint elev = uint(round(asin(clamp(toward.y, -1., 1.)) * (8.0 / 3.14159265359) + 4.0));
-    uint phase = uint(round(fract(u.phase) * float(cp.phases))) & (cp.phases - 1u);
+    float t = (u.motion & 0x80000000u) != 0u
+            ? float((u.motion >> 24u) & 127u) / 128. : fract(uintBitsToFloat(u.motion));
+    uint phase = uint(round(t * float(cp.phases))) & (cp.phases - 1u);
     return ((phase * 9u + elev) * 16u + yaw) * 1028u;
 }
 

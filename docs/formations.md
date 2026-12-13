@@ -197,6 +197,32 @@ interpolated over the character. Ground shadows are projected silhouettes.
 These units do not populate the world tree, reflection queries, rigid-body
 simulation, or per-character audio marker stream.
 
+### Posing a nearby actor
+
+A game that owns its crowd models can call `model.reserve_poses(48, 0.35)?`
+before installing the table. This adds room for 48 instances of that
+skeleton per frame to a pool shared by the whole table. The second number
+allows 35 centimetres of extra reach when culling that model. Each live
+part uses 48 bytes in each of two frames. A baked instance still uses
+32 bytes per frame, including in a mixed crowd.
+
+```rust
+let applied = collector.push_posed(rig, actor, gradient, palette, |parts| {
+    for (part, pose) in parts.iter_mut().zip(solve_pose()) {
+        *part = PartTransform::from(pose);
+    }
+});
+```
+
+Supply a `voxel_engine::crowd::Pose` for each visible part in bake order.
+The translation locates its low corner in character space, in metres.
+`PartTransform::scaled` can stretch the local axes before rotation.
+Untouched parts are hidden. Use the callback for visual work only.
+It is skipped outside the frustum, at atlas distances and if the pool
+fills. The returned boolean says whether it ran. Keep the actor's phase
+close to its motion for fallback poses and projected ground shadows.
+Inspect `Frame::posed_parts()` to size the pool.
+
 ## Ground and cover
 
 `voxel --view --scene switchback` uses the same rigs in the Alpine
