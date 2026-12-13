@@ -653,6 +653,8 @@ pub(crate) fn register(reg: &mut Registry) {
 
 /// The renderer consumes a dense array in authored order. Stable IDs preserve
 /// each light's identity when a structural edit moves the surrounding rows.
+/// The first ids.len() values belong to those entities. A live scene may
+/// append generated lights after them.
 #[derive(Default)]
 pub(crate) struct Lamps {
     pub ids: Vec<voxel_ecs::id::Id>,

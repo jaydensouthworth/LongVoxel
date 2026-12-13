@@ -956,6 +956,38 @@ fn the_yards_effects_are_its_rows() {
     assert_eq!(scene.bounds("lantern"), Some(Bounds { lo: [503., 23.1, 495.], hi: [527., 47.1, 519.] }));
 }
 
+#[test]
+fn generated_lights_survive_authoring_and_stay_out_of_the_file() -> Result<()> {
+    let scratch = Scratch::new("lamp-window");
+    let mut scene = yard_in(&scratch);
+    let (base, lamps) = scene.local_lights();
+    let authored = lamps[0];
+    let mut extra = authored;
+    extra.position[0] += 100.;
+    scene.set_generated_lights(&[extra])?;
+    scene.set_generated_lights(&[extra])?;
+    assert_eq!(scene.local_lights(), (base + 1, &[authored, extra][..]));
+    assert!(scene.save()?.is_empty());
+
+    let mut broken = extra;
+    broken.radius_m = f32::NAN;
+    assert!(scene.set_generated_lights(&[extra, broken]).is_err());
+    assert_eq!(scene.local_lights(), (base + 1, &[authored, extra][..]));
+    let toggle = scene.apply(Change::SetOff { target: entity("lantern"), off: true })?;
+    assert_eq!(scene.local_lights().1, &[extra]);
+    scene.apply(toggle)?;
+    assert_eq!(scene.local_lights().1, &[authored, extra]);
+    let lamp = scene.id("lantern").unwrap();
+    let mut light = scene.typed::<Light>(lamp).unwrap().clone();
+    light.intensity = 32.;
+    scene.set(lamp, &light)?;
+    assert_eq!(scene.local_lights().1[0].intensity, 32.);
+    assert_eq!(scene.local_lights().1[1], extra);
+    scene.set_generated_lights(&[])?;
+    assert_eq!(scene.local_lights().1.len(), 1);
+    Ok(())
+}
+
 /// Effects and environment are made again when rows they are made of
 /// change, and counted when they are; a change to anything else leaves
 /// both as they were. What each change costs whoever runs the scene is

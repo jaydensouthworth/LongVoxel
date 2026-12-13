@@ -770,7 +770,10 @@ impl Scene {
         Ok(())
     }
 
-    fn replace_lamps(&mut self, lamps: crate::effects::Lamps) {
+    fn replace_lamps(&mut self, mut lamps: crate::effects::Lamps) {
+        // Keep the generated tail across a recompose. Authored splices
+        // likewise operate only on positions before this tail.
+        lamps.values.extend_from_slice(&self.lamps.values[self.lamps.ids.len()..]);
         if self.lamps.values != lamps.values {
             self.lamp_version = self.lamp_version.wrapping_add(1);
         }
@@ -1260,6 +1263,21 @@ impl Scene {
 
     pub(crate) fn set_audio(&mut self, sources: Vec<voxel_audio::Source>) {
         if self.audio.as_ref() != sources { self.audio = sources.into(); }
+    }
+
+    /// Replace this scene's extra runtime lights, e.g. a window of
+    /// procedural buildings, without authoring entities or dirtying files.
+    /// These follow authored lights in [`Self::local_lights`]. An empty
+    /// slice removes the whole batch. Invalid input preserves both the
+    /// existing batch and its revision. Loading a new scene starts empty.
+    pub fn set_generated_lights(&mut self, lights: &[voxel_engine::local_light::PointLight]) -> Result<()> {
+        let start = self.lamps.ids.len();
+        if &self.lamps.values[start..] == lights { return Ok(()); }
+        for light in lights { light.validate()?; }
+        self.lamps.values.truncate(start);
+        self.lamps.values.extend_from_slice(lights);
+        self.lamp_version = self.lamp_version.wrapping_add(1);
+        Ok(())
     }
 
     /// Enabled local lights in absolute world metres, and a revision that
