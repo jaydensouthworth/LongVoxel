@@ -16,14 +16,14 @@ shared uint visibleSky[32];
 // Fixed world-space sky quadrature. A sub-32-pixel silhouette covers
 // fewer than four pixels per vertical sun layer. Its view shader already
 // tests the sun at both ends, so only the overhead probes are needed.
-uint openSky(vec3 center, uint id, uint levels) {
+uint openSky(vec3 center, uint id, uint levels, float height) {
     float n = float(id % levels);
     float angle = n * 2.39996323;
     float y = sqrt((n+0.5)/float(levels));
     float radius = sqrt(max(0.,1.-y*y));
     vec3 dir = vec3(radius*cos(angle),y,radius*sin(angle));
     vec3 point = pc.pos.xyz + center;
-    point.y += (id<levels ? -0.7 : 0.7)*cp.extent.y;
+    point.y += (id<levels ? -0.7 : 0.7)*height;
     return uint(traceOcc(0u,pc.misc.y,point/VOXEL_M,dir,0.15,0.25,288.,1.,false)>0.5);
 }
 
@@ -33,8 +33,8 @@ void distantSky(uint id) {
     uint ray = id & 7u;
     uint sampleMask = 0u;
     if (offset < cp.phases) {
-        vec3 center = units[index].position + vec3(0.,cp.centerY,0.);
-        sampleMask = (openSky(center,ray,4u)*15u) << (ray*4u);
+        vec3 center = units[index].position + vec3(0.,cp.centerY*units[index].scale,0.);
+        sampleMask = (openSky(center,ray,4u,cp.extent.y*units[index].scale)*15u) << (ray*4u);
     }
     visibleSky[id] = sampleMask;
     barrier();
@@ -51,13 +51,13 @@ void main() {
         return;
     }
     uint index = cp.first + gl_WorkGroupID.x;
-    vec3 center = units[index].position + vec3(0.,cp.centerY,0.);
+    vec3 center = units[index].position + vec3(0.,cp.centerY*units[index].scale,0.);
     uint id = gl_LocalInvocationIndex;
     // A pair of upward hemispheres bounds the skylight on a moving
     // model under a lintel. The samples stay fixed in world directions
     // as the actor or camera turns and need no per-frame history.
     if (hasPaint()) {
-        visibleSky[id] = openSky(center,id,16u)<<id;
+        visibleSky[id] = openSky(center,id,16u,cp.extent.y*units[index].scale)<<id;
         barrier();
         if (id==0u) {
             uint mask = 0;
@@ -65,10 +65,10 @@ void main() {
             sunlight[sunlight.length()/2 + index] = mask;
         }
     }
-    if (pc.sun.y<=0. || vertexSun(center,cp.extent)) return;
+    if (pc.sun.y<=0. || vertexSun(center,cp.extent*units[index].scale)) return;
 
     vec3 uvw = vec3(id&1u, float(id>>2u)/7., (id>>1u)&1u);
-    float v = sunVisibility(center + (uvw*2.-1.)*sunExtent(cp.extent));
+    float v = sunVisibility(center + (uvw*2.-1.)*sunExtent(cp.extent*units[index].scale));
     lit[id] = uint(v)<<id;
     barrier();
     if (id==0u) {

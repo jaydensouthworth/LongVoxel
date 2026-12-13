@@ -133,8 +133,10 @@ void main() {
         at = rotate(rotation,position) + mix(p.translation.xyz,q.translation.xyz,fract(t));
         n = rotate(rotation,n);
     }
-    normal = worldTurn(n, u.heading);
-    relative = u.position + worldTurn(at, u.heading);
+    vec2 heading = unpackSnorm2x16(u.direction);
+    shape *= u.scale;
+    normal = worldTurn(n, heading);
+    relative = u.position + worldTurn(at, heading)*u.scale;
 #ifdef NEAR_CAST
     gl_Position = vec4(nearProject(relative,sunAxes()),1.);
 #else

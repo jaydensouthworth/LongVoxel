@@ -157,6 +157,26 @@ impl Collector<'_> {
         limit: usize,
         place: impl FnOnce(&mut Assembly<'_>),
     ) -> bool {
+        self.assemble_scaled(
+            silhouette, library, unit, gradient, palette, 1., limit, place,
+        )
+    }
+
+    /// As [`Self::assemble`], with a uniform size in all detail levels.
+    /// Submit attachments and cross sections in original model space.
+    /// The complete figure is scaled around the instance origin.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_scaled(
+        &mut self,
+        silhouette: usize,
+        library: usize,
+        unit: Instance,
+        gradient: Vec2,
+        palette: u16,
+        scale: f32,
+        limit: usize,
+        place: impl FnOnce(&mut Assembly<'_>),
+    ) -> bool {
         let m = &self.models[silhouette];
         let book = &self.models[library];
         assert!(!book.sections.is_empty(), "expected a component library");
@@ -164,11 +184,12 @@ impl Collector<'_> {
             book.painted == m.painted && palette <= book.palettes(),
             "incompatible component palette"
         );
-        let Some((draw, depth, radius)) = self.project(silhouette, unit, gradient, palette, true)
+        let Some((draw, depth, radius)) =
+            self.project(silhouette, unit, gradient, palette, true, scale)
         else {
             return false;
         };
-        if !self.detailed(m, depth) || limit > self.live_parts - self.frame.posed_parts() {
+        if !self.detailed(m, depth, scale) || limit > self.live_parts - self.frame.posed_parts() {
             self.queue(
                 silhouette,
                 draw,
@@ -181,7 +202,7 @@ impl Collector<'_> {
         let near = book
             .fine
             .as_ref()
-            .is_some_and(|l| depth - radius < l.error_m * 32. * self.detail);
+            .is_some_and(|l| depth - radius < l.error_m * 32. * self.detail * scale);
         let figures = &mut self.frame.batches[silhouette].assembled;
         let instance = figures.len() as u32;
         figures.push(draw);

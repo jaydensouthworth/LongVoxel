@@ -18,7 +18,7 @@ layout(location=5) flat out vec3 eye;
 
 void main() {
     Unit u = units[gl_InstanceIndex];
-    vec3 center = u.position + vec3(0,cp.centerY,0);
+    vec3 center = u.position + vec3(0,cp.centerY*u.scale,0);
 #ifdef CROWD_SHADOW
     vec3 toward = pc.sun.xyz;
     vec2 slope = unpackSnorm2x16(u.gradient);
@@ -27,8 +27,8 @@ void main() {
 #else
     vec3 toward = normalize(-center);
     style = u.style;
-    heading = u.heading;
-    eye = toward;
+    heading = unpackSnorm2x16(u.direction);
+    eye = toward*u.scale; // scales the depth relief as well
 #endif
     vec3 right = vec3(toward.z, 0., -toward.x);
     right = dot(right,right) < 1e-10 ? pc.right.xyz : normalize(right);
@@ -37,7 +37,7 @@ void main() {
     vec4 rect = viewRectangle(imageOffset);
     uv = vec2(gl_VertexIndex&1, gl_VertexIndex>>1);
     vec2 plane = rect.xy + rect.zw * (uv * 2. - 1.);
-    relative = center + right * plane.x + up * plane.y;
+    relative = center + (right * plane.x + up * plane.y)*u.scale;
 #ifdef CROWD_SHADOW
     // Project the posed silhouette down the sun direction. Test the
     // actual terrain receiver in the fragment shader.
@@ -51,8 +51,8 @@ void main() {
     // Test on the caster, not on the floor behind it.
     relative -= toward * (dot(normal,relative-u.position) / incidence);
 #else
-    sky = skyAt((relative.y-center.y) / cp.extent.y,uint(gl_InstanceIndex));
+    sky = skyAt((relative.y-center.y) / (cp.extent.y*u.scale),uint(gl_InstanceIndex));
 #endif
-    visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY,0));
+    visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY*u.scale,0));
     gl_Position = projectPoint(relative);
 }

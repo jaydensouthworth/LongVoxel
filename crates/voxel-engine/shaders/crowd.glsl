@@ -20,7 +20,8 @@ uint partCount() { return cp.parts & 0xffffu; }
 struct Unit {
     vec3 position;
     uint motion; // float phase, or 1 | fallback phase (7) | pose offset (24)
-    vec2 heading;
+    uint direction;
+    float scale;
     uint style;
     uint gradient;
 };
@@ -43,8 +44,8 @@ vec4 projectPoint(vec3 relative) {
 // Direction in the character's own coordinate system. Both orthographic
 // axes are reconstructed continuously, even when the view rounds to a pole.
 uint viewOf(Unit u, vec3 toward, vec3 right) {
-    float c = dot(u.heading, vec2(-right.z, right.x));
-    float s = dot(u.heading, right.xz);
+    float c = dot(unpackSnorm2x16(u.direction), vec2(-right.z, right.x));
+    float s = dot(unpackSnorm2x16(u.direction), right.xz);
     uint yaw = uint(int(round(atan(s,c) * (16.0 / 6.28318530718)))) & 15u;
     uint elev = uint(round(asin(clamp(toward.y, -1., 1.)) * (8.0 / 3.14159265359) + 4.0));
     float t = (u.motion & 0x80000000u) != 0u

@@ -438,7 +438,10 @@ pub struct Instance {
 pub(crate) struct DrawUnit {
     position: [f32; 3],
     motion: u32,
-    facing: [f32; 2],
+    // A unit direction needs two signed normalized coordinates.
+    // Leave a full float for size without widening the instance stream.
+    direction: u32,
+    scale: f32,
     style: u32,
     gradient: u32,
 }
@@ -683,6 +686,23 @@ impl Collector<'_> {
         );
     }
 
+    /// Uniformly scale a model about its ground anchor. Culling,
+    /// projected detail, surface lighting, and shadows follow its size.
+    pub fn push_scaled(
+        &mut self,
+        model: usize,
+        unit: Instance,
+        gradient: Vec2,
+        palette: u16,
+        scale: f32,
+    ) {
+        if let Some((draw, depth, radius)) =
+            self.project(model, unit, gradient, palette, false, scale)
+        {
+            self.queue(model, draw, depth, radius, None::<fn(&mut [PartTransform])>);
+        }
+    }
+
     /// Pose one character after culling and detail selection. The callback
     /// receives one entry per part in bake order. Leave a piece at its
     /// default value to hide it. Supply the nearest matching cycle in
@@ -711,7 +731,7 @@ impl Collector<'_> {
         pose: Option<impl FnOnce(&mut [PartTransform])>,
     ) -> bool {
         let Some((draw, depth, radius)) =
-            self.project(model, unit, gradient, palette, pose.is_some())
+            self.project(model, unit, gradient, palette, pose.is_some(), 1.)
         else {
             return false;
         };
@@ -726,7 +746,9 @@ impl Collector<'_> {
         gradient: Vec2,
         palette: u16,
         posed: bool,
+        scale: f32,
     ) -> Option<(DrawUnit, f32, f32)> {
+        assert!(scale.is_finite() && scale > 0., "invalid model scale");
         let m = &self.models[model];
         assert!(m.sections.is_empty(), "a library is not a standalone model");
         assert!(
@@ -734,11 +756,12 @@ impl Collector<'_> {
             "unknown crowd palette"
         );
         let delta = (unit.at - self.eye).as_vec3a();
-        let center = delta + Vec3A::Y * m.center_y;
+        let center = delta + Vec3A::Y * (m.center_y * scale);
         let z = self.forward.dot(center);
         let screen = Vec2::new(self.right.dot(center), self.up.dot(center)).abs();
-        let radius =
-            m.fine.as_ref().map_or(m.radius, |l| l.radius) + if posed { m.pose_margin } else { 0. };
+        let radius = (m.fine.as_ref().map_or(m.radius, |l| l.radius)
+            + if posed { m.pose_margin } else { 0. })
+            * scale;
         let limit = self.tan * z + self.margin * radius;
         if z < -radius || screen.cmpgt(limit).any() {
             self.frame.culled += 1;
@@ -753,19 +776,20 @@ impl Collector<'_> {
         let draw = DrawUnit {
             position: delta.into(),
             motion: phase.to_bits(),
-            facing: unit.facing.to_array(),
+            direction: pack_pair(unit.facing),
+            scale,
             style: u32::from(src)
                 | u32::from(dst) << 8
                 | (u32::from(unit.selected) << 16)
                 | (u32::from(palette) << 17),
-            gradient: pack_gradient(gradient),
+            gradient: pack_pair(gradient),
         };
         Some((draw, z, radius))
     }
 
     #[inline]
-    fn detailed(&self, m: &Model, z: f32) -> bool {
-        z < m.height.max(m.width) * self.detail + m.radius
+    fn detailed(&self, m: &Model, z: f32, scale: f32) -> bool {
+        z < (m.height.max(m.width) * self.detail + m.radius) * scale
     }
 
     #[inline]
@@ -779,7 +803,7 @@ impl Collector<'_> {
     ) -> bool {
         let m = &self.models[model];
         let phase = f32::from_bits(draw.motion);
-        let detailed = self.detailed(m, z);
+        let detailed = self.detailed(m, z, draw.scale);
         let batch = &mut self.frame.batches[model];
         let instances = if detailed {
             if let Some(write) = pose {
@@ -795,7 +819,7 @@ impl Collector<'_> {
             }
             if m.fine
                 .as_ref()
-                .is_some_and(|l| z - radius < l.error_m * 32. * self.detail)
+                .is_some_and(|l| z - radius < l.error_m * 32. * self.detail * draw.scale)
             {
                 &mut batch.refined
             } else {
@@ -811,8 +835,10 @@ impl Collector<'_> {
 }
 
 #[inline]
-fn pack_gradient(v: Vec2) -> u32 {
-    let packed = (v.clamp(Vec2::splat(-1.), Vec2::ONE) * 32767.).as_ivec2();
+fn pack_pair(v: Vec2) -> u32 {
+    let packed = (v.clamp(Vec2::splat(-1.), Vec2::ONE) * 32767.)
+        .round()
+        .as_ivec2();
     (packed.x as u32 & 0xffff) | ((packed.y as u32) << 16)
 }
 

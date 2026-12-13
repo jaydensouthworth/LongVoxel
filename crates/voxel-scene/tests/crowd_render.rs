@@ -559,6 +559,29 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
                 }
             }
             samples.push(rgb.map(|v| v / 9));
+            if name == "azure" {
+                // Half-scale must occupy roughly a quarter as many
+                // pixels in both the assembled and the atlas paths.
+                let live = f.begin(&models, camera, SMALL)?.assemble_scaled(
+                    0,
+                    1,
+                    actor,
+                    Vec2::ZERO,
+                    palette,
+                    0.5,
+                    1,
+                    |parts| parts.place(0, pose.into()),
+                );
+                assert_eq!(live, range == 4.);
+                let scaled = draw(&mut r, &gpu, camera, Some(&f), "small")?;
+                let measure = |image: &[u8]| image.chunks_exact(4).filter(|p| painted(p)).count();
+                let ratio = measure(&scaled) as f32 / area as f32;
+                assert!((0.14..0.39).contains(&ratio), "{range}m ratio {ratio}");
+                f.begin(&models, camera, SMALL)?
+                    .push_scaled(0, actor, Vec2::ZERO, palette, 0.5);
+                let baked = draw(&mut r, &gpu, camera, Some(&f), "small-baked")?;
+                assert_eq!(measure(&scaled), measure(&baked));
+            }
             if range == 4. && name == "red" {
                 // Even on the first lamp-only frame we need the fine
                 // surface and a valid descriptor for its contact map.
