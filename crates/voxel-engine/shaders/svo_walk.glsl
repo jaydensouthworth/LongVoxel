@@ -178,14 +178,18 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             // not depend on where it started
             vec3 te = (cV - rel) * inv;
             float tc = max(max(te.x, te.y), max(te.z, 0.0));
-            float F = tc * lodK; // footprint at this depth
+            // An averaged node may be mostly sand even when every
+            // top voxel is water. Only descend as far as needed to
+            // separate them. The parent's bit includes all its children,
+            // so neither decision has to wait for the next node load.
+            float F = (node.meta & META_INTERFACE) == 0u ? tc * lodK : 0.0;
 #ifdef SVO_WALK_CLEAR
             // A cell the ray is to go down into, with nothing in it ahead
             // of where the ray enters it, is as good as empty: it is
             // passed at this level, in this turn, and not gone into to be
             // left in the next. (Most of the nodes such a ray comes to
             // hold the surface it left, and nothing above it.)
-            bool into = !oct && !isLeaf && !isHomog && (cV > F || (node.meta & META_INTERFACE) != 0u);
+            bool into = !oct && !isLeaf && !isHomog && cV > F;
             uint below = 0u;
             Node under;
             if (into) {
@@ -202,7 +206,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
             }
             if (into) {
 #else
-            if (!oct && !isLeaf && !isHomog && (cV > F || (node.meta & META_INTERFACE) != 0u)) {
+            if (!oct && !isLeaf && !isHomog && cV > F) {
 #endif
                 // interior child still larger than the footprint: descend
 #ifdef TRACE_STATS
@@ -218,10 +222,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                 node = readNode(nodeIdx);
 #endif
                 e -= 2;
-                // An averaged node may be mostly sand even when
-                // every top voxel is water. Keep walking until the
-                // two materials are separable.
-                oct = cV * 0.5 <= F && (node.meta & META_INTERFACE) == 0u;
+                oct = cV * 0.5 <= F;
 #ifdef SVO_WALK_SWAY
                 if ((node.meta & (META_LEAF | META_SWAY)) == (META_LEAF | META_SWAY)
                     && !oct && tc < pc.wind2.x) {

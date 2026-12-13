@@ -644,7 +644,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             float cV = float(1 << ae);
             vec3 te = (cV - (vec3(omI - cI) + omF)) * inv;
             float tc = max(max(te.x, te.y), max(te.z, 0.0));
-            float F = tc * lodK; // footprint at this depth
+            float F = (node.meta & META_INTERFACE) == 0u ? tc * lodK : 0.0;
             int axis = 1;
             if (tc > 0.0) axis = te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2);
             // What the cell holds: one material, the average of a node
@@ -670,7 +670,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 Node ch = readNode(nIdx);
                 cm = ch.meta;
                 matId = mediumOf(ch);
-                if (cV > F || (ch.meta & (META_HOMOG | META_INTERFACE)) == META_INTERFACE) {
+                if (cV > F) {
                     // One block of transparent matter is crossed from here
                     // as the single cell it is (a lake is mostly such
                     // blocks, and a low ray runs a long way in them: one
@@ -685,7 +685,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                         nodeIdx = nIdx;
                         node = ch;
                         e -= 2;
-                        oct = cV * 0.5 <= F && (node.meta & META_INTERFACE) == 0u;
+                        oct = cV * 0.5 <= F;
                         continue;
                     }
                 }
