@@ -33,6 +33,65 @@ impl Step {
     }
 }
 
+/// A shared passing side for two opposing walkers. Each uses their
+/// own left or their own right. The answer is invariant to swap order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pass {
+    Left,
+    Right,
+}
+
+impl Pass {
+    /// Project the combined remaining clearance (left, right) and
+    /// separation onto the common lateral axis. Returns a side only
+    /// if it is the sole way to fit both radii in the two corridors.
+    /// A look-ahead controller can use this same choice before contact.
+    pub fn required(
+        forward: Vec2,
+        other_forward: Vec2,
+        to_other: Vec2,
+        room: Vec2,
+        radii: f32,
+    ) -> Option<Pass> {
+        if forward.dot(other_forward) >= -0.66 {
+            return None;
+        }
+        let axis = (forward - other_forward) * 0.5;
+        let gap = -axis.perp_dot(to_other);
+        let open = room * axis.length_squared();
+        let need = radii * axis.length();
+        match (open.x - gap >= need, open.y + gap >= need) {
+            (true, false) => Some(Pass::Left),
+            (false, true) => Some(Pass::Right),
+            _ => None,
+        }
+    }
+
+    // A near-bank request can cancel the slide every frame. While
+    // changing sides reserve the lateral step itself. Make only as
+    // much room lengthwise as necessary to cross without overlap.
+    fn apply(self, a: &mut Step, b: &mut Step, range: f32) {
+        let direction = match self {
+            Pass::Left => -1.,
+            Pass::Right => 1.,
+        };
+        let axis = (a.forward - b.forward).normalize();
+        let d = a.at - b.at;
+        let gap = axis.perp_dot(d) * direction;
+        let ahead = -axis.dot(d);
+        if gap < 0. && ahead >= 0. {
+            let back = (0.5 * (ahead - range - 0.005)).min(0.);
+            a.travel.x = back.clamp(a.low.x, a.high.x);
+            b.travel.x = back.clamp(b.low.x, b.high.x);
+        }
+        let request = (range + 0.005 - gap).clamp(0., 0.095);
+        for step in [a, b] {
+            step.travel.y =
+                (direction * request.max(direction * step.travel.y)).clamp(step.low.y, step.high.y);
+        }
+    }
+}
+
 /// Spatial hash and scratch storage. Reuse for subsequent steps. No memory
 /// is proportional to the area between two distant groups of people.
 #[derive(Default)]
@@ -119,55 +178,37 @@ impl Traffic {
                     let margin = (range - across.abs()).max(0.);
                     let right = a.high.y.max(0.) + b.high.y.max(0.);
                     let left = (-a.low.y).max(0.) + (-b.low.y).max(0.);
-                    let mut pass_left =
-                        across < -range * 0.26 || (across < 0.02 && right < 0.01 && left > 0.04);
-                    let mut retreat = false;
-                    if (i as usize) < space.len()
-                        && a.inverse_mass > 0.
-                        && b.inverse_mass > 0.
-                        && a.forward.dot(b.forward) < -0.66
-                        && a.forward.dot(d) < 0.
-                        && b.forward.dot(d) > 0.
-                    {
-                        // Two routes can be slightly offset. A positive gap on
-                        // the right does not imply enough room for both bodies.
-                        // Project the full available motion onto their common
-                        // lateral axis. Use current positions, not the proposed
-                        // steps, since the limits were measured before motion.
-                        let axis = (a.forward - b.forward) * 0.5;
-                        let gap = axis.perp_dot(a.at - b.at);
-                        let available =
-                            (space[i as usize] + space[j as usize]) * axis.length_squared();
-                        let need = range * axis.length();
-                        let clear_left = available.x - gap >= need;
-                        let clear_right = available.y + gap >= need;
-                        if clear_left != clear_right {
-                            pass_left = clear_left;
-                            retreat = if clear_left { gap > 0. } else { gap < 0. };
-                        }
-                    }
-                    // Reverse a little to give shoulders space to move past
-                    // the centre line, then let the contact solver take over.
-                    if retreat {
-                        a.travel.x = a.low.x;
-                        b.travel.x = b.low.x;
-                    }
-                    let slide = (if retreat {
-                        0.095
+                    let forced =
+                        if (i as usize) < space.len() && a.inverse_mass > 0. && b.inverse_mass > 0.
+                        {
+                            Pass::required(
+                                a.forward,
+                                b.forward,
+                                b.at - a.at,
+                                space[i as usize] + space[j as usize],
+                                range,
+                            )
+                        } else {
+                            None
+                        };
+                    if let Some(side) = forced {
+                        side.apply(a, b, range);
                     } else {
-                        (0.22 * margin).min(0.095)
-                    }) * if pass_left { -1. } else { 1. };
-                    if a.inverse_mass > 0.
-                        && a.forward.dot(d) < 0.
-                        && (b.inverse_mass == 0. || a.forward.dot(b.forward) < -0.36)
-                    {
-                        a.travel.y = (a.travel.y + slide).clamp(a.low.y, a.high.y);
-                    }
-                    if b.inverse_mass > 0.
-                        && b.forward.dot(d) > 0.
-                        && (a.inverse_mass == 0. || b.forward.dot(a.forward) < -0.36)
-                    {
-                        b.travel.y = (b.travel.y + slide).clamp(b.low.y, b.high.y);
+                        let pass_left = across < -range * 0.26
+                            || (across < 0.02 && right < 0.01 && left > 0.04);
+                        let slide = (0.22 * margin).min(0.095) * if pass_left { -1. } else { 1. };
+                        if a.inverse_mass > 0.
+                            && a.forward.dot(d) < 0.
+                            && (b.inverse_mass == 0. || a.forward.dot(b.forward) < -0.36)
+                        {
+                            a.travel.y = (a.travel.y + slide).clamp(a.low.y, a.high.y);
+                        }
+                        if b.inverse_mass > 0.
+                            && b.forward.dot(d) > 0.
+                            && (a.inverse_mass == 0. || b.forward.dot(a.forward) < -0.36)
+                        {
+                            b.travel.y = (b.travel.y + slide).clamp(b.low.y, b.high.y);
+                        }
                     }
                     d = a.world() - b.world();
                 }
@@ -326,6 +367,42 @@ mod tests {
                 }
                 assert!(pair.iter().all(|b| b.forward.x * b.at.x > 3.), "{pair:?}");
             }
+        }
+    }
+    #[test]
+    fn lateral_requests_do_not_cancel_a_required_pass() {
+        // Start on the right with a route planner trying to use that
+        // much closer bank. Only the left has room for two shoulders.
+        for reverse in [false, true] {
+            let mut pair = [walk(-0.51, 1.), walk(0.51, -1.)];
+            if reverse {
+                pair.reverse();
+            }
+            let mut solver = Traffic::default();
+            for p in &mut pair {
+                p.radius = 0.38;
+                p.at.y = p.forward.x * 0.27;
+            }
+            let mut closest = f32::MAX;
+            for _ in 0..62 {
+                let edges = pair.map(|p| {
+                    let y = p.at.y * p.forward.x;
+                    Vec2::new(y + 0.51, 0.27 - y)
+                });
+                for (p, free) in pair.iter_mut().zip(edges) {
+                    p.low.y = (-0.086f32).max(-free.x);
+                    p.high.y = 0.086f32.min(free.y);
+                    p.travel = Vec2::new(0.115, 0.086);
+                }
+                solver.resolve_with_clearance(&mut pair, 3, &edges);
+                for p in &mut pair {
+                    p.at = p.world();
+                    assert!((-0.511..=0.271).contains(&(p.at.y * p.forward.x)));
+                }
+                closest = closest.min(pair[0].at.distance(pair[1].at));
+            }
+            assert!(pair.iter().all(|p| p.forward.x * p.at.x > 2.), "{pair:?}");
+            assert!(closest > 0.74, "{closest}");
         }
     }
     #[test]
