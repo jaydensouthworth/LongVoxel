@@ -184,6 +184,7 @@ pub(super) struct CrowdDraw {
     models: Vec<Resident>,
     pipelines: Pipelines,
     visible: [bool; 2],
+    sight: [[f32; 5]; 2],
 }
 
 impl CrowdDraw {
@@ -269,6 +270,7 @@ impl CrowdDraw {
                 models,
                 pipelines,
                 visible: [false; 2],
+                sight: [[0.; 5]; 2],
             }),
             Err(error) => {
                 unsafe {
@@ -330,6 +332,7 @@ impl CrowdDraw {
             }
         }
         self.visible[parity] = true;
+        self.sight[parity] = frame.sight;
         Ok(())
     }
 
@@ -349,6 +352,7 @@ impl CrowdDraw {
         let lit = bodies.point_lights[parity];
         unsafe {
             d.cmd_push_constants(cb, layout, STAGES, 0, bytemuck::bytes_of(&pass));
+            d.cmd_push_constants(cb, layout, STAGES, 44, bytemuck::bytes_of(&self.sight[parity]));
             for m in &self.models {
                 let Range {
                     first,

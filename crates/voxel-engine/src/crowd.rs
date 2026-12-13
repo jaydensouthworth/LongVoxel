@@ -281,6 +281,8 @@ struct Batch {
 pub struct Frame {
     batches: Vec<Batch>,
     culled: usize,
+    // Bytes 44..64 of CrowdPass. Height, eye-relative actor anchor and radius.
+    pub(crate) sight: [f32; 5],
 }
 
 impl Frame {
@@ -307,6 +309,7 @@ impl Frame {
             b.distant.clear();
         }
         self.culled = 0;
+        self.sight = [0.; 5];
     }
 
     pub fn begin<'a>(
@@ -359,6 +362,21 @@ pub struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    /// Dither intervening close actors along the line of sight to keep one
+    /// subject in view. All pieces submitted at its exact world anchor
+    /// remain opaque. Aim `height_m` above that anchor, with the given
+    /// radius in the horizontal plane. Leaves shadows and distant images intact.
+    /// This optional setting lasts for one frame. Zero radius disables it.
+    pub fn keep_in_view(&mut self, anchor: DVec3, height_m: f32, radius_m: f32) {
+        let p = (anchor - self.eye).as_vec3();
+        self.frame.sight =
+            if p.is_finite() && height_m.is_finite() && radius_m.is_finite() && radius_m > 0. {
+                [height_m, p.x, p.y, p.z, radius_m]
+            } else {
+                [0.; 5]
+            };
+    }
+
     #[inline]
     pub fn push(&mut self, model: usize, unit: Instance) {
         self.push_on_slope(model, unit, Vec2::ZERO)
@@ -424,6 +442,29 @@ fn pack_gradient(v: Vec2) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sight_is_camera_relative_and_only_applies_to_one_frame() -> Result<()> {
+        let mut frame = Frame::default();
+        let camera = Camera {
+            pos: DVec3::new(2e6, 40., -3e6),
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 1.,
+        };
+        let at = camera.pos + DVec3::new(0.0625, -0.125, 3.3125);
+        frame
+            .begin(&[], camera, [1600, 900])?
+            .keep_in_view(at, 1.2, 0.75);
+        assert_eq!(frame.sight, [1.2, 0.0625, -0.125, 3.3125, 0.75]);
+        frame.begin(&[], camera, [1600, 900])?;
+        assert_eq!(frame.sight, [0.; 5]);
+        frame
+            .begin(&[], camera, [1600, 900])?
+            .keep_in_view(at, f32::NAN, 0.75);
+        assert_eq!(frame.sight, [0.; 5]);
+        Ok(())
+    }
 
     #[test]
     fn mixed_grids_share_metric_joints_and_distant_views() -> Result<()> {

@@ -9,6 +9,8 @@ layout(push_constant) uniform CrowdPass {
     uint first;
     vec2 extent; // horizontal radius and vertical half extent
     uint phases;
+    float sightHeight;
+    vec4 sight; // eye-relative actor anchor, radius in metres
 } cp;
 
 struct Unit {
