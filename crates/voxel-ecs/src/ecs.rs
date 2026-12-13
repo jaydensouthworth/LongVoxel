@@ -64,10 +64,23 @@ impl<T> Storage<T> {
         self.dense.is_empty()
     }
 
+    /// Current position in the packed column. Only valid until the next
+    /// structural change. Keep the entity itself across system boundaries.
     #[inline]
-    fn slot(&self, e: Entity) -> Option<usize> {
+    pub fn slot(&self, e: Entity) -> Option<usize> {
         let at = *self.sparse.get(e.index as usize)?;
         (at != NONE && self.owners[at as usize] == e).then_some(at as usize)
+    }
+
+    /// Exchange two packed rows without changing component ownership.
+    /// This lets a streaming system keep a frequently visited subset
+    /// contiguous, e.g. in the same order as a second component type.
+    /// As with slice::swap, both slots must be in bounds.
+    pub fn swap_slots(&mut self, a: usize, b: usize) {
+        self.dense.swap(a, b);
+        self.owners.swap(a, b);
+        self.sparse[self.owners[a].index as usize] = a as u32;
+        self.sparse[self.owners[b].index as usize] = b as u32;
     }
 
     pub fn contains(&self, e: Entity) -> bool {
@@ -535,6 +548,33 @@ mod tests {
         }
         assert_eq!(p.get(b), None);
         assert!(w.read::<Vel>().values().is_empty());
+    }
+
+    #[test]
+    fn a_streamed_subset_stays_packed_through_replacement() {
+        let mut w = World::new();
+        let parked = w.spawn((Pos(-1.),));
+        let mut last = None;
+        for i in 0..64 {
+            let visitor = w.spawn((Pos(i as f32), Vel(i as f32)));
+            {
+                let v = w.read::<Vel>();
+                let mut p = w.write::<Pos>();
+                let from = p.slot(visitor).unwrap();
+                let to = v.slot(visitor).unwrap();
+                p.swap_slots(from, to);
+                p.swap_slots(0, 0);
+                assert_eq!(&p.entities()[..v.len()], v.entities());
+                assert_eq!(p.get(visitor), Some(&Pos(i as f32)));
+                assert_eq!(p.get(parked), Some(&Pos(-1.)));
+                if let Some(gone) = last {
+                    assert_eq!(p.slot(gone), None);
+                }
+            }
+            assert!(w.despawn(visitor));
+            last = Some(visitor);
+        }
+        assert_eq!(w.read::<Pos>().slot(parked), Some(0));
     }
 
     #[test]
