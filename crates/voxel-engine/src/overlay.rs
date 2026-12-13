@@ -33,6 +33,13 @@ impl Overlay {
         self.quads.clear();
     }
 
+    /// Append a retained layer in painter's order, leaving it available
+    /// for the next frame. Rebuild it when the physical size, scale or
+    /// contents change. Glyph coverage is self-contained in the layer.
+    pub fn draw_layer(&mut self, layer: &Self) {
+        self.quads.extend_from_slice(&layer.quads);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.quads.is_empty()
     }
@@ -141,12 +148,14 @@ impl OverlayView {
     /// and camera-relative projection as the line overlay.
     pub fn project(&self, world: DVec3) -> Option<Vec2> {
         let p = self.world_to_eye * (world - self.eye);
-        (p.z >= 0.01 && p.x.abs() <= p.z*self.tangent.x
-            && p.y.abs() <= p.z*self.tangent.y && p.is_finite())
-            .then(|| self.screen(p))
+        (p.z >= 0.01
+            && p.x.abs() <= p.z * self.tangent.x
+            && p.y.abs() <= p.z * self.tangent.y
+            && p.is_finite())
+        .then(|| self.screen(p))
     }
 
-    fn screen(&self,p:DVec3)->Vec2 {
+    fn screen(&self, p: DVec3) -> Vec2 {
         (self.half + glam::DVec2::new(p.x, -p.y) * (self.half.y / (self.tangent.y * p.z))).as_vec2()
     }
 
@@ -186,6 +195,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retained_layer_keeps_coverage_and_order_across_frames() {
+        let mut panel = Overlay::default();
+        panel.quad(Vec2::X, Vec2::X, Vec2::Y, [25; 4], [11, 19, 2, 400]);
+        panel.line(Vec2::ZERO, Vec2::X, 3., [34; 4]);
+        let mut frame = Overlay::default();
+        for _ in 0..2 {
+            frame.clear();
+            frame.rect(Vec2::ZERO, Vec2::ONE, [7; 4]);
+            frame.draw_layer(&panel);
+            frame.rect(Vec2::ONE, Vec2::ONE, [3; 4]);
+            assert_eq!(
+                frame.quads.iter().map(|q| q.color[0]).collect::<Vec<_>>(),
+                [7, 25, 34, 3]
+            );
+            assert_eq!(frame.quads[1].mask, [11, 19, 2, 400]);
+            assert_eq!(panel.quads.len(), 2);
+        }
+    }
+
+    #[test]
     fn clipped_segments_match_at_both_signed_world_sites() {
         for shift in [-2_000_000.03125, 0., 2_000_000.03125] {
             let eye = DVec3::new(shift, 12., -shift);
@@ -207,7 +236,9 @@ mod tests {
                 .is_none());
             let (a, b) = view.segment(point(-1., 0., 0.), point(3., 1., 1.)).unwrap();
             assert!(a.is_finite() && b.is_finite() && a.x <= 400.01 && a.y >= -0.01);
-            assert!(view.project(point(2., 1., 1.)).unwrap()
+            assert!(view
+                .project(point(2., 1., 1.))
+                .unwrap()
                 .abs_diff_eq(Vec2::new(250., 50.), 0.001));
             assert!(view.project(point(2., 0., 5.)).is_none());
             assert!(view.project(point(-2., 0., 0.)).is_none());
