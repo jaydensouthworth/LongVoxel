@@ -60,7 +60,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
             m.emission = 0.;
 #ifdef NEAR_RECEIVE
             if ((flags & (1u<<30u)) != 0u)
-                finishEdge(grain,normal,m.albedo,m.roughness);
+                finishEdge(grain,normal,m.albedo,m.roughness,wrap);
 #endif
         }
         sky = 0.14 + 0.86 * sky;

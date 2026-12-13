@@ -50,8 +50,11 @@ Grain footprint(vec3 relative) {
     return Grain((weight.x*u+weight.y*v)*sign(ux.x*uy.y-ux.y*uy.x),diameter);
 }
 
-void finishEdge(Grain g, inout vec3 n, inout vec3 albedo, float rough) {
-    n = normalize(n+g.roll*0.31);
+void finishEdge(Grain g, inout vec3 n, inout vec3 albedo, float rough, float wrap) {
+    // A broad, diffuse response also softens submillimetre edges.
+    // Otherwise the control cells show through continuous planes.
+    float edge = mix(0.31,0.04,smoothstep(0.09,0.30,wrap));
+    n = normalize(n+g.roll*edge);
     if (g.footprint<0.006) {
         float nap = tooth(localPoint*164.)*(1.-smoothstep(0.0018,0.006,g.footprint));
         if (g.footprint<0.002) {
