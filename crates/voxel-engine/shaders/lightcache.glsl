@@ -21,8 +21,8 @@ const uint LC_SEEDED = 1u << 24;
 const uint LC_RELIGHT = 1u << 26;
 const uint LC_SUN_COUNT = 31u << 26;
 const uint LC_LAMP = 1u << 31;
-// stamps advance every 8 frames; entries unused this long may be evicted
-const uint LC_STALE = 96u;
+// Stamps advance every eight frames. Age entries on a change of key space.
+const uint LC_EPOCH_STRIDE = 96u;
 
 // The stamp an entry used now would carry. Each slot's turns over on a
 // frame of its own out of the eight: all at once, the first frame of
@@ -30,9 +30,9 @@ const uint LC_STALE = 96u;
 // millisecond more than the rest.
 uint lcStamp(uint slot) {
     // A generation change makes every earlier key unreachable. Advance
-    // eviction by one lifetime too, or successive edits fill the cache
+    // the stamp past the eviction threshold too, or successive edits fill the cache
     // with inaccessible slots and the shaded surfaces go bright.
-    return (((uint(pc.light.x) + (slot & 7u)) >> 3) + pc.localLights.y * LC_STALE) & 0xFFFFu;
+    return (((uint(pc.light.x) + (slot & 7u)) >> 3) + pc.localLights.y * LC_EPOCH_STRIDE) & 0xFFFFu;
 }
 
 // The normal of the voxel face the primary or reflected ray entered.
@@ -85,31 +85,38 @@ uint lcMatch(uint base, uvec4 keys, uint fp) {
     return LC_NONE;
 }
 
-// Look a texel up without creating it.
+// An overflow key has a second, independent address in the same
+// allocation. The odd stride cannot send any fingerprint back to its
+// home bucket. No additional read on a primary hit.
+uint lcOther(uint bucket, uint fp) {
+    return (bucket + (fp | 1u)) & LC_BUCKET_MASK;
+}
+
 uint lcFind(ivec3 q, uint tag) {
     uint bucket, fp;
     lcHash(q, tag, bucket, fp);
-    uint base = bucket * 4u;
     uvec4 keys = lc[bucket].key;
-    return lcMatch(base, keys, fp);
+    uint slot = lcMatch(bucket * 4u, keys, fp);
+    // Slots fill in order. They change owners but do not go back to
+    // zero between clears. Until all four have been used, none of
+    // this bucket's keys can have spilled.
+    if (slot != LC_NONE || keys.w == 0u) return slot;
+    uint other = lcOther(bucket, fp);
+    return lcMatch(other * 4u, lc[other].key, fp);
 }
 
-// Find the texel's slot, claiming one if it has none (`claimed` reports
-// that this call created it). Returns LC_NONE only when the bucket is
-// full of live entries.
-uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
-    claimed = false;
-    uint bucket, fp;
-    lcHash(q, tag, bucket, fp);
-    uint base = bucket * 4u;
-    uvec4 keys = lc[bucket].key;
-    uint found = lcMatch(base, keys, fp);
-    if (found != LC_NONE) return found;
+// Keep a surface used in the last few frames safe from replacement,
+// even on a busy flight. A cold slot still holds its light until a miss
+// actually needs it. Reserving every slot for 768 frames led to bright
+// unshaded flecks after camera cuts between detailed scenes.
+const uint LC_HOT = 4u;
+
+uint lcReserve(uint base, uvec4 keys, uint fp, inout bool claimed) {
     // Claim against the same snapshot. A racing insertion of this
     // fingerprint is handled by the compare-and-swap below.
     for (uint i = 0u; i < 4u; i++) {
         uint k = keys[i];
-        if (k != 0u && lcAge(LC_Y(base + i), base + i) < LC_STALE) continue;
+        if (k != 0u && lcAge(LC_Y(base + i), base + i) < LC_HOT) continue;
         uint prev = atomicCompSwap(LC_KEY(base + i), k, fp);
         if (prev == k) {
             LC_X(base + i) = 0u;
@@ -122,6 +129,33 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
         if (prev == fp) return base + i; // another pixel of this texel won
     }
     return LC_NONE;
+}
+
+uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
+    claimed = false;
+    uint bucket, fp;
+    lcHash(q, tag, bucket, fp);
+    uint base = bucket * 4u;
+    uvec4 keys = lc[bucket].key;
+    uint found = lcMatch(base, keys, fp);
+    if (found != LC_NONE) return found;
+    uint other = lcOther(bucket, fp);
+    uvec4 more;
+    if (keys.w != 0u) {
+        // An older spill may still be live even if a home slot is cold.
+        more = lc[other].key;
+        found = lcMatch(other * 4u, more, fp);
+        if (found != LC_NONE) return found;
+    }
+    found = lcReserve(base, keys, fp, claimed);
+    if (found != LC_NONE) return found;
+    if (keys.w == 0u) {
+        // Another invocation took the last free slot.
+        more = lc[other].key;
+        found = lcMatch(other * 4u, more, fp);
+        if (found != LC_NONE) return found;
+    }
+    return lcReserve(other * 4u, more, fp, claimed);
 }
 
 uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree) {
@@ -153,7 +187,7 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree) {
     // invocation is reading the retired occupant's count. Never put a
     // stale count back over the initial zero of a freshly claimed slot.
     if (y != v.y) {
-        if (lcAge(v.y, slot) >= LC_STALE) atomicCompSwap(LC_Y(slot), v.y, y);
+        if (lcAge(v.y, slot) >= LC_HOT) atomicCompSwap(LC_Y(slot), v.y, y);
         else LC_Y(slot) = y;
     }
     v.y = y;

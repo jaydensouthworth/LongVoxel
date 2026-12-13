@@ -291,7 +291,25 @@ fn authored_warm_light_obeys_range_and_occlusion_from_a_stationary_camera() -> R
 #[ignore = "requires Vulkan and the shared GPU measurement slot"]
 fn parallel_rows_keep_independent_sun_visibility() -> Result<()> {
     let scene = room(0, 0)?;
+    // In generation zero these five y+ faces all land in bucket
+    // 4093471. After the fourth, the fifth still needs its own value.
+    let receivers = [
+        (-462, -200),
+        (-360, -299),
+        (-127, -40),
+        (219, 247),
+        (266, 82),
+    ];
     scene.voxels()?.edit(|edits| {
+        for (x, z) in receivers {
+            edits.fill(
+                Shape::Box {
+                    lo: [x - 19, 192, z - 19],
+                    hi: [x + 19, 192, z + 19],
+                },
+                1,
+            );
+        }
         // A one-voxel floor over the room and a screen to its east.
         edits.fill(
             Shape::Box {
@@ -325,13 +343,13 @@ fn parallel_rows_keep_independent_sun_visibility() -> Result<()> {
     let mut env = scene.env();
     env.sun_dir = glam::Vec3::new(1., 1., 0.).normalize();
     renderer.inner.set_environment(env);
-    let mut measure = |x: f64, z: f64| -> Result<_> {
+    let mut measure = |x: f64, z: f64, frames: usize| -> Result<_> {
         let mut setup = frame(0, 0);
         setup.debug = 6.;
         setup.camera.pitch = -std::f32::consts::FRAC_PI_2;
         setup.camera.pos = DVec3::new(x + 0.5, 209., z + 0.5) / 16.;
         renderer.inner.discard_camera_history();
-        for _ in 0..64 {
+        for _ in 0..frames {
             renderer.render(&mut gpu, &setup)?;
         }
         let rgba = renderer.read_pixels(&gpu)?;
@@ -345,14 +363,24 @@ fn parallel_rows_keep_independent_sun_visibility() -> Result<()> {
         Ok([-13, 0, 13]
             .map(|offset| patch(&rgba, (WIDTH as i32 / 2 + offset) as u32, HEIGHT / 2)[0]))
     };
-    let shadow = measure(77., -32.)?;
-    let sun = measure(64., -110.)?;
+    let shadow = measure(77., -32., 64)?;
+    let sun = measure(64., -110., 64)?;
+    // Keep all five entries hot. The last view cannot succeed by
+    // waiting for the first slot to expire.
+    let mut crowded = Vec::new();
+    for (x, z) in receivers {
+        crowded.push(measure(x as f64, z as f64, 5)?);
+    }
     renderer.destroy(&mut gpu);
     world.destroy(&mut gpu);
     std::fs::remove_dir_all(cache)?;
     eprintln!("sun visibility in shade {shadow:?}, outside {sun:?}");
     assert!(shadow.iter().all(|&v| v < 8.), "shadow {shadow:?}");
     assert!(sun.iter().all(|&v| v > 247.), "sun {sun:?}");
+    assert!(
+        crowded.iter().flatten().all(|&v| v > 247.),
+        "lost light in a busy bucket {crowded:?}"
+    );
     Ok(())
 }
 
