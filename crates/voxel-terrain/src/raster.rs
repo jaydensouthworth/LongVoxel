@@ -26,6 +26,8 @@ impl RasterSearch {
     /// of those units for a full straight step and 14 for a diagonal.
     /// Return None to bar travel. A diagonal requires both side steps
     /// to be possible, preventing diagonal passage through a closed corner.
+    /// The price function may lazily populate an elevation or clearance
+    /// cache, but the cost of an edge must be stable within one search.
     /// No data from a previous route constrains re-use of the scratch.
     pub fn find(
         &mut self,
@@ -33,7 +35,7 @@ impl RasterSearch {
         start: u32,
         end: u32,
         min_cost: u32,
-        price: impl Fn(u32, u32) -> Option<u32>,
+        mut price: impl FnMut(u32, u32) -> Option<u32>,
     ) -> Result<Option<Vec<u32>>> {
         let n = w.checked_mul(h);
         ensure!(
@@ -141,6 +143,24 @@ mod tests {
             Some(vec![0, 1, 2])
         );
         assert_eq!(r.find([1, 1], 0, 0, 1, |_, _| None)?, Some(vec![0]));
+        Ok(())
+    }
+    #[test]
+    fn price_can_cache_expensive_exposure_tests() -> Result<()> {
+        let mut r = RasterSearch::default();
+        let mut samples = [None; 200];
+        let mut evaluated = 0;
+        let path = r
+            .find([20, 10], 0, 3, 1, |_, i| {
+                *samples[i as usize].get_or_insert_with(|| {
+                    evaluated += 1;
+                    (i != 1).then_some(1)
+                })
+            })?
+            .unwrap();
+        assert_eq!(path, [0, 20, 21, 22, 3]);
+        assert_eq!(evaluated, samples.iter().flatten().count());
+        assert!(evaluated < 40);
         Ok(())
     }
     #[test]
