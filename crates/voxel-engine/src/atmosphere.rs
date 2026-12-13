@@ -39,6 +39,11 @@ pub struct Environment {
     pub haze: f32,
     /// Haze scale height, m.
     pub haze_height: f32,
+    /// Fractional strength of the high, sunlit cloud sheet. Zero disables
+    /// both the visible layer and its diffuse contribution.
+    pub cirrus: f32,
+    /// East and south offsets in metres, for adjacent local scenes.
+    pub cirrus_offset_m: [f32; 2],
     pub exposure: f32,
     pub backdrop: Option<Backdrop>,
 }
@@ -52,6 +57,8 @@ impl Environment {
             sun_intensity: 1.75,
             haze: 1.1e-5,
             haze_height: 1400.0,
+            cirrus: 0.,
+            cirrus_offset_m: [0.; 2],
             exposure: 1.0,
             backdrop: None,
         }
@@ -136,7 +143,13 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
     let haze_extinction = env.haze * haze_density;
     let tau = (BETA_R * H_R * air_density + Vec3::splat(env.haze * env.haze_height * haze_density))
         * air_mass(env.sun_dir.y);
-    let sun_color = env.sun_intensity * vexp(-tau);
+    // Thin ice cloud redistributes some direct light into the sky.
+    // Use its mean opacity for diffuse lighting. The exact wisps are
+    // resolved only in the open sky and reflections.
+    let cover = env.cirrus.clamp(0., 1.) * ((10_000. - alt) / 2000.).clamp(0., 1.);
+    let direct = env.sun_intensity * vexp(-tau);
+    let sun_color = direct * (1. - 0.13 * cover);
+    let scatter = direct * (0.108 * cover * env.sun_dir.y.max(0.).sqrt());
 
     // Irradiance E(n) = (4/N) * sum L_pi(w) * max(n.w, 0).
     let mut up = Vec3::ZERO;
@@ -149,7 +162,7 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
     };
     let (sky_dirs, ground_dirs) = SKY_DIRECTIONS.split_at(SAMPLE_COUNT / 2);
     for &(d, m) in sky_dirs {
-        let l = sky_radiance(env, d, m, beta_r, haze_extinction, sun_color);
+        let l = sky_radiance(env, d, m, beta_r, haze_extinction, sun_color) + scatter;
         up += l * d.y;
         add_side(&mut side, d, l);
     }
@@ -170,5 +183,37 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
         amb_up: up,
         amb_side: side,
         amb_down: down * (4.0 / SAMPLE_COUNT as f32),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ice_scatters_daylight_only_below_the_sheet_in_air() {
+        let air = Environment::default();
+        let layer = Environment { cirrus: 1.0, ..air };
+        let clear = sky_terms(&air, 320.);
+        let cloud = sky_terms(&layer, 320.);
+        assert!(cloud.sun_color.cmplt(clear.sun_color).all());
+        assert!(cloud.amb_up.x > clear.amb_up.x);
+        let compare = |a: SkyTerms, b: SkyTerms| {
+            assert_eq!(a.sun_color, b.sun_color);
+            assert_eq!(a.amb_up, b.amb_up);
+            assert_eq!(a.amb_side, b.amb_side);
+            assert_eq!(a.amb_down, b.amb_down);
+        };
+        compare(sky_terms(&layer, 10500.), sky_terms(&air, 10500.));
+        let backdrop = Some(Backdrop {
+            color: Vec3::ZERO,
+            ambient: Vec3::splat(0.04),
+            stars: 0.4,
+            seed: 723,
+        });
+        compare(
+            sky_terms(&Environment { backdrop, ..air }, 0.),
+            sky_terms(&Environment { backdrop, ..layer }, 0.),
+        );
     }
 }

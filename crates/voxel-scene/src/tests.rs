@@ -1041,6 +1041,14 @@ fn effects_and_environment_follow_their_rows() {
     assert_eq!(versions(&scene), (8, 4));
     assert!(scene.drain().is_empty());
 
+    // High ice clouds change lighting without invalidating the volume bake.
+    assert_eq!(scene.env().cirrus, 0.);
+    scene.apply(set(entity("air"), "Air", "cirrus", "0.5")).unwrap();
+    assert_eq!((versions(&scene), scene.env().cirrus), ((8, 5), 0.5));
+    scene.apply(set(entity("air"), "Air", "cirrus_offset_m", "(2400.0, -850.0)")).unwrap();
+    assert_eq!((versions(&scene), scene.env().cirrus_offset_m), ((8, 6), [2400., -850.]));
+    assert!(scene.drain().is_empty());
+
     // What decides voxels, and what the simulation is made of: the scene
     // is as its rows say, and what whoever runs it has to do is said.
     let turf = scene.materials().gpu_bytes().to_vec();

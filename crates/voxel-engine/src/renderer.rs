@@ -1746,7 +1746,21 @@ impl TraceRenderer {
                     let hi = [0, 1, 2].map(|i| (b.hi[i] - near_vox[i] + 1) as f32);
                     [[lo[0], lo[1], lo[2], 1.], [hi[0], hi[1], hi[2], 0.]]
                 }),
-            backdrop: self.env.backdrop.map_or([0., 0., 0., -1.], |b| b.color.extend(b.stars.max(0.)).into()),
+            backdrop: if let Some(b) = self.env.backdrop {
+                b.color.extend(b.stars.max(0.)).into()
+            } else if self.env.cirrus > 0. {
+                let [east, south] = self.env.cirrus_offset_m;
+                let eye = setup.camera.pos;
+                // In units of the 10 km cloud height. Keep sub-metre
+                // precision through world rebases and long sessions.
+                [
+                    ((eye.x + east as f64 - 9.4 * setup.time_s) * 0.0001) as f32,
+                    ((eye.z + south as f64 + 3.2 * setup.time_s) * 0.0001) as f32,
+                    self.env.cirrus.clamp(0., 1.), -1.,
+                ]
+            } else {
+                [0., 0., 0., -1.]
+            },
             sun: self.env.sun_dir.extend(self.env.sun_radius).to_array(),
             sun_color: sky.sun_color.extend(self.env.exposure).to_array(),
             far_at: {

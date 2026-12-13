@@ -128,7 +128,8 @@ pub struct FrameParams {
     /// Bounds in metres of recently changed lights, relative to the
     /// drawing origin. w components are lighting-cache tick counts.
     pub lamp_motion: [[f32; 4]; 2],
-    /// Linear clear colour and star brightness. Negative w uses atmosphere.
+    /// Linear clear colour and star brightness. Negative w selects
+    /// atmosphere, with xy the high cloud phase and z its strength.
     pub backdrop: [f32; 4],
     /// Recent LOD refinement in drawing voxels, first W = active.
     pub refined: [[f32; 4]; 2],

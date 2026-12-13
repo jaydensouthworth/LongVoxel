@@ -391,6 +391,10 @@ pub struct Air {
     /// Haze at 800 m, 1/m.
     pub haze: f32,
     pub haze_height_m: f32,
+    /// High cloud cover in [0, 1]. A backdrop replaces the sky.
+    pub cirrus: f32,
+    /// World XZ coordinates of this scene's origin in the weather field.
+    pub cirrus_offset_m: [f32; 2],
     /// None uses the atmosphere. A colour replaces it in every direction.
     pub backdrop: Option<[f32; 3]>,
     /// Diffuse light in a scene without an atmosphere.
@@ -403,6 +407,7 @@ impl Default for Air {
     fn default() -> Self {
         Self {
             haze: 1.1e-5, haze_height_m: 1400.0, backdrop: None,
+            cirrus: 0., cirrus_offset_m: [0.; 2],
             ambient: [0.12, 0.14, 0.19], stars: 0., star_seed: 0,
         }
     }
@@ -424,6 +429,8 @@ pub fn environment(sun: &Sun, air: &Air, view: &View) -> Environment {
         sun_intensity: sun.intensity,
         haze: air.haze,
         haze_height: air.haze_height_m,
+        cirrus: air.cirrus.clamp(0., 1.),
+        cirrus_offset_m: air.cirrus_offset_m,
         exposure: view.exposure,
         backdrop: air.backdrop.map(|color| voxel_engine::atmosphere::Backdrop {
             color: color.map(|c| c.max(0.)).into(),

@@ -93,6 +93,59 @@ vec3 spaceSky(vec3 d) {
         + pc.sunColor.rgb * (disc * 60.0 + pow(mu, 1500.0) * 0.32);
 }
 
+// Streaks of high ice cloud. Project the ray onto a gently curved
+// sheet so the pattern compresses towards the horizon without a pole.
+// The phase includes the absolute XZ eye position and wind displacement.
+// One sample per direction, shared by the sky and its reflection.
+float skyNoise(vec2 p) {
+    ivec2 i = ivec2(floor(p));
+    vec2 uv = smoothstep(0.0, 1.0, fract(p));
+    uint first = uint(i.x) * 0x8da6b343u + uint(i.y) * 0xd8163841u;
+    uvec4 h = first + uvec4(0u, 0x8da6b343u, 0xd8163841u, 0x65bceb84u);
+    h = (h ^ (h >> 16u)) * 0x7feb352du;
+    h = (h ^ (h >> 15u)) * 0x846ca68bu;
+    vec2 row = mix(vec2(h.xz >> 16u), vec2(h.yw >> 16u), uv.x);
+    return mix(row.x, row.y, uv.y) * (1.0 / 32768.0) - 1.0;
+}
+
+vec3 highCloud(vec3 sky, vec3 d, float mu) {
+    float level = 1.0 + 0.8 * log(max(pc.atmo.x, 1e-6));
+    if (level <= 0.0 || d.y <= 0.001) return sky;
+    float dist = 2.0 * level / (d.y + sqrt(d.y * d.y + level * 0.00314));
+    vec2 p = pc.backdrop.xy + d.xz * dist;
+    vec2 q = mat2(0.946, 0.324, -0.324, 0.946) * p;
+    // Wind carries bands of ice along q.x. Offset the entire mass
+    // first, then let individual tufts fray at smaller scales. Rotate
+    // between scales to avoid wind parallel to a lattice axis.
+    mat2 r = mat2(0.6, 0.8, -0.8, 0.6);
+    float air = skyNoise(0.92 * q);
+    float curl = skyNoise(r * q * 2.65);
+    vec2 uv = q * vec2(1.63, 2.57) + vec2(0.25 * air, 0.32 * curl);
+    float broad = skyNoise(uv);
+    vec2 v = r * uv * 2.73;
+    float tuft = skyNoise(v + vec2(curl, broad) * 0.41);
+    vec2 u = r * v * 2.16;
+    float billow = skyNoise(u + vec2(tuft, broad));
+    vec2 tail = q * vec2(14.6, 35.0) + vec2(tuft, curl) * 1.2;
+    tail.y += broad * 1.91 + tuft * 0.68 + billow * 0.27;
+    float fine = skyNoise(tail);
+    float fibre = skyNoise(r * tail * 2.73);
+    float tuftlet = skyNoise(r * r * tail * 6.23);
+    float cover = pc.backdrop.z;
+    float w = air * 0.28 + curl * 0.14 + broad * 0.31 + tuft * 0.23 +
+              billow * 0.16 + fine * 0.127 + fibre * 0.087 + tuftlet * 0.055;
+    float density = smoothstep(0.31 - cover * 0.58, 0.98 - cover * 0.49, w);
+    // Distant rays see a longer path through the ice but also more
+    // atmosphere below it. The haze absorbs its contrast at the horizon.
+    float extinction = pc.atmo.x * 0.084 + pc.atmo.z * pc.atmo.y;
+    float visible = exp(-extinction * airMass(d.y)) * smoothstep(0.0, 0.19, level);
+    float opacity = visible * density * (0.29 + 0.46 * cover) * smoothstep(0., 0.33, cover);
+    float forward = max(0.0, mu);
+    vec3 ice = pc.sunColor.rgb * (0.29 + 0.21 * forward + 0.58 * pow(forward, 17.0)
+        + 0.093 * billow - 0.107 * density) + pc.ambUp.rgb * 0.85;
+    return mix(sky, max(sky * 0.9, ice), opacity);
+}
+
 // Radiance of the open sky in direction d (times pi, the engine's unit).
 vec3 skyRadiance(vec3 d) {
     if (pc.backdrop.w >= 0.0) return spaceSky(d);
@@ -106,6 +159,7 @@ vec3 skyRadiance(vec3 d) {
     // sun disc with a tight aureole
     float mu = dot(d, pc.sun.xyz);
     float disc = smoothstep(cos(pc.sun.w * 1.6), cos(pc.sun.w), mu);
+    if (pc.backdrop.z > 0.0) col = highCloud(col, d, mu);
     col += pc.sunColor.rgb * (disc * 60.0 + pow(max(mu, 0.0), 900.0) * 1.5);
     return col;
 }
