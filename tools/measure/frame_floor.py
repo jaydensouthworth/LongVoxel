@@ -37,6 +37,7 @@ def frame_times(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fps", type=float, default=250, help="minimum 1%% low in each run (default: 250)")
+    parser.add_argument("--tail-mean", action="store_true", help="gate on mean time of slowest 1%% instead of p99")
     parser.add_argument("clock", nargs="+", type=Path, help="LV_DUMP_CLOCK or LV_DUMP_LATENCY from a timed viewer run")
     args = parser.parse_args()
     if not math.isfinite(args.fps) or args.fps <= 0:
@@ -49,10 +50,15 @@ def main():
             parser.exit(2, f"{error}\n")
         # Same percentile index as the viewer. Keep every measured interval.
         p99_ms = times[len(times) * 99 // 100]
-        meets = p99_ms <= 1000 / args.fps
+        # Include every interval in the last ceil(n/100) slots, even
+        # ties at the boundary. Average times before converting to fps.
+        tail = times[len(times) * 99 // 100:]
+        tail_ms = math.fsum(tail) / len(tail)
+        meets = (tail_ms if args.tail_mean else p99_ms) <= 1000 / args.fps
         passed &= meets
         verdict = "PASS" if meets else "MISS"
-        print(f"{verdict} {path}: {len(times)} frames, p99 {p99_ms:.4f} ms, 1% low {1000 / p99_ms:.2f} fps")
+        print(f"{verdict} {path}: {len(times)} frames, p99 {p99_ms:.4f} ms, 1% low {1000 / p99_ms:.2f} fps, "
+              f"slowest 1% mean {tail_ms:.4f} ms ({1000 / tail_ms:.2f} fps), gate {'mean' if args.tail_mean else 'p99'}")
     return 0 if passed else 1
 
 

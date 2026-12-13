@@ -7,7 +7,7 @@ import unittest
 
 
 class Timings(unittest.TestCase):
-    def report(self, script, *contents):
+    def report(self, script, *contents, options=()):
         with tempfile.TemporaryDirectory() as folder:
             paths = []
             for i, text in enumerate(contents):
@@ -15,7 +15,7 @@ class Timings(unittest.TestCase):
                 path.write_text(text)
                 paths.append(path)
             return subprocess.run(
-                [sys.executable, Path(__file__).with_name(script), *paths],
+                [sys.executable, Path(__file__).with_name(script), *options, *paths],
                 capture_output=True,
                 text=True,
             )
@@ -42,6 +42,15 @@ class Timings(unittest.TestCase):
         self.assertIn("PASS", result.stdout)
         self.assertIn("MISS", result.stdout)
         self.assertIn("p99 4.1000 ms", result.stdout)
+
+    def test_worst_one_percent_averages_intervals_including_the_longest_frame(self):
+        # 101 frames includes two in the slow tail. A single 9ms hitch
+        # should matter even when the percentile itself meets the floor.
+        clock = "0 1\n" * 100 + "1 9\n"
+        self.assertEqual(self.report("frame_floor.py", clock).returncode, 0)
+        result = self.report("frame_floor.py", clock, options=("--tail-mean",))
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("slowest 1% mean 5.0000 ms (200.00 fps), gate mean", result.stdout)
 
     def test_reject_incomplete_or_nonfinite_wall_captures(self):
         header = "draw,clock,interval_ms,gpu_passes_ms\n"

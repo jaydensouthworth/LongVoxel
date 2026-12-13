@@ -293,6 +293,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         thrown: 0,
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
+        sync_after_submit: std::env::var_os("LV_SYNC").is_some(),
         dump_cams: std::env::var("LV_DUMP_CAMS").ok(),
         ray_stats: Vec::new(),
         frame_gap: std::env::var("LV_GAP_MS")
@@ -385,7 +386,7 @@ struct App {
     /// fence (camera, stream drain), waiting on the fence (GPU backlog),
     /// acquiring the swapchain image, recording world uploads, recording
     /// the render passes, submitting and presenting; and upload bytes.
-    phases: Vec<[f32; 10]>,
+    phases: Vec<[f32; 11]>,
     draw_end: Instant,
     /// The last few frames' cameras and clearances (diagnostics).
     recent: std::collections::VecDeque<(voxel_engine::types::Camera, f32)>,
@@ -399,6 +400,7 @@ struct App {
     sim_said: std::time::Instant,
     /// See the wait before a frame is presented (`draw`).
     awake_wait: bool,
+    sync_after_submit: bool,
     /// (diagnostic: LV_DUMP_CAMS=file writes every frame's camera at the
     /// end of a benchmark, for LV_REPLAY in the headless renderer)
     dump_cams: Option<String>,
@@ -1853,7 +1855,7 @@ impl App {
                 }
                 present_call_ms = start.map(|t| t.elapsed().as_secs_f32() * 1e3);
             }
-            if std::env::var_os("LV_SYNC").is_some() {
+            if self.sync_after_submit {
                 // diagnostic: one frame in flight
                 d.wait_for_fences(&[fence], true, u64::MAX)?;
             }
@@ -1882,19 +1884,25 @@ impl App {
                     present_ms: present_call_ms,
                     gap_ms: gap_started.map_or(0., |t| ms(t, t_presented)),
                     submit_ms: ms(t_presented, self.last_submit),
+                    post_submit_ms: 0.,
                     gpu: completed_gpu,
                 });
+                // A diagnostic fence wait, immediate present, or profiler
+                // allocation can take longer than queue submission itself.
+                let post_submit = ms(self.last_submit, Instant::now());
+                self.latency.last_mut().unwrap().post_submit_ms = post_submit;
                 self.phases.push([
                     ms(t_acquire, t_prepared),
                     ms(t_begin, t_fence),
                     ms(t_fence, t_acquire),
                     ms(t_prepared, t_writes),
                     ms(t_writes, t_recorded),
-                    ms(t_presented, Instant::now()),
+                    ms(t_presented, self.last_submit),
                     upload_bytes as f32 / 1e6,
                     ms(t_recorded, t_presented),
                     between,
                     dt * 1e3,
+                    post_submit,
                 ]);
             }
             // hitch forensics: when a frame blew past 40 ms, say which
@@ -2851,6 +2859,8 @@ impl ApplicationHandler for App {
                     1.0 / p99, p99 * 1e3,
                     1.0 / p999, p999 * 1e3,
                 );
+                let mean = latency::tail_mean(&self.report_scratch);
+                log::info!("BENCH mean of slowest 1%: {:.2} fps ({:.4} ms)", 1.0/mean, mean*1e3);
                 let preview = self.editor.preview_rate();
                 match self.governor.as_ref().filter(|_| preview.is_none()).map(|g| g.record()) {
                     Some((share, switches)) => log::info!(
@@ -2896,12 +2906,12 @@ impl ApplicationHandler for App {
                     // interval itself, are that frame's; the stages that
                     // filled the interval, the frame's before it)
                     let mean_worst = |k: usize| {
-                        worst.iter().map(|&i| ph[if k >= 8 { i } else { i - 1 }][k]).sum::<f32>() / worst.len() as f32
+                        worst.iter().map(|&i| ph[if k == 8 || k == 9 { i } else { i - 1 }][k]).sum::<f32>() / worst.len() as f32
                     };
                     let line = |f: &dyn Fn(usize) -> f32| {
                         format!(
-                            "interval {:.2} = between frames {:.2} pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} present (of the frame before) {:.2} submit {:.2} ms; {:.2} MB uploaded",
-                            f(9), f(8), f(0), f(1), f(2), f(3), f(4), f(7), f(5), f(6)
+                            "interval {:.2} = between frames {:.2} pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} present (of the frame before) {:.2} submit {:.2} post-submit {:.2} ms; {:.2} MB uploaded",
+                            f(9), f(8), f(0), f(1), f(2), f(3), f(4), f(7), f(5), f(10), f(6)
                         )
                     };
                     log::info!("BENCH cpu, all frames:  {}", line(&mean_all));

@@ -21,6 +21,13 @@ pub(super) fn report(samples: &[f32], scratch: &mut Vec<f32>) -> (f32, f32, f32)
     (avg, *low, slow)
 }
 
+/// After `report` the upper percentile is partitioned, including the
+/// boundary element. Reuse that slice without a sort or allocation.
+pub(super) fn tail_mean(partitioned: &[f32]) -> f64 {
+    let tail = &partitioned[partitioned.len() * 99 / 100..];
+    tail.iter().map(|&x| f64::from(x)).sum::<f64>() / tail.len() as f64
+}
+
 pub(super) struct LatencySample {
     pub clock_index: usize,
     pub draw: u64,
@@ -29,6 +36,7 @@ pub(super) struct LatencySample {
     pub present_ms: Option<f32>,
     pub gap_ms: f32,
     pub submit_ms: f32,
+    pub post_submit_ms: f32,
     /// Submitted frame ID, GPU setup, passes and output copy in milliseconds.
     pub gpu: Option<(u64, f64, f64, f64)>,
 }
@@ -40,7 +48,7 @@ pub(super) fn write<'a>(
     dts: &[f32],
 ) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
-    writeln!(out, "draw,clock,interval_ms,presented,wait_ms,present_ms,gap_ms,submit_ms,gpu_frame,gpu_setup_ms,gpu_passes_ms,gpu_copy_ms")?;
+    writeln!(out, "draw,clock,interval_ms,presented,wait_ms,present_ms,gap_ms,submit_ms,gpu_frame,gpu_setup_ms,gpu_passes_ms,gpu_copy_ms,post_submit_ms")?;
     for s in samples {
         let i = s.clock_index;
         write!(out, "{},{:.6},{:.4},", s.draw, clocks[i], dts[i] * 1e3)?;
@@ -58,10 +66,11 @@ pub(super) fn write<'a>(
         write!(out, ",{:.4},{:.4},", s.gap_ms, s.submit_ms)?;
         match s.gpu {
             Some((frame, setup, passes, copy)) => {
-                writeln!(out, "{frame},{setup:.4},{passes:.4},{copy:.4}")?
+                write!(out, "{frame},{setup:.4},{passes:.4},{copy:.4}")?
             }
-            None => writeln!(out, ",,,")?,
+            None => write!(out, ",,,")?,
         }
+        writeln!(out, ",{:.4}", s.post_submit_ms)?;
     }
     out.flush()
 }
@@ -76,5 +85,6 @@ fn running_and_final_reports_match_sorted_frames() {
         samples.sort_unstable_by(f32::total_cmp);
         assert_eq!(p99, samples[n * 99 / 100]);
         assert_eq!(p999, samples[n * 999 / 1000]);
+        assert_eq!(tail_mean(&scratch), tail_mean(&samples));
     }
 }

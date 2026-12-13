@@ -220,14 +220,21 @@ call, intentional gap and queue submit from draw N−1. Find the GPU times
 for the presented frame by matching its `presented` ID to `gpu_frame`.
 GPU setup and the output copy have their own columns. Missing values are
 empty. An immediate-present swapchain can present the current submission.
-The awake fence wait and GPU pass timings overlap.
+The awake fence wait and GPU pass timings overlap. `submit_ms` ends when
+the queue submission returns. `post_submit_ms` includes the remaining
+viewer work up to timing collection, including any immediate present
+or diagnostic fence wait. In `LV_DUMP_PHASES`, column 6 now measures
+submission alone. Column 11 holds the time after submission.
 
 Check the 250 fps floor across recorded flights with
 `python3 tools/measure/frame_floor.py trial1.clock.csv trial2.clock.csv`.
 It reads the wall-clock captures written by `LV_DUMP_CLOCK` or the
 `interval_ms` column in `LV_DUMP_LATENCY`, prints each run's p99 and 1%
 low, and exits with status 1 if any flight misses the floor. Invalid or
-missing captures produce status 2.
+missing captures produce status 2. Pass `--tail-mean` to check a stricter
+floor using the mean duration of the slowest 1% of frames (rounded up),
+then converting that duration to fps. Use `--fps 144` for a 6.944 ms
+budget. Both figures are printed on every run.
 
 The same command on `6a6c072` includes the painted-material preservation,
 emissive lighting and editor inspector. The inspector was closed during
