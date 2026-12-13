@@ -18,3 +18,5 @@ mod catchments;
 pub use catchments::{Catchments, Join};
 mod districts;
 pub use districts::{voronoi, Cell, Side};
+mod network;
+pub use network::{connect, NetworkEdge};
