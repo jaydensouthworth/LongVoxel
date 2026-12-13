@@ -36,6 +36,17 @@ pub(crate) struct Vertex {
     face: u32,
 }
 
+/// A rigid, dense piece of a crowd model. Cells are x-fastest material
+/// indices, with zero for air. Its pose places the low corner in metres.
+/// A model can mix resolutions without changing the skeleton, instance
+/// layout, world grid, or the scale of its distant views.
+#[derive(Clone, Copy, Debug)]
+pub struct Part<'a> {
+    pub dims: [u32; 3],
+    pub cells: &'a [u8],
+    pub voxel_size_m: f32,
+}
+
 pub struct Model {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
@@ -51,12 +62,27 @@ impl Model {
     /// Surface extraction and view generation happen once, at asset load.
     /// A piece is a dense x-fastest array of material IDs. Zero is air.
     pub fn bake(parts: &[([u32; 3], &[u8])], poses: &[Pose]) -> Result<Self> {
+        Self::build(
+            parts.iter().map(|&(dims, cells)| Part {
+                dims,
+                cells,
+                voxel_size_m: crate::VOXEL_SIZE_M as f32,
+            }),
+            poses,
+        )
+    }
+
+    /// Like [Self::bake], with independent voxel sizes for each piece.
+    /// Provide one [Pose] per part for each sample in sample-major order.
+    pub fn bake_parts(parts: &[Part<'_>], poses: &[Pose]) -> Result<Self> {
+        Self::build(parts.iter().copied(), poses)
+    }
+
+    fn build<'a>(parts: impl ExactSizeIterator<Item = Part<'a>>, poses: &[Pose]) -> Result<Self> {
+        let count = parts.len();
+        ensure!((1..=MAX_PARTS).contains(&count), "invalid crowd part count");
         ensure!(
-            (1..=MAX_PARTS).contains(&parts.len()),
-            "invalid crowd part count"
-        );
-        ensure!(
-            poses.len() == parts.len() * SAMPLES,
+            poses.len() == count * SAMPLES,
             "incorrect crowd pose palette length"
         );
         let mut vertices = Vec::new();
@@ -75,11 +101,11 @@ impl Model {
             });
         }
         let mut radius_xz_sq: f32 = 0.;
-        for (part, &(dims, mat)) in parts.iter().enumerate() {
+        for (part, piece) in parts.enumerate() {
             let start = vertices.len();
-            surface::extract(part as u32, dims, mat, &mut vertices, &mut indices)?;
+            surface::extract(part as u32, piece, &mut vertices, &mut indices)?;
             ensure!(vertices.len() > start, "empty part {part} in crowd model");
-            for p in poses[part..].iter().step_by(parts.len()) {
+            for p in poses[part..].iter().step_by(count) {
                 for v in &vertices[start..] {
                     let point = p.rotation * Vec3::from(v.position) + p.translation;
                     lo = lo.min(point);
@@ -360,4 +386,59 @@ impl Collector<'_> {
 fn pack_gradient(v: Vec2) -> u32 {
     let packed = (v.clamp(Vec2::splat(-1.), Vec2::ONE) * 32767.).as_ivec2();
     (packed.x as u32 & 0xffff) | ((packed.y as u32) << 16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_grids_share_metric_joints_and_distant_views() -> Result<()> {
+        let cell = crate::VOXEL_SIZE_M as f32;
+        let poses = [
+            Pose {
+                rotation: Quat::IDENTITY,
+                translation: Vec3::ZERO,
+            },
+            Pose {
+                rotation: Quat::IDENTITY,
+                translation: Vec3::Y * cell,
+            },
+        ]
+        .repeat(SAMPLES);
+        let coarse = Part {
+            dims: [1; 3],
+            cells: &[3],
+            voxel_size_m: cell,
+        };
+        let fine = Part {
+            dims: [4; 3],
+            cells: &[5; 64],
+            voxel_size_m: cell * 0.25,
+        };
+        let mixed = Model::bake_parts(&[coarse, fine], &poses)?;
+        let solid = Model::bake(&[([1; 3], &[3]), ([1; 3], &[5])], &poses)?;
+        assert_eq!(mixed.half_size(), solid.half_size());
+        assert_eq!(mixed.center_y(), cell);
+        assert_eq!(mixed.part_count(), 2);
+        // A uniformly painted cube merges to six faces at either pitch.
+        assert_eq!(mixed.triangle_count(), 24);
+        for (a, b) in mixed.buffers().into_iter().zip(solid.buffers()) {
+            assert!(a == b, "different GPU data for physically identical parts");
+        }
+        for size in [0., -cell, f32::NAN, f32::INFINITY] {
+            assert!(Model::bake_parts(
+                &[
+                    coarse,
+                    Part {
+                        voxel_size_m: size,
+                        ..fine
+                    }
+                ],
+                &poses
+            )
+            .is_err());
+        }
+        Ok(())
+    }
 }

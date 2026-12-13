@@ -1,16 +1,24 @@
 //! Merge coplanar exposed faces of one material into rectangles.
 //! Each vertex keeps the joint index. All instances share these buffers.
-use super::Vertex;
+use super::{Part, Vertex};
 use anyhow::{ensure, Result};
 use glam::Vec3;
 
 pub(super) fn extract(
     part: u32,
-    dims: [u32; 3],
-    cells: &[u8],
+    piece: Part<'_>,
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
 ) -> Result<()> {
+    let Part {
+        dims,
+        cells,
+        voxel_size_m,
+    } = piece;
+    ensure!(
+        voxel_size_m.is_finite() && voxel_size_m > 0.,
+        "invalid crowd voxel size"
+    );
     let dim = dims.map(|d| d as usize);
     let volume = dim.iter().try_fold(1usize, |n, &size| n.checked_mul(size));
     ensure!(
@@ -88,7 +96,7 @@ pub(super) fn extract(
                     let base = vertices.len() as u32;
                     for point in [corner, corner + du, corner + du + dv, corner + dv] {
                         vertices.push(Vertex {
-                            position: (point * crate::VOXEL_SIZE_M as f32).to_array(),
+                            position: (point * voxel_size_m).to_array(),
                             face: u32::from(face) | (a as u32) << 9 | part << 16,
                         });
                     }
@@ -105,10 +113,18 @@ pub(super) fn extract(
 mod tests {
     use super::*;
 
+    fn grid(dims: [u32; 3], cells: &[u8]) -> Part<'_> {
+        Part {
+            dims,
+            cells,
+            voxel_size_m: crate::VOXEL_SIZE_M as f32,
+        }
+    }
+
     #[test]
     fn box_has_six_faces_with_correct_winding() -> Result<()> {
         let (mut vertices, mut indices) = (vec![], vec![]);
-        extract(31, [3, 7, 4], &[9; 84], &mut vertices, &mut indices)?;
+        extract(31, grid([3, 7, 4], &[9; 84]), &mut vertices, &mut indices)?;
         assert_eq!((vertices.len(), indices.len()), (24, 36));
         for face in vertices.chunks_exact(4) {
             let id = face[0].face;
@@ -141,7 +157,7 @@ mod tests {
             }
         }
         let mut faces = Vec::new();
-        extract(0, [3, 3, 2], &input, &mut faces, &mut vec![])?;
+        extract(0, grid([3, 3, 2], &input), &mut faces, &mut vec![])?;
         for f in faces.chunks_exact(4) {
             let edge = |i: usize| {
                 (Vec3::from(f[i].position) - Vec3::from(f[0].position)).length()
@@ -150,7 +166,7 @@ mod tests {
             sum[(f[0].face & 255) as usize] -= (edge(1) * edge(3)).round() as i32;
         }
         assert_eq!(sum, [0; 4]);
-        assert!(extract(0, [u32::MAX; 3], &input, &mut vec![], &mut vec![]).is_err());
+        assert!(extract(0, grid([u32::MAX; 3], &input), &mut vec![], &mut vec![]).is_err());
         Ok(())
     }
 }
