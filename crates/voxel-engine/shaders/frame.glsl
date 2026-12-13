@@ -23,7 +23,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 atmo;        // x = relative Rayleigh density at the eye, y = haze scale height (m), z = haze extinction at the eye (1/m), w = experiment knob
     vec4 ambUp;       // sky irradiance on an up-facing surface, w = environment response
     vec4 ambSide;     // vertical surface, w = star catalogue seed (bits)
-    vec4 ambDown;     // ... on a down-facing surface (ground bounce)
+    vec4 ambDown;     // ground bounce, w = isotropic multiple scattering phase
     vec4 light;       // x = frame counter for the cache's stamps, y = request queue capacity, z = samples to converge, w = temporal start enabled
     vec4 light2;      // x = refinement samples per frame (budget), y = camera exactly at rest, z = ... for this many jitter cycles, w = the eye is in transparent matter (under water)
     vec4 tops;        // x = top of near content (voxels), y = top of far content (far units), z = camera travel since last frame (voxels), w = distance from the camera to the nearest content (voxels)

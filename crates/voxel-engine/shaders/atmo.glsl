@@ -24,19 +24,16 @@ float pathDensity(float rho0, float dy, float H, float len) {
     return rho0 * len * k;
 }
 
-// In-scattered sun light per unit of extinction along view direction d,
-// from camera altitude `alt`.
-vec3 atmoSource(vec3 d) {
-    vec3 betaR = BETA_R * pc.atmo.x;
-    float betaM = pc.atmo.z;
+// Phase functions weighted by the two optical paths. Aerosols drop
+// out much sooner than air on an upward ray. The mean optical depth
+// supplies an isotropic second scattering term even opposite the sun.
+vec3 atmoSource(vec3 d, vec3 ray, float mist) {
     float mu = dot(d, pc.sun.xyz);
     float pR = 0.0596831 * (1.0 + mu * mu);
     const float g = 0.76;
     float pM = 0.0795775 * (1.0 - g * g) / pow(1.0 + g * g - 2.0 * g * mu, 1.5);
-    vec3 s = pc.sunColor.rgb * (betaR * pR + vec3(betaM * pM)) / (betaR + vec3(betaM));
-    // multiple scattering: a soft, slightly desaturated lift
-    float ms = dot(s, vec3(0.2126, 0.7152, 0.0722));
-    return s * 1.15 + vec3(ms) * 0.35;
+    vec3 phase = (ray * pR + vec3(mist * pM)) / max(ray + vec3(mist), vec3(1e-25));
+    return pc.sunColor.rgb * (phase + vec3(pc.ambDown.w));
 }
 
 // Fixed world directions, with no pole, face seam or camera translation.
@@ -149,10 +146,20 @@ vec3 highCloud(vec3 sky, vec3 d, float mu) {
 // Radiance of the open sky in direction d (times pi, the engine's unit).
 vec3 skyRadiance(vec3 d) {
     if (pc.backdrop.w >= 0.0) return spaceSky(d);
-    vec3 src = atmoSource(d);
     float m = airMass(d.y);
-    vec3 tau = BETA_R * pc.atmo.x * H_R * m + vec3(pc.atmo.z * pc.atmo.y * m);
-    vec3 col = src * (1.0 - exp(-tau)) * PI;
+    vec3 ray = BETA_R * pc.atmo.x;
+    float mist = pc.atmo.z * pc.atmo.y;
+    // A grazing ray sees the local mixture until it can cross the
+    // haze layer within one optical depth. Keep that limit continuous
+    // with the view of distant ground.
+    float share = smoothstep(0., max(mist, 0.08), d.y);
+    vec3 src = atmoSource(d, ray * mix(pc.atmo.y, H_R, share), mist);
+    vec3 vertical = ray * H_R + vec3(mist);
+    // Estimate incident light halfway up the visible column. The
+    // surface sun has crossed the entire column. Bound the correction
+    // for an opaque atmosphere, where the lower light may round to zero.
+    vec3 lift = min(vec3(4.), vertical * (0.5 * share * airMass(pc.sun.y)));
+    vec3 col = src * exp(lift) * (1.0 - exp(-vertical * m)) * PI;
     // below the horizon: fade to a dim ground haze
     float below = clamp(-d.y * 6.0, 0.0, 1.0);
     col = mix(col, col * vec3(0.55, 0.57, 0.60), below);
@@ -168,9 +175,10 @@ vec3 skyRadiance(vec3 d) {
 // along direction d: extinction plus in-scattering over the actual path.
 vec3 aerialPerspective(vec3 col, vec3 d, float len) {
     if (pc.backdrop.w >= 0.0) return col;
-    vec3 src = atmoSource(d);
-    vec3 tau = BETA_R * pathDensity(pc.atmo.x, d.y, H_R, len)
-        + vec3(pathDensity(pc.atmo.z, d.y, pc.atmo.y, len));
+    vec3 ray = BETA_R * pathDensity(pc.atmo.x, d.y, H_R, len);
+    float mist = pathDensity(pc.atmo.z, d.y, pc.atmo.y, len);
+    vec3 src = atmoSource(d, ray, mist);
+    vec3 tau = ray + vec3(mist);
     vec3 trans = exp(-tau);
     return col * trans + src * (1.0 - trans) * PI;
 }

@@ -1806,7 +1806,7 @@ impl TraceRenderer {
             ],
             amb_up: sky.amb_up.extend(self.environment_response(setup)).to_array(),
             amb_side: sky.amb_side.extend(f32::from_bits(self.env.backdrop.map_or(0, |b| b.seed))).to_array(),
-            amb_down: sky.amb_down.extend(0.0).to_array(),
+            amb_down: sky.amb_down.extend(sky.secondary(&self.env)).to_array(),
             light: [
                 (self.frame_index & 0x7FFFF) as f32,
                 REQ_CAPACITY as f32,

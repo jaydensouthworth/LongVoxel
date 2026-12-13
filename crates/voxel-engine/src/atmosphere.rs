@@ -88,6 +88,19 @@ pub struct SkyTerms {
     pub amb_down: Vec3,
 }
 
+// Isotropic redistribution after a second scatter. Approximate the
+// chance of a second interaction over two vertical optical depths.
+// Evaluate once per frame rather than in the surface and reflection rays.
+fn diffuse_phase(depth: f32) -> f32 {
+    (1. - (-2. * depth).exp()) * 0.079_577_5
+}
+
+impl SkyTerms {
+    pub(crate) fn secondary(&self, env: &Environment) -> f32 {
+        diffuse_phase(BETA_R.y * self.air_density * H_R + self.haze_extinction * env.haze_height)
+    }
+}
+
 fn air_mass(sy: f32) -> f32 {
     let sy = sy.max(0.0);
     1.0 / (sy + 0.025 * (-11.0 * sy).exp())
@@ -117,16 +130,22 @@ fn sky_radiance(
     beta_r: Vec3,
     beta_m: f32,
     e_sun: Vec3,
+    secondary: f32,
 ) -> Vec3 {
     let mu = d.dot(env.sun_dir);
     let p_r = 0.059_683_1 * (1.0 + mu * mu);
     let g = 0.76f32;
     let p_m = 0.079_577_5 * (1.0 - g * g) / (1.0 + g * g - 2.0 * g * mu).powf(1.5);
-    let s = e_sun * (beta_r * p_r + Vec3::splat(beta_m * p_m)) / (beta_r + Vec3::splat(beta_m));
-    let ms = s.dot(Vec3::new(0.2126, 0.7152, 0.0722));
-    let src = s * 1.15 + Vec3::splat(ms) * 0.35;
-    let tau = beta_r * H_R * m + Vec3::splat(beta_m * env.haze_height * m);
-    src * (Vec3::ONE - vexp(-tau)) * std::f32::consts::PI
+    let mist = beta_m * env.haze_height;
+    let t = (d.y / mist.max(0.08)).clamp(0., 1.);
+    let share = t * t * (3. - 2. * t);
+    let ray = beta_r * (env.haze_height + share * (H_R - env.haze_height));
+    let phase = (ray * p_r + Vec3::splat(mist * p_m))
+        / (ray + Vec3::splat(mist)).max(Vec3::splat(1e-25));
+    let src = e_sun * (phase + Vec3::splat(secondary));
+    let vertical = beta_r * H_R + Vec3::splat(mist);
+    let lift = (vertical * (0.5 * share * air_mass(env.sun_dir.y))).min(Vec3::splat(4.));
+    src * vexp(lift) * (Vec3::ONE - vexp(-vertical * m)) * std::f32::consts::PI
 }
 
 /// Integrate the model for a camera at `alt` meters.
@@ -145,6 +164,7 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
     let haze_density = (-(alt - HAZE_REF_ALT) / env.haze_height).exp();
     let beta_r = BETA_R * air_density;
     let haze_extinction = env.haze * haze_density;
+    let secondary = diffuse_phase(BETA_R.y * air_density * H_R + haze_extinction * env.haze_height);
     let tau = (BETA_R * H_R * air_density + Vec3::splat(env.haze * env.haze_height * haze_density))
         * air_mass(env.sun_dir.y);
     // Thin ice cloud redistributes some direct light into the sky.
@@ -166,7 +186,7 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
     };
     let (sky_dirs, ground_dirs) = SKY_DIRECTIONS.split_at(SAMPLE_COUNT / 2);
     for &(d, m) in sky_dirs {
-        let l = sky_radiance(env, d, m, beta_r, haze_extinction, sun_color) + scatter;
+        let l = sky_radiance(env, d, m, beta_r, haze_extinction, sun_color, secondary) + scatter;
         up += l * d.y;
         add_side(&mut side, d, l);
     }
@@ -194,6 +214,35 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Looking up from dusty ground, the same column of haze gives
+    /// the same result regardless of how near the ground it settles.
+    #[test]
+    fn thin_haze_layer_does_not_hide_clear_air_above_it() {
+        let air = Environment { haze: 0.0002, haze_height: 900., ..Environment::default() };
+        let high = Environment { haze: 0.00005, haze_height: 3600., ..air };
+        let zenith = |env: Environment| {
+            let x = sky_terms(&env, HAZE_REF_ALT);
+            sky_radiance(
+                &env, Vec3::Y, air_mass(1.), x.air_density * BETA_R,
+                x.haze_extinction, x.sun_color, x.secondary(&env),
+            )
+        };
+        let low = zenith(air);
+        assert!((low - zenith(high)).abs().max_element() < 1e-6);
+        assert!(low.z > low.x * 1.5 && low.z > 0.06, "{low:?}");
+    }
+
+    #[test]
+    fn a_vacuum_scatter_path_is_finite_and_dark() {
+        let env = Environment { haze: 0., ..Environment::default() };
+        let s = sky_terms(&env, 1e6);
+        let outside = sky_radiance(
+            &env, Vec3::Y, air_mass(1.), s.air_density * BETA_R,
+            s.haze_extinction, s.sun_color, s.secondary(&env),
+        );
+        assert_eq!(outside, Vec3::ZERO);
+    }
 
     #[test]
     fn ground_reflects_sun_and_sky_into_shade() {
