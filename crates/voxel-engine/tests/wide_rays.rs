@@ -280,3 +280,77 @@ fn clear_surface_survives_averaged_and_collapsed_cells() -> Result<()> {
         Ok(())
     })
 }
+
+// The visible sides of a 45 degree wall alternate -X and -Z. A low
+// sun passes along the wall. Both sides should sample the sky outside
+// the same plane. Sampling the two cube hemispheres leaves dark bars.
+#[test]
+#[ignore = "requires Vulkan"]
+fn an_oblique_wall_keeps_daylight_across_voxel_steps() -> Result<()> {
+    struct Wall;
+    impl VoxelSource for Wall {
+        fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
+            let front = o[0] + o[2];
+            if front + 2 * size <= 256 || front >= 264 {
+                RegionClass::Empty
+            } else {
+                RegionClass::Mixed
+            }
+        }
+        fn sample_block(
+            &self,
+            o: [i64; 3],
+            d: i64,
+            mats: &mut [u8; 64],
+            axis: &mut [f32; 3],
+        ) -> u64 {
+            assert_eq!(d, 1);
+            *axis = glam::Vec3::new(-1., 0., -1.).normalize().to_array();
+            mats.fill(1);
+            let mut mask = 0;
+            for i in 0..64 {
+                let xz = o[0] + o[2] + (i & 3) + (i >> 4);
+                if (256..264).contains(&xz) {
+                    mask |= 1u64 << i;
+                }
+            }
+            mask
+        }
+    }
+    let mut materials = MaterialRegistry::new();
+    materials.set(1, "wall", Material::planar([0.54, 0.49, 0.44], 0., 0.));
+    with_world(320, 160, &Wall, &materials, |gpu, view, mut frame| {
+        view.inner.set_environment(Environment {
+            sun_dir: glam::Vec3::new(-1., 0.31, 0.65).normalize(),
+            ..Environment::default()
+        });
+        frame.debug = 0.;
+        frame.camera = Camera {
+            pos: DVec3::new(5.4, 8., 5.4),
+            yaw: std::f32::consts::FRAC_PI_4,
+            pitch: 0.,
+            fov_y: 0.6,
+        };
+        for _ in 0..48 {
+            view.render(gpu, &frame)?;
+        }
+        let pixels = view.read_pixels(gpu)?;
+        let mut values: Vec<_> = (48..272)
+            .map(|x| {
+                (28..132)
+                    .map(|y| pixels[4 * (y * 320 + x) + 1] as u32)
+                    .sum::<u32>()
+                    / 104
+            })
+            .collect();
+        values.sort_unstable();
+        let lo = values[22];
+        let hi = values[201];
+        eprintln!("wall = {lo} .. {hi}");
+        anyhow::ensure!(
+            lo > 70 && hi - lo < 12,
+            "striped wall, columns span {lo}..{hi}"
+        );
+        Ok(())
+    })
+}

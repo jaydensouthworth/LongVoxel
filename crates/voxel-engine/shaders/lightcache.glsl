@@ -230,7 +230,9 @@ struct LightReq {
     vec4 posS;  // xyz = surface point (voxels, tree space), w = texel size
     vec4 nrmC;  // xyz = normal to leave the surface along, w = hit cell size
     uint slot;
-    uint flags; // bit 0 = far tree, bit 1 = per-face texel, bit 2 = foliage voxel (posS = its centre)
+    // Bit 0 selects the far tree. Bits 1..3 are mutually exclusive
+    // near samples, respectively cube face, foliage centre, wall plane.
+    uint flags;
     uint seed;
     uint pad;
 };

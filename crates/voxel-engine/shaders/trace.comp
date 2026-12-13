@@ -496,7 +496,7 @@ void main() {
     uint flags = hit.matId == 0u ? 0u : materials[hit.matId].flags;
     bool hard = (flags & MAT_HARD_FACES) != 0u;
     bool planar = planarSide(flags, hit.normal, nodeN);
-    if (planar) faceness *= 0.12;
+    if (planar) faceness = 0.;
     vec3 n = hard
         ? normalize(mix(nodeN, hit.normal, faceness))
         : normalize(nodeN + hit.normal * ((hit.foliage ? 0.2 : 0.4) * faceness));
@@ -641,9 +641,12 @@ void main() {
                 if (idx < uint(pc.light.y)) {
                     LightReq r;
                     r.posS = vec4(volumetric ? cellMid : litAt, s);
-                    r.nrmC = vec4(perFace ? hit.normal : litN, litCs);
+                    // Planar walls need the same incident hemisphere
+                    // on both halves of a voxel stair. Keep the near
+                    // texel budget and the geometric lamp receiver.
+                    r.nrmC = vec4(perFace ? (planar ? nodeN : hit.normal) : litN, litCs);
                     r.slot = slot;
-                    r.flags = tree | (perFace ? 2u : 0u) | (volumetric ? 4u : 0u);
+                    r.flags = tree | (perFace ? (planar ? 8u : 2u) : 0u) | (volumetric ? 4u : 0u);
                     r.seed = rng;
                     r.pad = localFace ? lcReceiver(face, hard, planar, nodeN) : 0u;
                     reqs[idx] = r;

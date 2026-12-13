@@ -81,7 +81,7 @@ void main() {
     vec3 nrm = r.nrmC.xyz;
     uvec2 v = lcValue(r.slot);
     uint cnt = v.y & 0xFFu;
-    float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
+    float want = (r.flags & 14u) != 0u ? pc.light.z : lcCoarseWant();
     bool relighting = (v.y & LC_SUN_COUNT) != 0u;
     bool lampMoved = (v.y & LC_LAMP) != 0u;
     v.y &= ~LC_LAMP;
