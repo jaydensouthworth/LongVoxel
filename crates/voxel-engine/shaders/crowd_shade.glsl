@@ -25,7 +25,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     // Material tables follow the last view in the same read-only buffer.
     uint variant = style >> 17u;
     if (variant != 0u) {
-        uint base = 16u * 9u * 16u * 1028u + (variant - 1u) * 64u;
+        uint base = 16u * 9u * cp.phases * 1028u + (variant - 1u) * 64u;
         uint ids = views[base + (material >> 2u)];
         material = (ids >> ((material & 3u) * 8u)) & 255u;
     }

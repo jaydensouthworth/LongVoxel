@@ -52,6 +52,7 @@ pub struct Model {
     indices: Vec<u32>,
     joints: Vec<Joint>,
     atlas: Vec<u32>,
+    phases: usize,
     center_y: f32,
     radius: f32,
     width: f32,
@@ -69,16 +70,37 @@ impl Model {
                 voxel_size_m: crate::VOXEL_SIZE_M as f32,
             }),
             poses,
+            atlas::PHASES,
         )
     }
 
     /// Like [Self::bake], with independent voxel sizes for each piece.
     /// Provide one [Pose] per part for each sample in sample-major order.
     pub fn bake_parts(parts: &[Part<'_>], poses: &[Pose]) -> Result<Self> {
-        Self::build(parts.iter().copied(), poses)
+        Self::bake_parts_with_phases(parts, poses, atlas::PHASES)
     }
 
-    fn build<'a>(parts: impl ExactSizeIterator<Item = Part<'a>>, poses: &[Pose]) -> Result<Self> {
+    /// Select the number of poses used for distant images and projected
+    /// shadows (1, 2, 4, 8, or 16). All [SAMPLES] joint poses still drive
+    /// close geometry. A phase costs about 578 KiB per model. Rigid models
+    /// always share a single phase, including when using [Self::bake].
+    pub fn bake_parts_with_phases(
+        parts: &[Part<'_>],
+        poses: &[Pose],
+        phases: usize,
+    ) -> Result<Self> {
+        Self::build(parts.iter().copied(), poses, phases)
+    }
+
+    fn build<'a>(
+        parts: impl ExactSizeIterator<Item = Part<'a>>,
+        poses: &[Pose],
+        phases: usize,
+    ) -> Result<Self> {
+        ensure!(
+            phases.is_power_of_two() && phases <= atlas::PHASES,
+            "invalid number of directional phases"
+        );
         let count = parts.len();
         ensure!((1..=MAX_PARTS).contains(&count), "invalid crowd part count");
         ensure!(
@@ -121,7 +143,13 @@ impl Model {
             radius > 0. && radius.is_finite() && center_y.is_finite(),
             "invalid crowd extent"
         );
+        let rigid = poses
+            .iter()
+            .skip(count)
+            .zip(poses)
+            .all(|(a, b)| a.rotation == b.rotation && a.translation == b.translation);
         let mut model = Model {
+            phases: if rigid { 1 } else { phases },
             vertices,
             indices,
             joints,
@@ -156,7 +184,7 @@ impl Model {
     }
 
     fn palettes(&self) -> u16 {
-        ((self.atlas.len() - atlas::PALETTE_OFFSET) / 64) as u16
+        ((self.atlas.len() - atlas::words(self.phases)) / 64) as u16
     }
 
     pub(crate) fn buffers(&self) -> [&[u8]; 4] {
@@ -170,6 +198,11 @@ impl Model {
 
     pub(crate) fn radius(&self) -> f32 {
         self.radius
+    }
+
+    /// Actual number of animation steps in the directional image atlas.
+    pub fn view_phases(&self) -> usize {
+        self.phases
     }
 
     pub fn part_count(&self) -> usize {

@@ -8,6 +8,7 @@ layout(push_constant) uniform CrowdPass {
     uint parts;
     uint first;
     vec2 extent; // horizontal radius and vertical half extent
+    uint phases;
 } cp;
 
 struct Unit {
@@ -40,7 +41,7 @@ uint viewOf(Unit u, vec3 toward, vec3 right) {
     float s = dot(u.heading, right.xz);
     uint yaw = uint(int(round(atan(s,c) * (16.0 / 6.28318530718)))) & 15u;
     uint elev = uint(round(asin(clamp(toward.y, -1., 1.)) * (8.0 / 3.14159265359) + 4.0));
-    uint phase = uint(round(fract(u.phase) * 16.0)) & 15u;
+    uint phase = uint(round(fract(u.phase) * float(cp.phases))) & (cp.phases - 1u);
     return ((phase * 9u + elev) * 16u + yaw) * 1028u;
 }
 

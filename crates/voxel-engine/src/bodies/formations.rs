@@ -87,12 +87,13 @@ struct Resident {
     center_y: f32,
     radius: f32,
     parts: u32,
+    phases: u32,
     extent: [f32; 2],
     ranges: [Range; 2],
 }
 
 impl Resident {
-    fn params(&self, first: u32) -> [u32; 6] {
+    fn params(&self, first: u32) -> [u32; 7] {
         [
             self.center_y.to_bits(),
             self.radius.to_bits(),
@@ -100,6 +101,7 @@ impl Resident {
             first,
             self.extent[0].to_bits(),
             self.extent[1].to_bits(),
+            self.phases,
         ]
     }
 
@@ -167,6 +169,7 @@ impl Resident {
             center_y: source.center_y(),
             radius: source.radius(),
             parts: source.part_count() as u32,
+            phases: source.view_phases() as u32,
             extent: [source.half_size().x, source.half_size().y],
             ranges: Default::default(),
         })

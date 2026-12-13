@@ -14,8 +14,9 @@ pub(super) const PHASES: usize = 16;
 // Four floats describe the image rectangle about the model's centre.
 // See shaders/crowd.glsl for matching addressing and orientation.
 const WORDS: usize = 4 + SIDE * SIDE;
-const VIEWS: usize = AZIMUTHS * ELEVATIONS * PHASES;
-pub(super) const PALETTE_OFFSET: usize = VIEWS * WORDS;
+pub(super) const fn words(phases: usize) -> usize {
+    AZIMUTHS * ELEVATIONS * phases * WORDS
+}
 
 #[derive(Clone, Copy)]
 struct Basis {
@@ -69,7 +70,7 @@ fn image(
     quads: &mut Vec<Quad>,
     out: &mut [u32],
 ) -> Result<()> {
-    let frame = phase * (SAMPLES / PHASES) * model.part_count();
+    let frame = phase * (SAMPLES / model.phases) * model.part_count();
     let mut low = Vec2::splat(f32::INFINITY);
     let mut high = -low;
     quads.clear();
@@ -149,7 +150,7 @@ fn image(
 }
 
 pub(super) fn bake(model: &Model) -> Result<Vec<u32>> {
-    let mut views = vec![0u32; WORDS * VIEWS];
+    let mut views = vec![0u32; words(model.phases)];
     views.par_chunks_mut(WORDS).enumerate().try_for_each_init(
         Vec::new,
         |quads, (index, out)| {
@@ -168,6 +169,38 @@ mod tests {
     use glam::DVec3;
 
     #[test]
+    fn fewer_view_phases_keep_the_sampled_images_and_joint_data() -> Result<()> {
+        let parts = [crate::crowd::Part {
+            dims: [2, 1, 1],
+            cells: &[1, 12],
+            voxel_size_m: 0.1,
+        }];
+        let poses = std::array::from_fn::<_, SAMPLES, _>(|i| Pose {
+            rotation: Quat::from_rotation_y(i as f32 * 0.08),
+            translation: Vec3::new(-0.1, i as f32 / 100., -0.05),
+        });
+        let full = Model::bake_parts(&parts, &poses)?;
+        assert_eq!(full.view_phases(), PHASES);
+        for n in [0, 3, PHASES * 2] {
+            assert!(Model::bake_parts_with_phases(&parts, &poses, n).is_err());
+        }
+        for n in [1, 2, 4, 8] {
+            let mut m = Model::bake_parts_with_phases(&parts, &poses, n)?;
+            assert_eq!(m.view_phases(), n);
+            assert_eq!(m.buffers()[0], full.buffers()[0]);
+            assert_eq!(full.bytes() - m.bytes(), 4 * words(PHASES - n));
+            for (i, image) in m.atlas.chunks_exact(words(1)).enumerate() {
+                let j = words(i * PHASES / n);
+                assert_eq!(image, &full.atlas[j..j + words(1)]);
+            }
+            assert_eq!(m.add_palette(&[[1, 12]])?, 1);
+            assert_eq!(m.palettes(), 1);
+            assert_eq!(m.atlas[words(n)] >> 8 & 255, 12);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn depth_tracks_the_nearest_material_on_all_six_sides() -> Result<()> {
         let mut grid = [0u8; 8];
         for (i, v) in grid.iter_mut().enumerate() {
@@ -182,7 +215,9 @@ mod tests {
         assert_eq!(palette, 1);
         assert!(m.add_palette(&[[1, 0]]).is_err());
         assert_eq!(m.add_palette(&[[1, 7]])?, 2);
-        for (data, expected) in m.atlas[PALETTE_OFFSET..]
+        assert_eq!(m.view_phases(), 1);
+        assert_eq!(m.atlas.len(), words(1) + 128);
+        for (data, expected) in m.atlas[words(1)..]
             .chunks_exact(64)
             .zip([[0, 139, 239, 49], [0, 7, 5, 255]])
         {
