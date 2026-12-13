@@ -49,6 +49,18 @@ pub(super) fn extract(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
 ) -> Result<()> {
+    extract_split(part, piece, [&[]; 3], vertices, indices)
+}
+
+// Break planes make sure a change of slope in a shaped grid is
+// represented on both sides of a greedy edge.
+pub(super) fn extract_split(
+    part: u32,
+    piece: Part<'_>,
+    breaks: [&[u32]; 3],
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+) -> Result<()> {
     let Part {
         dims,
         cells,
@@ -102,11 +114,14 @@ pub(super) fn extract(
                         continue;
                     }
                     let mut w = 1;
-                    while x + w < width && mask[start + w] == face {
+                    while x + w < width
+                        && mask[start + w] == face
+                        && !breaks[u].contains(&((x + w) as u32))
+                    {
                         w += 1;
                     }
                     let mut h = 1;
-                    while y + h < height {
+                    while y + h < height && !breaks[v].contains(&((y + h) as u32)) {
                         let s = start + h * width;
                         if mask[s..s + w].iter().any(|&k| k != face) {
                             break;

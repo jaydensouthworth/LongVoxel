@@ -190,6 +190,21 @@ terrain, props and closer units can hide the silhouette. The material swap
 and selection highlight are per instance. Camera subtraction happens in
 double precision. Both paths draw in the same reverse-Z pass as bodies.
 
+For close features, call `Model::refine(error_m, |surface| ...)` after
+baking. Stamp one or more finer voxel grids on any joint. The first
+stamp replaces that joint's rectangles, while the other joints share
+their base vertices. Map grid corners to local positions relative to
+the original joint's low corner. List grid planes where the slope
+changes so a greedy face stays within one section. A tilted block, for
+example, can use a rotation and an empty list on all three axes.
+
+Choose `error_m` in metres from the difference between the surfaces.
+A model whose nearest bounding point projects that distance to more
+than one pixel uses the refined surface in the geometry pass. Both
+resolutions use the same instance, pose, lighting and shadow data.
+`Model::triangle_count` reports the fine count, `base_triangles` the
+original count. `Frame::geometry_triangles` counts the actual draws.
+
 The viewer logs detailed, distant and culled counts. Submitted counts
 include units occluded by geometry. Frustum rejection never suspends a
 unit's simulation. Sun visibility is sampled from the voxel tree and

@@ -424,6 +424,22 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
         1,
         &[0.6],
     )?;
+    // A finer patch with a canted upper half. The palette and the
+    // overhead shadow must work on all three surfaces.
+    model.refine(0.013, |near| {
+        let grid = Part {
+            dims: [4, 8, 4],
+            cells: &[223; 128],
+            voxel_size_m: 0.125,
+        };
+        near.stamp(0, grid, 0.24, [&[], &[4], &[]], |[x, y, z]| {
+            Vec3::new(
+                x as f32,
+                y as f32,
+                z as f32 + 0.025 * y.saturating_sub(4) as f32,
+            ) * 0.125
+        })
+    })?;
     let blue = model.add_palette(&[[223, 224]])?;
     for (id, albedo) in [
         (223, Vec3::new(0.65, 0.08, 0.05)),
@@ -447,7 +463,7 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
     sky.sun_dir = Vec3::new(-1., 1., 0.).normalize();
     r.inner.set_environment(sky);
     r.set_crowd(&mut gpu, &models, 7)?;
-    for range in [4., 31.] {
+    for range in [4., 11., 31.] {
         let mut samples = Vec::new();
         for (name, at, palette) in [
             ("red", site, 0),
@@ -473,7 +489,17 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
                 Vec2::ZERO,
                 palette,
             );
-            assert_eq!(f.counts().geometry, usize::from(range < 10.));
+            assert_eq!(f.counts().geometry, usize::from(range < 20.));
+            assert_eq!(
+                f.geometry_triangles(&models),
+                if range < 6. {
+                    20
+                } else if range < 20. {
+                    12
+                } else {
+                    0
+                }
+            );
             let pixels = draw(&mut r, &gpu, camera, Some(&f), name)?;
             let mut rgb = [0u32; 3];
             for y in 202..205 {

@@ -74,6 +74,7 @@ impl Pipelines {
 #[derive(Default, Clone, Copy)]
 struct Range {
     first: u32,
+    refined: u32,
     detail: u32,
     distant: u32,
 }
@@ -84,6 +85,7 @@ struct Resident {
     vertex_offset: u64,
     index_offset: u64,
     count: u32,
+    fine_start: u32,
     center_y: f32,
     radius: f32,
     parts: u32,
@@ -178,6 +180,7 @@ impl Resident {
             vertex_offset,
             index_offset,
             count: (indices.len() / size_of::<u32>()) as u32,
+            fine_start: source.fine_start(),
             center_y: source.center_y(),
             radius: source.radius(),
             parts: source.part_count() as u32,
@@ -352,17 +355,22 @@ impl CrowdDraw {
             .instances
             .mapped_slice_mut()
             .context("crowd buffer is not mapped")?;
-        for (model, (stride, [near, far])) in self.models.iter_mut().zip(frame.buffers()) {
+        for (model, (stride, [refined, near, far])) in self.models.iter_mut().zip(frame.buffers()) {
             ensure!(
                 stride == 0 || stride == model.parts as usize,
                 "crowd pose does not match the installed skeleton"
             );
+            ensure!(
+                refined.is_empty() || model.fine_start > 0,
+                "missing fine crowd surface"
+            );
             model.ranges[parity] = Range {
                 first: first as u32,
-                detail: (near.len() / bytes) as u32,
+                refined: (refined.len() / bytes) as u32,
+                detail: ((refined.len() + near.len()) / bytes) as u32,
                 distant: (far.len() / bytes) as u32,
             };
-            for data in [near, far] {
+            for data in [refined, near, far] {
                 let start = first * bytes;
                 dst[start..start + data.len()].copy_from_slice(data);
                 first += data.len() / bytes;
@@ -392,10 +400,17 @@ impl CrowdDraw {
         let lit = bodies.point_lights[parity];
         unsafe {
             d.cmd_push_constants(cb, layout, STAGES, 0, bytemuck::bytes_of(&pass));
-            d.cmd_push_constants(cb, layout, STAGES, 44, bytemuck::bytes_of(&self.sight[parity]));
+            d.cmd_push_constants(
+                cb,
+                layout,
+                STAGES,
+                44,
+                bytemuck::bytes_of(&self.sight[parity]),
+            );
             for m in &self.models {
                 let Range {
                     first,
+                    refined,
                     detail,
                     distant,
                 } = m.ranges[parity];
@@ -431,7 +446,24 @@ impl CrowdDraw {
                         m.index_offset,
                         vk::IndexType::UINT32,
                     );
-                    d.cmd_draw_indexed(cb, m.count, detail, 0, 0, first);
+                    if refined != 0 {
+                        d.cmd_draw_indexed(
+                            cb,
+                            m.count - m.fine_start,
+                            refined,
+                            m.fine_start,
+                            0,
+                            first,
+                        );
+                    }
+                    if detail > refined {
+                        let base = if m.fine_start == 0 {
+                            m.count
+                        } else {
+                            m.fine_start
+                        };
+                        d.cmd_draw_indexed(cb, base, detail - refined, 0, 0, first + refined);
+                    }
                 }
                 if distant > 0 {
                     d.cmd_bind_pipeline(

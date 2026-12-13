@@ -1,12 +1,14 @@
-//! Instanced voxel characters. The asset owns one surface mesh, a sampled
+//! Instanced voxel characters. The asset owns voxel surfaces, a sampled
 //! joint palette and a set of directional depth images derived from the
 //! same mesh. A shared animation costs only one instance record per
 //! character. Nearby actors can additionally stream individual poses.
 mod atlas;
+mod fine;
 mod surface;
 use crate::types::Camera;
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
+pub use fine::FineSurface;
 use glam::{DVec3, Quat, Vec2, Vec3, Vec3A};
 
 /// One sample of a part's rigid transform, from its model's low corner
@@ -137,6 +139,7 @@ pub struct Part<'a> {
 pub struct Model {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
+    fine: Option<fine::Level>,
     joints: Vec<Joint>,
     atlas: Vec<u32>,
     phases: usize,
@@ -263,6 +266,7 @@ impl Model {
             phases: if rigid { 1 } else { phases },
             vertices,
             indices,
+            fine: None,
             joints,
             center_y,
             radius,
@@ -358,8 +362,21 @@ impl Model {
     pub fn part_count(&self) -> usize {
         self.joints.len() / SAMPLES
     }
+    /// Triangle count of the nearest surface.
     pub fn triangle_count(&self) -> usize {
-        self.indices.len() / 3
+        (self.indices.len() - self.fine_start() as usize) / 3
+    }
+
+    pub(crate) fn fine_start(&self) -> u32 {
+        self.fine.as_ref().map_or(0, |level| level.start)
+    }
+
+    /// Triangle count of the surface used to make directional views.
+    pub fn base_triangles(&self) -> usize {
+        self.fine
+            .as_ref()
+            .map_or(self.indices.len(), |l| l.start as usize)
+            / 3
     }
     pub fn bytes(&self) -> usize {
         use std::mem::size_of_val;
@@ -422,6 +439,7 @@ impl Counts {
 #[derive(Default)]
 struct Batch {
     posed_stride: usize,
+    refined: Vec<DrawUnit>,
     geometry: Vec<DrawUnit>,
     distant: Vec<DrawUnit>,
 }
@@ -447,11 +465,12 @@ impl Frame {
         bytemuck::cast_slice(&self.poses)
     }
 
-    pub(crate) fn buffers(&self) -> impl ExactSizeIterator<Item = (usize, [&[u8]; 2])> {
+    pub(crate) fn buffers(&self) -> impl ExactSizeIterator<Item = (usize, [&[u8]; 3])> {
         self.batches.iter().map(|batch| {
             (
                 batch.posed_stride,
                 [
+                    bytemuck::cast_slice(&batch.refined),
                     bytemuck::cast_slice(&batch.geometry),
                     bytemuck::cast_slice(&batch.distant),
                 ],
@@ -465,13 +484,19 @@ impl Frame {
         self.batches
             .iter()
             .zip(models)
-            .map(|(b, m)| b.geometry.len() * m.triangle_count())
+            .map(|(b, m)| {
+                b.geometry.len() * m.base_triangles() + b.refined.len() * m.triangle_count()
+            })
             .sum()
     }
 
     pub fn counts(&self) -> Counts {
         Counts {
-            geometry: self.batches.iter().map(|b| b.geometry.len()).sum(),
+            geometry: self
+                .batches
+                .iter()
+                .map(|b| b.geometry.len() + b.refined.len())
+                .sum(),
             distant: self.batches.iter().map(|b| b.distant.len()).sum(),
             culled: self.culled,
         }
@@ -480,6 +505,7 @@ impl Frame {
     pub fn clear(&mut self) {
         for b in &mut self.batches {
             b.geometry.clear();
+            b.refined.clear();
             b.posed_stride = 0;
             b.distant.clear();
         }
@@ -639,11 +665,8 @@ impl Collector<'_> {
         let center = delta + Vec3A::Y * m.center_y;
         let z = self.forward.dot(center);
         let screen = Vec2::new(self.right.dot(center), self.up.dot(center)).abs();
-        let radius = if pose.is_some() {
-            m.radius + m.pose_margin
-        } else {
-            m.radius
-        };
+        let radius = m.fine.as_ref().map_or(m.radius, |l| l.radius)
+            + if pose.is_some() { m.pose_margin } else { 0. };
         let limit = self.tan * z + self.margin * radius;
         if z < -radius || screen.cmpgt(limit).any() {
             self.frame.culled += 1;
@@ -668,7 +691,14 @@ impl Collector<'_> {
                     motion = LIVE | (sample << 24) | start as u32;
                 }
             }
-            &mut batch.geometry
+            if m.fine
+                .as_ref()
+                .is_some_and(|l| z - radius < l.error_m * 32. * self.detail)
+            {
+                &mut batch.refined
+            } else {
+                &mut batch.geometry
+            }
         } else {
             &mut batch.distant
         };
