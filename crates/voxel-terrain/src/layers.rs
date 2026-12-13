@@ -144,6 +144,7 @@ pub struct Layers {
     low: i32,
     high: i32,
     normal: [f32; 3],
+    terrain: Option<(i64, [f32; 3])>,
 }
 impl Layers {
     /// Visit columns in Z major, X minor order. Positions passed to the
@@ -157,6 +158,7 @@ impl Layers {
     ) {
         assert!(step > 0);
         self.spans.clear();
+        self.terrain = None;
         self.low = i32::MAX;
         self.high = i32::MIN;
         let mut grad = vec3(0., 20. * step as f32, 0.);
@@ -216,6 +218,44 @@ impl Layers {
         i64::from(low) - (step * 2).max(grade + step)
     }
 
+    /// Paint a shell with an independent shading surface. The callback
+    /// returns both the conservative cut used by [Self::build_shell] and
+    /// the continuous ground elevation in voxel units, before rounding.
+    /// Higher blocks retain the canopy or roof normal. Neither the
+    /// shell cut nor occupancy depends on the shading information.
+    pub fn build_relief(
+        &mut self,
+        x: i64,
+        z: i64,
+        step: i64,
+        base: i32,
+        mut paint: impl FnMut(i64, i64, &mut Pillar<'_>) -> (i32, f64),
+    ) -> i64 {
+        let mut highest = f64::NEG_INFINITY;
+        let mut datum = 0.;
+        let mut grad = vec3(0., 20. * step as f32, 0.);
+        let mut i = 0;
+        let cut = self.build_shell(x, z, step, base, |a, b, c| {
+            let (bottom, elevation) = paint(a, b, c);
+            if i == 0 {
+                datum = elevation;
+            }
+            let delta = (elevation - datum) as f32;
+            grad.x += (1.5 - (i % 4) as f32) * delta;
+            grad.z += (1.5 - (i / 4) as f32) * delta;
+            highest = highest.max(elevation);
+            i += 1;
+            bottom
+        });
+        if let Some(n) = grad.try_normalize() {
+            // Include the first cell above the ground (fine surface
+            // cover). A separate block of foliage keeps its own slope.
+            let end = (highest.ceil() as i64).saturating_add(step);
+            self.terrain = Some((end, n.to_array()));
+        }
+        cut
+    }
+
     /// Which of 64 consecutive vertical bands contain material in any
     /// column. Band i starts at `y + i * edge`. Exclude whole bands
     /// ending at or below the display cut, as in [Self::child_mask_y].
@@ -266,7 +306,10 @@ impl Layers {
         if y >= self.high as i64 || y + 4 * step <= self.low as i64 {
             return 0;
         }
-        *normal = self.normal;
+        *normal = match self.terrain {
+            Some((end, slope)) if y < end => slope,
+            _ => self.normal,
+        };
         let mut bits = 0;
         let shift = step.trailing_zeros();
         let index = |v: i64| {
@@ -310,6 +353,30 @@ impl Layers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subvoxel_slope_below_a_canopy_leaves_geometry_unchanged() {
+        let mut l = Layers::default();
+        let paint = |x: i64, z: i64, c: &mut Pillar<'_>| {
+            c.fill(0, 24, 3);
+            c.fill(60, 64 - x as i32, 9);
+            (24, 24.0 + 0.09375 * x as f64 - 0.0625 * z as f64)
+        };
+        let cut = l.build_relief(0, 0, 1, 0, paint);
+        let mut normal = [0.; 3];
+        let mut mats = [0; 64];
+        let ground = l.sample(20, 1, &mut mats, &mut normal);
+        let slope = vec3(-0.09375, 1., 0.0625).normalize();
+        assert!(slope.abs_diff_eq(normal.into(), 1e-6));
+        let leaves = l.sample(60, 1, &mut mats, &mut normal);
+        let top = vec3(1., 1., 0.).normalize();
+        assert!(top.abs_diff_eq(normal.into(), 1e-6));
+        let old = l.build_shell(0, 0, 1, 0, |x, z, c| paint(x, z, c).0);
+        assert_eq!(cut, old);
+        assert_eq!(ground, l.sample(20, 1, &mut mats, &mut normal));
+        assert!(top.abs_diff_eq(normal.into(), 1e-6));
+        assert_eq!(leaves, l.sample(60, 1, &mut mats, &mut normal));
+    }
+
     #[test]
     fn occupied_bands_match_detailed_samples_even_across_zero() {
         let mut l = Layers::default();
