@@ -550,6 +550,26 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
                 area >= 80 && worst <= 1,
                 "{range}m {name} area {area}, largest difference {worst}"
             );
+            if posed {
+                // Override an opposite colour on the parent. A library
+                // palette followed by a uniform can also restore red.
+                let dye = if palette == 0 { [224, 223] } else { [0, 0] };
+                assert!(f.begin(&models, camera, SMALL)?.assemble(
+                    0,
+                    1,
+                    actor,
+                    Vec2::ZERO,
+                    blue - palette,
+                    2,
+                    |p| p.with_palette(blue, dye, |place| place(0, pose.into())),
+                ));
+                let tinted = draw(&mut r, &gpu, camera, Some(&f), &format!("trim-{name}"))?;
+                let at = (203 * SMALL[0] as usize + 320) * 4;
+                assert!(painted(&tinted[at..]), "{name} attachment at {range} m");
+                for channel in at..at + 3 {
+                    assert!(worn[channel].abs_diff(tinted[channel]) <= 1);
+                }
+            }
             let mut rgb = [0u32; 3];
             for y in 202..205 {
                 for x in 319..322 {

@@ -82,6 +82,7 @@ impl Section {
 pub struct Assembly<'a> {
     draws: &'a mut [Parts],
     profiles: &'a mut Vec<[[f32; 4]; 4]>,
+    palettes: u16,
     source: usize,
     instance: u32,
     level: usize,
@@ -92,6 +93,36 @@ impl Assembly<'_> {
     #[inline]
     pub fn place(&mut self, part: usize, transform: PartTransform) {
         self.push(part, transform, None)
+    }
+
+    /// Place a group of rigid parts with their own library palette
+    /// and uniform colour substitution. They share the parent's root,
+    /// selection and lighting. The group costs one extra pose slot
+    /// regardless of the number of transforms. An empty group costs none.
+    pub fn with_palette(
+        &mut self,
+        palette: u16,
+        uniform: [u8; 2],
+        place: impl FnOnce(&mut dyn FnMut(usize, PartTransform)),
+    ) {
+        assert!(palette <= self.palettes, "invalid component palette");
+        let mut record = None;
+        place(&mut |part, transform| {
+            let index = *record.get_or_insert_with(|| {
+                assert!(self.left >= 2, "too many components on one actor");
+                self.left -= 1;
+                let id = self.profiles.len() as u32;
+                // Reserve equal upper knots for a colour record. Shape
+                // profiles always have strictly increasing heights.
+                // The upload fills in the common centre in row[0][0].
+                let dye = f32::from(u16::from_le_bytes(uniform));
+                let mut row = [[0.; 4]; 4];
+                row[0] = [0., f32::from(palette), dye, dye];
+                self.profiles.push(row);
+                id
+            });
+            self.push(part, transform, Some(index));
+        });
     }
 
     /// Interpolate three ordered cross sections along local Y. The
@@ -210,6 +241,7 @@ impl Collector<'_> {
         let mut writer = Assembly {
             draws: &mut batch.pieces,
             profiles: &mut self.frame.profiles,
+            palettes: book.palettes(),
             source: silhouette,
             instance,
             level: usize::from(near),
@@ -340,6 +372,25 @@ mod tests {
             assert_eq!(frame.posed_parts(), 2);
             assert_eq!(frame.geometry_triangles(&models), expected + 12);
         }
+        // Two recoloured pieces share one slot. Empty callbacks consume
+        // no slots, in particular when an attachment is invisible.
+        models[0].reserve_poses(3, 0.)?;
+        let mut c = frame.begin(&models, camera, [1600, 1000])?;
+        let transform = PartTransform::from(Pose {
+            rotation: Quat::IDENTITY,
+            translation: Vec3::ZERO,
+        });
+        assert!(c.assemble(0, 1, unit(1.), Vec2::ZERO, 0, 3, |p| {
+            p.with_palette(0, [0, 0], |_| {});
+            p.with_palette(1, [2, 4], |place| {
+                place(7, transform);
+                place(3, transform);
+            });
+        }));
+        assert_eq!(frame.profiles.len(), 1);
+        assert_eq!(frame.posed_parts(), 3);
+        assert_eq!(frame.profiles[0][0], [0., 1., 1026., 1026.]);
+
         models.swap(0, 1);
         let mut c = frame.begin(&models, camera, [1600, 1000])?;
         assert!(!c.assemble(1, 0, unit(1.), Vec2::ZERO, 1, 1, |_| {}));

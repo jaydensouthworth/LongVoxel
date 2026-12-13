@@ -101,18 +101,23 @@ void main() {
             // terms in the inverse-transpose normal matrix.
             vec4 row = live[profile];
             shape.x = row.x;
-            bool upper = point.y>=row.z;
-            vec2 span = upper ? row.zw : row.yz;
-            uint first = profile+(upper ? 2u : 1u);
-            vec4 a = live[first], b = live[first+1u];
-            float dy = span.y-span.x;
-            float t = clamp((point.y-span.x)/dy,0.,1.);
-            vec4 xz = mix(a,b,t);
-            vec4 delta = (b-a)/dy;
-            n.xz /= xz.xy;
-            if (point.y>=row.y && point.y<=row.w)
-                n.y -= dot(n.xz,point.xz*delta.xy+delta.zw);
-            point.xz = point.xz*xz.xy+xz.zw;
+            if (row.z==row.w) {
+                // Rigid attachments can share one palette override.
+                u.style = (u.style & 65536u) | (uint(row.y)<<17u) | uint(row.z);
+            } else {
+                bool upper = point.y>=row.z;
+                vec2 span = upper ? row.zw : row.yz;
+                uint first = profile+(upper ? 2u : 1u);
+                vec4 a = live[first], b = live[first+1u];
+                float dy = span.y-span.x;
+                float t = clamp((point.y-span.x)/dy,0.,1.);
+                vec4 xz = mix(a,b,t);
+                vec4 delta = (b-a)/dy;
+                n.xz /= xz.xy;
+                if (point.y>=row.y && point.y<=row.w)
+                    n.y -= dot(n.xz,point.xz*delta.xy+delta.zw);
+                point.xz = point.xz*xz.xy+xz.zw;
+            }
         }
         uint k = component ? offset+1u : cp.first + ((u.motion & 0xffffffu) + part)*3u;
         mat3x4 pose = mat3x4(live[k],live[k+1u],live[k+2u]);
