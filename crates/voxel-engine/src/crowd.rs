@@ -459,6 +459,16 @@ impl Frame {
         })
     }
 
+    /// Triangles submitted for the geometry pass, before any depth
+    /// rejection. Supply the same model table as in Frame::begin.
+    pub fn geometry_triangles(&self, models: &[Model]) -> usize {
+        self.batches
+            .iter()
+            .zip(models)
+            .map(|(b, m)| b.geometry.len() * m.triangle_count())
+            .sum()
+    }
+
     pub fn counts(&self) -> Counts {
         Counts {
             geometry: self.batches.iter().map(|b| b.geometry.len()).sum(),
@@ -530,6 +540,23 @@ pub struct Collector<'a> {
 }
 
 impl Collector<'_> {
+    /// The actual rendering lens, including free cameras, cinematics or
+    /// third-person booms which can be well away from the controlled body.
+    pub fn eye(&self) -> DVec3 {
+        self.eye
+    }
+
+    /// Apparent size of a vertical metre facing the camera at this depth.
+    /// Points at or behind the eye have no finite projection.
+    pub fn pixels_per_metre(&self, at: DVec3) -> f32 {
+        let z = self.forward.dot((at - self.eye).as_vec3a());
+        if z <= 0. {
+            f32::INFINITY
+        } else {
+            self.detail * 32. / z
+        }
+    }
+
     /// Dither intervening close actors along the line of sight to keep one
     /// subject in view. All pieces submitted at its exact world anchor
     /// remain opaque. Aim `height_m` above that anchor, with the given
@@ -699,6 +726,11 @@ mod tests {
         };
         for _ in 0..2 {
             let mut out = frame.begin(&models, camera, [1920, 1080])?;
+            assert_eq!(out.eye(), camera.pos);
+            let size = out.pixels_per_metre(make(1.).at);
+            assert!(size > 980. && size < 990.);
+            assert_eq!(out.pixels_per_metre(make(2.).at), size * 0.5);
+            assert!(out.pixels_per_metre(make(-1.).at).is_infinite());
             for d in [-1., 101.] {
                 assert!(!out.push_posed(0, make(d), Vec2::ZERO, 0, |_| panic!()));
             }
@@ -712,6 +744,7 @@ mod tests {
             assert!(!out.push_posed(0, make(0.93), Vec2::ZERO, 0, |_| panic!()));
             out.push(0, make(1.));
             assert_eq!(frame.posed_parts(), 2);
+            assert_eq!(frame.geometry_triangles(&models), 4 * 12);
             assert_eq!(frame.poses[1].columns[2], [0., 0., 1.25, 0.1]);
             let visible = &frame.batches[0].geometry;
             assert_eq!(

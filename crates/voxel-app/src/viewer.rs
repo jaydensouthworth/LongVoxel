@@ -1887,7 +1887,14 @@ impl App {
             }
             if timed && self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
                 let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1e3;
+                let formations = &self.live.as_ref().unwrap().animation.formations;
+                let (batch, models) = self.cfg.client.as_ref()
+                    .and_then(|c| c.actors.as_ref().map(|a| (&c.batch, a.models.as_slice())))
+                    .unwrap_or_else(|| (&formations.frame, formations.units.models()));
                 self.latency.push(LatencySample {
+                    crowd: batch.counts(),
+                    triangles: batch.geometry_triangles(models),
+                    posed_parts: batch.posed_parts(),
                     clock_index: self.dts.len() - 1,
                     draw: frame_no,
                     presented: presented_frame,

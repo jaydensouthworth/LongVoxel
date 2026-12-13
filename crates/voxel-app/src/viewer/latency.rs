@@ -37,6 +37,10 @@ pub(super) struct LatencySample {
     pub gap_ms: f32,
     pub submit_ms: f32,
     pub post_submit_ms: f32,
+    /// Counts for draw, not presented or gpu_frame.
+    pub crowd: voxel_engine::crowd::Counts,
+    pub triangles: usize,
+    pub posed_parts: usize,
     /// Submitted frame ID, GPU setup, passes and output copy in milliseconds.
     pub gpu: Option<(u64, f64, f64, f64)>,
 }
@@ -48,7 +52,7 @@ pub(super) fn write<'a>(
     dts: &[f32],
 ) -> io::Result<()> {
     let mut out = BufWriter::new(File::create(path)?);
-    writeln!(out, "draw,clock,interval_ms,presented,wait_ms,present_ms,gap_ms,submit_ms,gpu_frame,gpu_setup_ms,gpu_passes_ms,gpu_copy_ms,post_submit_ms")?;
+    writeln!(out, "draw,clock,interval_ms,presented,wait_ms,present_ms,gap_ms,submit_ms,gpu_frame,gpu_setup_ms,gpu_passes_ms,gpu_copy_ms,post_submit_ms,crowd_mesh,crowd_atlas,crowd_culled,crowd_triangles,posed_parts")?;
     for s in samples {
         let i = s.clock_index;
         write!(out, "{},{:.6},{:.4},", s.draw, clocks[i], dts[i] * 1e3)?;
@@ -70,7 +74,10 @@ pub(super) fn write<'a>(
             }
             None => write!(out, ",,,")?,
         }
-        writeln!(out, ",{:.4}", s.post_submit_ms)?;
+        writeln!(
+            out, ",{:.4},{},{},{},{},{}", s.post_submit_ms,
+            s.crowd.geometry, s.crowd.distant, s.crowd.culled, s.triangles, s.posed_parts
+        )?;
     }
     out.flush()
 }

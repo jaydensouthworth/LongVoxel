@@ -221,7 +221,15 @@ Untouched parts are hidden. Use the callback for visual work only.
 It is skipped outside the frustum, at atlas distances and if the pool
 fills. The returned boolean says whether it ran. Keep the actor's phase
 close to its motion for fallback poses and projected ground shadows.
-Inspect `Frame::posed_parts()` to size the pool.
+Inspect `Frame::posed_parts()` to size the pool. For additional cosmetic
+detail use `Collector::eye()` and `pixels_per_metre(at)`. The collector
+uses the rendering camera, including during a free flight.
+
+In a timed viewer run `LV_DUMP_LATENCY=frames.csv` records the mesh,
+atlas and culled counts, submitted mesh triangles and posed parts for
+the **draw** column. Join to the **gpu_frame** column to correlate the
+submitted work with the corresponding GPU times. Mesh counts include
+geometry behind opaque surfaces.
 
 ### Soft surfaces, palette colours and cover
 
