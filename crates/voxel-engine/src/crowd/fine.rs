@@ -1,6 +1,7 @@
 //! An optional surface for voxel features visible at close range.
 //! Every patch follows a joint of the base volume. Unchanged geometry
 //! shares its original vertices. The additional surface is built once.
+mod contact;
 use super::{surface, Model, Part, Vertex, MAX_PARTS};
 use anyhow::{ensure, Result};
 use glam::{Mat3, Quat, Vec3};

@@ -19,6 +19,10 @@ layout(location=4) out float occlusion;
 layout(location=5) flat out float coverage;
 layout(location=6) out float visibility;
 #include "crowd_cover.glsl"
+#ifdef NEAR_RECEIVE
+layout(location=8) out vec3 localPoint;
+layout(location=9) out vec2 cornerUV;
+#endif
 layout(std430, set=1,binding=4) readonly buffer LivePoses {vec4 live[];};
 
 float layer(uint bits, vec2 at) {
@@ -63,6 +67,8 @@ void main() {
     // One draw per chosen component. A placement refers back to the
     // figure's shared root, palette and sun samples. Ordinary poses
     // remain three vec4s, with no indirection.
+    vec3 point = position;
+    uint profile = 0xffffffffu;
     bool component = cp.phases==0u;
     uint index = uint(gl_InstanceIndex);
     uint offset = cp.first + index*4u;
@@ -71,6 +77,10 @@ void main() {
         vec4 record = live[offset];
         index = floatBitsToUint(record.x);
         shape = record.yzw;
+        if ((index & 0x80000000u)!=0u) {
+            index &= 0x7fffffffu;
+            profile = floatBitsToUint(record.y);
+        }
     }
     Unit u = units[index];
     uint part = (face>>16u)&255u;
@@ -85,10 +95,29 @@ void main() {
         n[(axis+2u)%3u] = uv.y;
     }
     if (component || (u.motion & 0x80000000u) != 0u) {
+        if (profile != 0xffffffffu) {
+            // Three cross sections before the ordinary rigid transform.
+            // Derivative of XZ with respect to Y supplies the shear
+            // terms in the inverse-transpose normal matrix.
+            vec4 row = live[profile];
+            shape.x = row.x;
+            bool upper = point.y>=row.z;
+            vec2 span = upper ? row.zw : row.yz;
+            uint first = profile+(upper ? 2u : 1u);
+            vec4 a = live[first], b = live[first+1u];
+            float dy = span.y-span.x;
+            float t = clamp((point.y-span.x)/dy,0.,1.);
+            vec4 xz = mix(a,b,t);
+            vec4 delta = (b-a)/dy;
+            n.xz /= xz.xy;
+            if (point.y>=row.y && point.y<=row.w)
+                n.y -= dot(n.xz,point.xz*delta.xy+delta.zw);
+            point.xz = point.xz*xz.xy+xz.zw;
+        }
         uint k = component ? offset+1u : cp.first + ((u.motion & 0xffffffu) + part)*3u;
         mat3x4 pose = mat3x4(live[k],live[k+1u],live[k+2u]);
         mat3 axes = mat3(pose);
-        at = axes * position + vec3(pose[0].w, pose[1].w, pose[2].w);
+        at = axes * point + vec3(pose[0].w, pose[1].w, pose[2].w);
         // Inverse transpose for scaled orthogonal axes. A hidden
         // piece has a zero transform, including its normal.
         vec3 lens = vec3(dot(axes[0],axes[0]),dot(axes[1],axes[1]),dot(axes[2],axes[2]));
@@ -121,5 +150,11 @@ void main() {
     material = face&255u;
     style = u.style;
     coverage = sightCoverage(u.position);
+#ifdef NEAR_RECEIVE
+    localPoint = position;
+    // Surface extraction always emits four successive corners per quad.
+    uint i = uint(gl_VertexIndex) & 3u;
+    cornerUV = vec2(float(i==1u || i==2u),float(i>=2u));
+#endif
 #endif
 }

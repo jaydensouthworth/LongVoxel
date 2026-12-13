@@ -503,6 +503,10 @@ impl CrowdDraw {
         // and unused components never enter either stream.
         self.offset[parity] = ((parity * self.stride + poses.len()) / 16) as u32;
         let start = at + poses.len();
+        // Put profiles at the other end of this frame's pool. Each
+        // occupies one slot. Plain placements keep the same layout.
+        let end = at + self.stride - frame.profiles.len() * 64;
+        let profile_base = ((parity * self.stride + end - at) / 16) as u32;
         let mut n = 0;
         for (model, groups) in self.models.iter_mut().zip(frame.components()) {
             let lists = &mut model.slices[parity];
@@ -532,6 +536,14 @@ impl CrowdDraw {
                         let offset = start + n as usize * 64;
                         let mut data = self.roots[selected.source];
                         data[0] += selected.instance;
+                        if let Some(i) = selected.profile {
+                            let mut profile = frame.profiles[i as usize];
+                            profile[0][0] = f32::from_bits(data[1]);
+                            let to = end + i as usize * 64;
+                            dst[to..to + 64].copy_from_slice(bytemuck::bytes_of(&profile));
+                            data[0] |= 1 << 31;
+                            data[1] = profile_base + i * 4;
+                        }
                         dst[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&data));
                         dst[offset + 16..offset + 64]
                             .copy_from_slice(bytemuck::bytes_of(&selected.transform));
@@ -540,7 +552,7 @@ impl CrowdDraw {
                 }
             }
         }
-        debug_assert!(start + n as usize * 64 <= at + self.stride);
+        debug_assert!(start + n as usize * 64 <= end);
         self.visible[parity] = true;
         self.sight[parity] = frame.sight;
         Ok(())
@@ -556,6 +568,7 @@ impl CrowdDraw {
         cb: vk::CommandBuffer,
         layout: vk::PipelineLayout,
         parity: usize,
+        sun_up: bool,
     ) {
         let (Some(map), Some((pipeline, _))) = (&self.contact, &self.pipelines.contact) else {
             return;
@@ -569,6 +582,13 @@ impl CrowdDraw {
             unsafe {
                 if !active {
                     map.begin(d, cb);
+                    // The fine receiver also shades close materials
+                    // by lamplight. Leave it a valid, empty shadow map
+                    // without submitting any geometry after sunset.
+                    if !sun_up {
+                        map.finish(d, cb);
+                        return;
+                    }
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, *pipeline);
                     active = true;
                 }
@@ -671,7 +691,7 @@ impl CrowdDraw {
                     );
                     if refined != 0 || !slices[1].is_empty() {
                         let receive = match &self.pipelines.contact {
-                            Some((_, lit_pass)) if bodies.sun_up[parity] => lit_pass.get(lit),
+                            Some((_, lit_pass)) => lit_pass.get(lit),
                             _ => ordinary,
                         };
                         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, receive);

@@ -4,7 +4,7 @@
 //! character. Nearby actors can additionally stream individual poses.
 mod atlas;
 mod components;
-pub use components::Assembly;
+pub use components::{Assembly, Section};
 pub(crate) use components::{Parts, Sections};
 mod fine;
 mod surface;
@@ -343,6 +343,14 @@ impl Model {
         Ok(())
     }
 
+    /// Add a fine, object-space grain and a slight roll at carved
+    /// surface boundaries when this paint is resolved up close.
+    pub fn set_carved_paint(&mut self, id: u8, paint: Paint) -> Result<()> {
+        self.set_paint(id, paint)?;
+        self.atlas[atlas::words(self.phases) + 4 * id as usize + 3] |= 1 << 30;
+        Ok(())
+    }
+
     fn palettes(&self) -> u16 {
         let start = atlas::words(self.phases) + usize::from(self.painted) * PAINT_WORDS;
         ((self.atlas.len() - start) / 64) as u16
@@ -467,6 +475,7 @@ struct Batch {
 pub struct Frame {
     batches: Vec<Batch>,
     poses: Vec<PartTransform>,
+    pub(crate) profiles: Vec<[[f32; 4]; 4]>,
     attached: usize,
     culled: usize,
     // Bytes 44..64 of CrowdPass. Height, eye-relative actor anchor and radius.
@@ -474,7 +483,7 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// Number of individual part transforms used this frame.
+    /// Number of live slots, including one extra per shaped part.
     pub fn posed_parts(&self) -> usize {
         self.poses.len() + self.attached
     }
@@ -547,6 +556,7 @@ impl Frame {
         }
         self.poses.clear();
         self.attached = 0;
+        self.profiles.clear();
         self.culled = 0;
         self.sight = [0.; 5];
     }

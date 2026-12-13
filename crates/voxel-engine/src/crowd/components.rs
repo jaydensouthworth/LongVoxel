@@ -43,11 +43,45 @@ impl Model {
     }
 }
 
+/// An XZ section of a part in its original grid frame (metres).
+/// Stretch around the low corner, then offset. The transform of the
+/// whole part is applied last.
+#[derive(Clone, Copy, Debug)]
+pub struct Section {
+    pub height: f32,
+    pub scale: Vec2,
+    pub offset: Vec2,
+}
+
+impl Section {
+    /// Place the centre of this section at `pivot + offset` after scaling.
+    pub fn around(height: f32, pivot: Vec2, scale: Vec2, offset: Vec2) -> Self {
+        Self {
+            height,
+            scale,
+            offset: pivot * (Vec2::ONE - scale) + offset,
+        }
+    }
+
+    /// Compute a point on the same piecewise linear curve as the vertex
+    /// shader. Use this for placement checks and interaction points.
+    pub fn apply(profile: [Self; 3], mut p: Vec3) -> Vec3 {
+        let i = usize::from(p.y >= profile[1].height);
+        let (a, b) = (profile[i], profile[i + 1]);
+        let t = ((p.y - a.height) / (b.height - a.height)).clamp(0., 1.);
+        let xz = Vec2::new(p.x, p.z) * a.scale.lerp(b.scale, t) + a.offset.lerp(b.offset, t);
+        p.x = xz.x;
+        p.z = xz.y;
+        p
+    }
+}
+
 /// Per-frame writer for one figure. Invisible pieces require neither
 /// transforms nor draw work. A component may be reused e.g. on both
 /// shoulders, or with two different hands.
 pub struct Assembly<'a> {
     draws: &'a mut [Parts],
+    profiles: &'a mut Vec<[[f32; 4]; 4]>,
     source: usize,
     instance: u32,
     level: usize,
@@ -57,11 +91,40 @@ pub struct Assembly<'a> {
 impl Assembly<'_> {
     #[inline]
     pub fn place(&mut self, part: usize, transform: PartTransform) {
+        self.push(part, transform, None)
+    }
+
+    /// Interpolate three ordered cross sections along local Y. The
+    /// first and last continue unchanged outside their interval. Keep
+    /// cell boundaries at the bends so neighbours share an edge.
+    /// A shaped part uses two slots of the reservation.
+    pub fn shape(&mut self, part: usize, transform: PartTransform, profile: [Section; 3]) {
+        let [a, b, c] = profile;
+        assert!(
+            a.height < b.height
+                && b.height < c.height
+                && profile.iter().all(|p| p.height.is_finite()
+                    && p.scale.is_finite()
+                    && p.scale.min_element() > 0.
+                    && p.offset.is_finite()),
+            "invalid part profile"
+        );
+        assert!(self.left >= 2, "too many components on one actor");
+        self.left -= 1;
+        let row = |s: Section| [s.scale.x, s.scale.y, s.offset.x, s.offset.y];
+        let profile_index = self.profiles.len() as u32;
+        self.profiles
+            .push([[0., a.height, b.height, c.height], row(a), row(b), row(c)]);
+        self.push(part, transform, Some(profile_index));
+    }
+
+    fn push(&mut self, part: usize, transform: PartTransform, profile: Option<u32>) {
         assert!(self.left != 0, "too many components on one actor");
         self.left -= 1;
         self.draws[part][self.level].push(Choice {
             source: self.source,
             instance: self.instance,
+            profile,
             transform,
         });
     }
@@ -72,13 +135,14 @@ pub(crate) struct Choice {
     pub source: usize,
     pub instance: u32,
     pub transform: PartTransform,
+    pub profile: Option<u32>,
 }
 pub(crate) type Parts = [Vec<Choice>; 2];
 pub(crate) type Sections = [Range<u32>; 2];
 
 impl Collector<'_> {
     /// Submit a figure with a selection of live components. Reserve
-    /// poses on the silhouette model. `limit` bounds the part count of
+    /// poses on the silhouette model. `limit` bounds the live slot count of
     /// this appearance. If the common pool has less room, draw the entire
     /// fallback model. The callback never runs for distant or culled
     /// instances. Use matching palettes and paint mode on both models.
@@ -124,6 +188,7 @@ impl Collector<'_> {
         let batch = &mut self.frame.batches[library];
         let mut writer = Assembly {
             draws: &mut batch.pieces,
+            profiles: &mut self.frame.profiles,
             source: silhouette,
             instance,
             level: usize::from(near),
@@ -150,6 +215,26 @@ impl Collector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shaped_parts_stretch_about_a_fixed_axis_and_clamp_ends() {
+        let axis = Vec2::new(2., 3.);
+        let sections = [(1., 1.), (3., 2.), (7., 0.5)]
+            .map(|(h, s)| Section::around(h, axis, Vec2::new(s, 1.), Vec2::new(0., h)));
+        for (y, x, z) in [
+            (-1., 3., 4.),
+            (2., 3.5, 5.),
+            (3., 4., 6.),
+            (5., 3.25, 8.),
+            (9., 2.5, 10.),
+        ] {
+            assert_eq!(
+                Section::apply(sections, Vec3::new(3., y, 3.)),
+                Vec3::new(x, y, z)
+            );
+            assert_eq!(Section::apply(sections, Vec3::new(2., y, 3.)).x, 2.);
+        }
+    }
 
     fn figure(n: usize) -> Result<Model> {
         let p = Pose {

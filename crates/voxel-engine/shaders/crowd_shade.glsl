@@ -7,6 +7,7 @@
 #include "finish.glsl"
 #ifdef NEAR_RECEIVE
 #include "crowd_near.glsl"
+#include "crowd_finish.glsl"
 #endif
 
 layout(constant_id=2) const bool crowdPointLights = true;
@@ -25,6 +26,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
 #ifdef NEAR_RECEIVE
     // Evaluate derivatives on the full quad before a depth rejection.
     // The actual receiver plane can differ from its shading normal.
+    Grain grain = footprint(relative);
     vec3 plane = cross(dFdx(relative),dFdy(relative));
     plane *= inversesqrt(max(1.e-28,dot(plane,plane)));
     if (dot(plane,normal)<0.) plane = -plane;
@@ -56,6 +58,10 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
             m.f0 = float((flags>>10u) & 1023u) / 1023.;
             wrap = float((flags>>20u) & 1023u) / 1023.;
             m.emission = 0.;
+#ifdef NEAR_RECEIVE
+            if ((flags & (1u<<30u)) != 0u)
+                finishEdge(grain,normal,m.albedo,m.roughness);
+#endif
         }
         sky = 0.14 + 0.86 * sky;
     }

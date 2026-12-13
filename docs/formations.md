@@ -279,6 +279,17 @@ fit that many, the whole figure uses the baked silhouette. The silhouette
 also supplies the view at a distance, so choose one with similar shape and
 allow enough extra reach in `reserve_poses` to cover the largest outfit.
 
+Use `parts.shape(part, transform, sections)` to bend an attached piece.
+Each shaped piece consumes two slots in the placement limit and pose
+reservation. Supply three `crowd::Section` values in ascending local Y,
+measured in metres from the low corner of the source grid. The vertex
+shader interpolates XZ scale and offset between sections and holds the
+ends constant. It applies the part transform last. Split long surfaces
+at the bend in the detailed mesh. The caster uses the same deformation
+as the visible surface. Use `Section::around` to pin the centre and
+`Section::apply` to evaluate individual attachment points on the CPU.
+Allow for the maximum displacement when reserving poses.
+
 In a timed viewer run `LV_DUMP_LATENCY=frames.csv` records the mesh,
 atlas and culled counts, submitted mesh triangles and posed parts for
 the **draw** column. Join to the **gpu_frame** column to correlate the
@@ -293,6 +304,18 @@ of the occupied voxels at each mesh vertex. The two tangent components
 fit in the spare byte of the existing vertex. The atlas records the
 resulting normals at bake time. The outline, surface position, material
 boundaries and depth still come from the exposed voxel faces.
+
+For grouped stamps on a single joint, call
+`surface.bake_contact(reach_m, strength)?` after the last stamp in the
+`refine` closure. The bake uses neighbouring faces of the same joint
+to shade sheltered corners. Strength runs from zero to one. Contact
+uses existing vertex bits. Separate moving joints still cast against
+one another during the live shadow pass.
+
+Use `model.set_carved_paint(index, paint)?` to add fine grain and a
+narrow highlight along the cut edges of a detailed model. Grain follows
+the original cell coordinates through motion and fades with distance.
+The fine finish works in daylight and under local lamps.
 
 Use `model.set_paint(index, Paint { albedo, roughness, f0, wrap })?` for
 a material local to this model. Use linear RGB. All channels and finish

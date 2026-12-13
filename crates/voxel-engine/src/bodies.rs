@@ -247,7 +247,7 @@ impl BodyRenderer {
             Program::MeshReceiver if queries => (voxel_vert, shaders::BODY_QUERY_FRAG),
             Program::Mesh | Program::MeshSun => (shaders::MESH_VERT, shaders::MESH_FRAG),
             Program::CrowdCast => (shaders::CROWD_CAST, shaders::CROWD_FRAG),
-            Program::CrowdReceive => (shaders::CROWD_VERT, shaders::CROWD_RECEIVE),
+            Program::CrowdReceive => (shaders::CROWD_REFINED, shaders::CROWD_RECEIVE),
             Program::Crowd => (shaders::CROWD_VERT, shaders::CROWD_FRAG),
             Program::Distant => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_FRAG),
             Program::Footprint => (shaders::CROWD_GROUND_VERT, shaders::CROWD_GROUND_FRAG),
@@ -891,8 +891,8 @@ impl BodyRenderer {
                 .store_op(if keep_depth { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
-            if let Some(crowd) = self.crowd.as_ref().filter(|c| c.visible(parity) && self.sun_up[parity]) {
-                crowd.cast(d,cb,self.layout,parity);
+            if let Some(crowd) = self.crowd.as_ref().filter(|c| c.visible(parity)) {
+                crowd.cast(d,cb,self.layout,parity,self.sun_up[parity]);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 1, &[self.set], &[]);
             }
             let mesh = self.meshes.as_ref().filter(|_| self.has_meshes(parity));

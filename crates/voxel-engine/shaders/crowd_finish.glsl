@@ -1,0 +1,62 @@
+// Material coordinates live in the rigid part. The finish follows a hand
+// through a moving pose, including at a seam between two oriented cells.
+layout(location=8) in vec3 localPoint;
+layout(location=9) in vec2 cornerUV;
+
+vec4 fibre(uvec4 h) {
+    h ^= h>>16u;
+    h *= 0x7feb352du;
+    h ^= h>>15u;
+    h *= 0x846ca68bu;
+    return vec4(h)*(2./4294967296.)-1.;
+}
+
+float tooth(vec3 p) {
+    uvec3 d = uvec3(0x692d484du,0x9e3779b9u,0xb5297a4du);
+    uvec3 a = uvec3(ivec3(floor(p))) * d;
+    uvec4 h = (a.x+a.y+a.z) + uvec4(0,d.x,d.y,d.x+d.y);
+    vec3 t = fract(p);
+    t = t*t*(3.-2.*t);
+    vec4 q = mix(fibre(h),fibre(h+d.z),t.z);
+    vec2 x = mix(q.xz,q.yw,t.x);
+    return mix(x.x,x.y,t.y);
+}
+
+struct Grain {
+    vec3 roll;
+    float footprint;
+};
+
+Grain footprint(vec3 relative) {
+    vec2 ux = dFdx(cornerUV);
+    vec2 uy = dFdy(cornerUV);
+    vec3 x = dFdx(relative), y = dFdy(relative);
+    vec3 dx = dFdx(localPoint), dy = dFdy(localPoint);
+    float diameter = sqrt(max(dot(dx,dx),dot(dy,dy)));
+
+    // Integrate a narrow eased edge over the pixel. Resolve the two
+    // tangents on the actual surface, including oblique and deformed
+    // cells. Suppress the roll when opposite edges share a pixel.
+    vec2 width = inversesqrt(max(ux*ux + uy*uy,vec2(1.e-15)));
+    float pixel = 2.*pc.params.x*dot(relative,pc.forward.xyz)/cp.target.y;
+    float radius = min(0.00085/max(pixel,1.e-5),6.);
+    vec2 side = cornerUV - 0.5;
+    vec2 dist = (0.5-abs(side))*width;
+    vec2 weight = sign(side) * smoothstep(vec2(3.),vec2(10.),width)
+                * clamp(radius+0.5-dist,0.,min(radius,1.));
+    vec3 u = x*uy.y - y*ux.y;
+    vec3 v = y*ux.x - x*uy.x;
+    weight *= inversesqrt(max(vec2(dot(u,u),dot(v,v)),vec2(1.e-28)));
+    return Grain((weight.x*u+weight.y*v)*sign(ux.x*uy.y-ux.y*uy.x),diameter);
+}
+
+void finishEdge(Grain g, inout vec3 n, inout vec3 albedo, float rough) {
+    n = normalize(n+g.roll*0.31);
+    if (g.footprint<0.006) {
+        float nap = tooth(localPoint*164.)*(1.-smoothstep(0.0018,0.006,g.footprint));
+        if (g.footprint<0.002) {
+            nap += tooth(localPoint*641.)*(1.-smoothstep(0.00062,0.002,g.footprint))*1.55;
+        }
+        albedo *= 1.+nap*(0.026+0.059*rough);
+    }
+}

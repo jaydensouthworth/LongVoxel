@@ -446,7 +446,7 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
             (223, Vec3::new(0.65, 0.08, 0.05)),
             (224, Vec3::new(0.07, 0.09, 0.73)),
         ] {
-            model.set_paint(
+            model.set_carved_paint(
                 id,
                 Paint {
                     albedo,
@@ -459,7 +459,7 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
         Ok((model, blue))
     };
     let (mut model, blue) = make()?;
-    model.reserve_poses(1, 0.)?;
+    model.reserve_poses(2, 0.)?;
     let models = [model, make()?.0.into_components()?];
     let mut r = HeadlessRenderer::new(&mut gpu, SMALL[0], SMALL[1])?;
     let terrain = world(&scene, &mut gpu, &mut r)?;
@@ -511,9 +511,21 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
                 actor,
                 Vec2::ZERO,
                 palette,
-                1,
+                2,
                 |assembly| {
-                    assembly.place(0, pose.into());
+                    // Move the part and cancel the displacement in the
+                    // vertex shader. All resolutions should agree on the
+                    // part origin, including when GPU buffers flip.
+                    let displaced = Pose {
+                        translation: pose.translation + Vec3::Z * 0.125,
+                        ..pose
+                    };
+                    let sections = [-1., 0.25, 2.].map(|height| voxel_engine::crowd::Section {
+                        height,
+                        offset: Vec2::new(0., -0.125),
+                        scale: Vec2::ONE,
+                    });
+                    assembly.shape(0, displaced.into(), sections);
                 },
             );
             assert_eq!(posed, range < 20.);
@@ -547,6 +559,18 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
                 }
             }
             samples.push(rgb.map(|v| v / 9));
+            if range == 4. && name == "red" {
+                // Even on the first lamp-only frame we need the fine
+                // surface and a valid descriptor for its contact map.
+                let mut night = scene.env();
+                night.sun_dir = -Vec3::Y;
+                r.inner.set_environment(night);
+                let unlit = draw(&mut r, &gpu, camera, Some(&f), "carved-night")?;
+                assert_ne!(unlit, worn);
+                let mut sky = scene.env();
+                sky.sun_dir = Vec3::new(-1., 1., 0.).normalize();
+                r.inner.set_environment(sky);
+            }
         }
         eprintln!("paint at {range}m: {samples:?}");
         assert!(samples[0][0] > 2 * samples[0][2]);
