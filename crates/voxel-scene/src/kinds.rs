@@ -239,6 +239,14 @@ pub enum Look {
         #[serde(default)]
         drift: f32,
     },
+    /// Cut surfaces with a shared vertical plane, even on an oblique grid.
+    Planar {
+        albedo: [f32; 3],
+        #[serde(default)]
+        vary: f32,
+        #[serde(default)]
+        drift: f32,
+    },
     /// Shaded as crisp cubes: bark, what is built.
     Hard {
         albedo: [f32; 3],
@@ -271,6 +279,7 @@ impl MaterialDef {
         let base = match self.look {
             Look::Solid { albedo, vary, drift } => Material::solid(albedo, vary, drift),
             Look::Foliage { albedo, vary, drift } => Material::foliage(albedo, vary, drift),
+            Look::Planar { albedo, vary, drift } => Material::planar(albedo, vary, drift),
             Look::Hard { albedo, vary, drift } => Material::hard(albedo, vary, drift),
             Look::Clear { scatter, absorb, f0, waves } => Material { waves, ..Material::clear(scatter, absorb, f0) },
         };
@@ -283,7 +292,8 @@ impl MaterialDef {
             roughness: base.roughness,
             emission: self.emission,
             foliage: base.foliage,
-            hard_faces: base.hard_faces,
+            hard_faces: base.hard_faces || base.transparent && matches!(self.matter, Some(Matter::Solid { .. })),
+            planar: base.planar,
             transparent: base.transparent,
             waves: base.waves,
             sways: self.sways,
@@ -799,6 +809,28 @@ mod tests {
     }
 
     #[test]
+    fn planar_is_an_opt_in_opaque_surface_with_a_distinct_device_flag() {
+        let read = |look: &str| {
+            let text = format!("(id: 1, look: {look}(albedo: (0.4, 0.2, 0.1), drift: 0.12))");
+            let def = ron::from_str::<Fields>(&text).unwrap().to::<MaterialDef>().unwrap();
+            let round = ron::from_str::<MaterialDef>(&ron::to_string(&def).unwrap()).unwrap();
+            round.material()
+        };
+        let wall = read("Planar");
+        let block = read("Hard");
+        assert!(wall.planar && wall.hard_faces && !wall.transparent);
+        assert!(block.hard_faces && !block.planar);
+        assert_eq!(wall.albedo, block.albedo);
+        assert_eq!(wall.macro_variation, block.macro_variation);
+        let mut r = MaterialRegistry::new();
+        r.try_set(1, "wall", wall).unwrap();
+        let before = r.gpu_bytes().to_vec();
+        r.try_set(1, "wall", block).unwrap();
+        assert_eq!(before.len(), 2 * 48);
+        assert_ne!(before, r.gpu_bytes());
+    }
+
+    #[test]
     fn water_motion_is_opt_in_and_limited_to_the_unit_interval() {
         let read = |waves: &str| {
             let text = format!("(id: 3, look: Clear(scatter: (0.1, 0.1, 0.1), absorb: (0.3, 0.9, 2.), f0: 0.026{waves}))");
@@ -807,6 +839,11 @@ mod tests {
         let mut r = voxel_engine::material::MaterialRegistry::new();
         let still = read("");
         assert_eq!(still.waves, 0.0);
+        assert!(!still.hard_faces);
+        let pane = ron::from_str::<MaterialDef>(
+            "(id: 3, look: Clear(scatter: (0.1,0.1,0.2), absorb: (0.4,0.2,0.1), f0:0.03), matter:Solid())",
+        ).unwrap().material();
+        assert!(pane.transparent && pane.hard_faces);
         r.try_set(3, "water", read(", waves: 0.4")).unwrap();
         let bytes = r.gpu_bytes().to_owned();
         assert_eq!(bytes.len(), 4 * 48);

@@ -493,7 +493,10 @@ void main() {
     // Materials flagged hard (bark, built blocks) shade as crisp cubes.
     float faceness = smoothstep(1.5, 5.0, cs / F);
     vec3 nodeN = nodeNormal(hit.normalIdx);
-    bool hard = hit.matId != 0u && (materials[hit.matId].flags & MAT_HARD_FACES) != 0u;
+    uint flags = hit.matId == 0u ? 0u : materials[hit.matId].flags;
+    bool hard = (flags & MAT_HARD_FACES) != 0u;
+    bool planar = planarSide(flags, hit.normal, nodeN);
+    if (planar) faceness *= 0.12;
     vec3 n = hard
         ? normalize(mix(nodeN, hit.normal, faceness))
         : normalize(nodeN + hit.normal * ((hit.foliage ? 0.2 : 0.4) * faceness));
@@ -540,7 +543,12 @@ void main() {
     vec3 litN = n;
     float litCs = cs;
     float litF = F;
-    if (clearT > 0.0) {
+    // A vertical pane shows a lit room. Reusing the sky exposure of
+    // the window would erase lamps and leak sunlight through the wall.
+    // Keep the established column lighting for water and top surfaces.
+    bool waterLighting = clearT > 0.0
+        && (clearTop || pc.light2.w > 0.5 || (materials[clearMat].flags & MAT_HARD_FACES) == 0u);
+    if (waterLighting) {
         // Seen through water: lit as the water's surface is, where the
         // eye meets it - a texel there, facing up. That is the light the
         // water itself scatters, and near enough the light on the bed
@@ -564,7 +572,7 @@ void main() {
     // to be ones a shift does not change.)
     uint lvl = uint(log2(s) + 0.5);
     ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
-    bool localFace = usesLocalIrradiance() && clearT <= 0.0 && !hit.foliage;
+    bool localFace = usesLocalIrradiance() && !waterLighting && !hit.foliage;
     uint face = (perFace || localFace) ? lcFace(hit.normal) : 6u;
     bool claimed;
     uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
@@ -637,7 +645,7 @@ void main() {
                     r.slot = slot;
                     r.flags = tree | (perFace ? 2u : 0u) | (volumetric ? 4u : 0u);
                     r.seed = rng;
-                    r.pad = localFace ? (face + 1u) | (hard ? 8u : 0u) : 0u;
+                    r.pad = localFace ? lcReceiver(face, hard, planar, nodeN) : 0u;
                     reqs[idx] = r;
                 }
             }
@@ -648,7 +656,7 @@ void main() {
     // the lighting request's geometric face, log4(cell size), tree and normal mode.
     if (pc.localLights.w != 0u && clearWord == 0u)
         itersWord |= (lcFace(hit.normal) << 22) | (uint(findMSB(uint(cs)) / 2) << 25)
-                  | (tree << 29) | (uint(hard || perFace) << 30);
+                  | (tree << 29) | (uint((hard || perFace) && !planar) << 30);
     uint kind = hit.foliage ? KIND_FOLIAGE : KIND_SURFACE;
     uint normal = packNormal(n);
     if (pc.localLights.z != 0u) {

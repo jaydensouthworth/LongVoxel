@@ -152,6 +152,7 @@ impl Draft {
             Field::Surface => match self.value.look {
                 Look::Solid { .. } => "solid",
                 Look::Hard { .. } => "hard",
+                Look::Planar { .. } => "planar",
                 Look::Foliage { .. } => "foliage",
                 Look::Clear { .. } => "clear",
             }
@@ -171,12 +172,13 @@ impl Draft {
             Look::Solid { .. } => 1,
             Look::Foliage { .. } => 2,
             Look::Clear { .. } => 3,
+            Look::Planar { .. } => 4,
         }
     }
     fn refresh(&mut self, i: i8, albedo: [f32; 3]) {
         let (vary, drift) = self.opaque;
         let (absorb, f0) = self.clear;
-        self.value.look = match i.rem_euclid(4) {
+        self.value.look = match i.rem_euclid(5) {
             0 => Look::Hard {
                 albedo,
                 vary,
@@ -192,6 +194,7 @@ impl Draft {
                 vary,
                 drift,
             },
+            4 => Look::Planar { albedo, vary, drift },
             _ => Look::Clear {
                 scatter: albedo,
                 absorb,

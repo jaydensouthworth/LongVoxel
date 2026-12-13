@@ -11,7 +11,8 @@ use bytemuck::{Pod, Zeroable};
 /// rather than hard face shading.
 pub const MAT_FOLIAGE: u32 = 1 << 0;
 /// Shade as crisp cubes (face normals) instead of following the smooth
-/// surface normal: bark, built blocks.
+/// surface normal: bark, built blocks. On transparent material this
+/// marks a solid pane. Keep the enclosed surface's light through a side.
 pub const MAT_HARD_FACES: u32 = 1 << 1;
 /// Light passes through (water, ice, glass): rays go on to what lies
 /// behind, which is seen through as much of the material as they crossed -
@@ -27,6 +28,8 @@ pub const MAT_TRANSPARENT: u32 = 1 << 2;
 /// scene that wants something to sway *and* to shade - a tree's foliage -
 /// needs a flag of its own for one of the two.)
 pub const MAT_SWAY: u32 = 1 << 3;
+/// A hard edge across the plane and a continuous lighting normal along it.
+pub const MAT_PLANAR: u32 = 1 << 4;
 /// Upper byte of the GPU flags stores the strength of a clear
 /// surface's moving ripples. Keep the 48-byte material table stride.
 const WAVE_SHIFT: u32 = 24;
@@ -59,6 +62,8 @@ pub struct Material {
     pub emission: f32,
     pub foliage: bool,
     pub hard_faces: bool,
+    /// Use a block's horizontal surface normal on its vertical faces.
+    pub planar: bool,
     pub transparent: bool,
     /// Motion of a wind-driven water surface in [0, 1]. Zero keeps
     /// the still reflection and is the default for every material.
@@ -79,6 +84,7 @@ impl Material {
             emission: 0.0,
             foliage: false,
             hard_faces: false,
+            planar: false,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -96,6 +102,7 @@ impl Material {
             emission: 0.0,
             foliage: true,
             hard_faces: false,
+            planar: false,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -122,12 +129,20 @@ impl Material {
             emission: 0.0,
             foliage: false,
             hard_faces: false,
+            planar: false,
             transparent: true,
             waves: 0.0,
             sways: false,
             absorb,
             f0,
         }
+    }
+
+    /// A solid cut on a plane, e.g. a wall at an angle to the voxel
+    /// grid. Supply the outward normal in sample_block. The vertical
+    /// sides share its light while the top and underside stay sharp.
+    pub const fn planar(albedo: [f32; 3], variation: f32, macro_variation: f32) -> Self {
+        Self { planar: true, ..Self::hard(albedo, variation, macro_variation) }
     }
 
     /// A solid shaded as crisp cubes.
@@ -140,6 +155,7 @@ impl Material {
             emission: 0.0,
             foliage: false,
             hard_faces: true,
+            planar: false,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -199,6 +215,7 @@ impl MaterialRegistry {
             emission: m.emission,
             flags: if m.foliage { MAT_FOLIAGE } else { 0 }
                 | if m.hard_faces { MAT_HARD_FACES } else { 0 }
+                | if m.planar { MAT_PLANAR } else { 0 }
                 | if m.transparent { MAT_TRANSPARENT } else { 0 }
                 | if m.sways { MAT_SWAY } else { 0 }
                 | (((m.waves * 255.0).round() as u32) << WAVE_SHIFT),

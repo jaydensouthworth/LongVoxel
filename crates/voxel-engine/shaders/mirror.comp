@@ -217,7 +217,9 @@ void main() {
     ivec3 q = worldCell(ivec3(floor(cellMid / s)), tree, lvl);
     bool localFace = usesLocalIrradiance() && !h.foliage;
     uint face = localFace ? lcFace(h.normal) : 6u;
-    bool hard = h.matId != 0u && (materials[h.matId].flags & MAT_HARD_FACES) != 0u;
+    uint flags = h.matId == 0u ? 0u : materials[h.matId].flags;
+    bool hard = (flags & MAT_HARD_FACES) != 0u;
+    bool planar = planarSide(flags, h.normal, n);
     bool claimed;
     uint slot = lcFindOrInsert(q, lvl | (face << 5) | (tree << 8), claimed);
     // (with no texel to be had: most of the sun, most of the sky)
@@ -262,7 +264,7 @@ void main() {
                     q.slot = slot;
                     q.flags = tree | (volumetric ? 4u : 0u);
                     q.seed = rng;
-                    q.pad = localFace ? (face + 1u) | (hard ? 8u : 0u) : 0u;
+                    q.pad = localFace ? lcReceiver(face, hard, planar, n) : 0u;
                     reqs[idx] = q;
                 }
             }

@@ -218,6 +218,14 @@ float lcCoarseWant() {
 }
 
 // One queued lighting sample (48 bytes).
+// Low three bits identify the geometric receiver for shadow rays.
+// When a wall has an explicit bearing, carry the XZ components in
+// the high bits of the same word. Otherwise bit 3 selects a hard face.
+uint lcReceiver(uint face, bool hard, bool planar, vec3 normal) {
+    uint mode = planar ? (packSnorm2x16(normal.xz) & ~15u) : (hard ? 8u : 0u);
+    return mode | (face + 1u);
+}
+
 struct LightReq {
     vec4 posS;  // xyz = surface point (voxels, tree space), w = texel size
     vec4 nrmC;  // xyz = normal to leave the surface along, w = hit cell size

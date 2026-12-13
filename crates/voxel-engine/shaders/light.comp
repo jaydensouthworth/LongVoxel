@@ -91,6 +91,7 @@ void main() {
         uint face = r.pad & 7u;
         geometric = face == 0u ? nrm : lcFaceNormal(face - 1u);
         shading = (r.pad & 8u) == 0u ? nrm : geometric;
+        if (r.pad >= 16u) shading = vec3(unpackSnorm2x16(r.pad & ~15u), 0.).xzy;
         // Several pixels can request the same voxel face. Use the same
         // receiver on every visit so jitter or workgroup order cannot
         // move a lamp's contact shadow across the face. The sky, sun and

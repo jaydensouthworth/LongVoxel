@@ -39,6 +39,7 @@ const uint MAT_FOLIAGE = 1u;
 const uint MAT_HARD_FACES = 2u;
 const uint MAT_TRANSPARENT = 4u;
 const uint MAT_SWAY = 8u;
+const uint MAT_PLANAR = 16u;
 // node meta, bit 25: most of the node's content is transparent (its low
 // byte then names the material)
 const uint META_CLEAR = 1u << 25;
@@ -99,6 +100,17 @@ vec3 nodeNormal(uint nodeIdx) {
     n.x += n.x >= 0.0 ? -t : t;
     n.y += n.y >= 0.0 ? -t : t;
     return normalize(vec3(n.x, n.z, n.y));
+}
+
+// Sources can give both sides of a cut wall the same horizontal
+// bearing. Orient it for the incoming ray. A return perpendicular to
+// that bearing (or a cap) keeps its own geometric face.
+bool planarSide(uint flags, vec3 face, inout vec3 bearing) {
+    float side = dot(face, bearing);
+    bool take = (flags & MAT_PLANAR) != 0u && abs(bearing.y) < 0.015
+                && face.y == 0. && abs(side) > 0.12;
+    if (take) bearing *= sign(side);
+    return take;
 }
 
 bool maskHas(uvec2 m, uint b) {
