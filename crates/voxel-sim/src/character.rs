@@ -142,6 +142,83 @@ pub fn sweep_box(
     }
 }
 
+/// Vertical response for a walking camera or a shoulder camera's pivot.
+/// Keeps the controller and the horizontal position exact. Only grounded
+/// changes within the character's step height drive the spring.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StepCamera {
+    last_floor: Option<f64>,
+    offset: f64,
+    speed: f64,
+}
+
+impl StepCamera {
+    /// Discard the previous floor after a cut or teleport.
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Follow the player's eye. At one response time the lens has moved
+    /// 26% of the way up a new step, at four it has moved 91%. Zero
+    /// disables smoothing. A descent under a lintel checks headroom.
+    pub fn follow(
+        &mut self,
+        world: &mut WorldVoxels,
+        body: &Character,
+        probe_half_m: f64,
+        response_s: f64,
+        dt_s: f64,
+    ) -> Result<DVec3> {
+        ensure!(
+            response_s.is_finite() && response_s >= 0. && dt_s.is_finite() && dt_s >= 0.,
+            "invalid step camera timing"
+        );
+        let eye = body.eye();
+        let up = eye.y - body.centre_m.y;
+        ensure!(
+            probe_half_m > 0.
+                && probe_half_m <= body.half_m.min_element()
+                && up.abs() + probe_half_m <= body.half_m.y,
+            "camera probe must fit inside the character at rest"
+        );
+        let floor = body.grounded.then_some(eye.y);
+        if let (Some(now), Some(last)) = (floor, self.last_floor) {
+            if (now - last).abs() <= body.max_step_m + 1e-7 {
+                self.offset += last - now;
+            } else {
+                self.reset();
+            }
+        }
+        self.last_floor = floor;
+        if response_s < 1e-6 || (self.offset.abs() < 1e-6 && self.speed.abs() < 1e-5) {
+            self.offset = 0.;
+            self.speed = 0.;
+            return Ok(eye);
+        }
+        // Exact critically damped response, including velocity carried
+        // from the previous tread. Limit the lag on long, fast flights.
+        let decay = (-dt_s / response_s).exp();
+        let rate = self.speed + self.offset / response_s;
+        let next = (self.offset + rate * dt_s) * decay;
+        self.speed = (self.speed - rate * (dt_s / response_s)) * decay;
+        let limit = (1.5 * body.max_step_m).max(0.).min(body.half_m.y * 0.5);
+        self.offset = next.clamp(-limit, limit);
+        if (up + self.offset).abs() + probe_half_m > body.half_m.y {
+            if let Some(hit) = sweep_box(
+                world,
+                eye,
+                DVec3::splat(probe_half_m),
+                DVec3::Y * self.offset,
+            )? {
+                let safe = (self.offset.abs() * hit.fraction - f64::from(VOXEL_M) / 32.).max(0.);
+                self.offset = self.offset.signum() * safe;
+                self.speed = 0.;
+            }
+        }
+        Ok(eye + DVec3::Y * self.offset)
+    }
+}
+
 /// Camera boom that retracts on contact and eases out into free space.
 /// Only the length has inertia. The pivot and direction follow the target
 /// exactly, so turning a corner cannot swing the lens through a wall.
@@ -464,6 +541,45 @@ mod tests {
         phase[2] = Phase::Liquid;
         phase[3] = Phase::Nothing;
         (edited.clone(), WorldVoxels::new(edited, phase))
+    }
+
+    #[test]
+    fn stair_lag_is_frame_independent_and_cannot_enter_a_lintel() -> Result<()> {
+        let (edits, mut world) = world();
+        let lower = DVec3::new(0.5, 1.625, 0.5);
+        let mut body = Character::from_eye(lower);
+        body.grounded = true;
+        let mut cam = StepCamera::default();
+        let view = |world: &mut WorldVoxels, c: &mut StepCamera, p: &Character, dt| {
+            c.follow(world, p, 0.116, 0.036, dt)
+        };
+        assert_eq!(view(&mut world, &mut cam, &body, 0.01)?, lower);
+        let mut split = cam;
+        body.centre_m.y += 0.1875;
+        let first = view(&mut world, &mut split, &body, 0.015)?;
+        assert!((0.005..0.02).contains(&(first.y - lower.y)));
+        let a = view(&mut world, &mut split, &body, 0.025)?;
+        let b = view(&mut world, &mut cam, &body, 0.04)?;
+        assert!(a.distance(b) < 1e-9);
+        assert!(view(&mut world, &mut cam, &body, 0.8)?.distance(body.eye()) < 1e-7);
+        // At the lower tread the standing player just fits. A lingering
+        // higher view would put the camera inside the floor above.
+        let lintel = [40, 28, 8];
+        edits.edit(|e| e.set(lintel, 1));
+        world.forget(lintel, lintel);
+        body.centre_m.x += 2.;
+        body.centre_m.y -= 0.1875;
+        let lens = view(&mut world, &mut cam, &body, 0.005)?;
+        assert_eq!(lens.x, body.eye().x);
+        assert!(lens.y >= lower.y && lens.y + 0.116 < 1.75);
+        cam.reset();
+        assert_eq!(view(&mut world, &mut cam, &body, 0.005)?, body.eye());
+        body.grounded = false;
+        body.centre_m.y += 0.15;
+        assert_eq!(view(&mut world, &mut cam, &body, 0.005)?, body.eye());
+        assert!(cam.follow(&mut world, &body, 0.16, 0.01, 0.01).is_err());
+        assert!(cam.follow(&mut world, &body, 0.10, 0.01, -0.01).is_err());
+        Ok(())
     }
 
     #[test]
