@@ -142,6 +142,59 @@ pub fn sweep_box(
     }
 }
 
+/// Camera boom that retracts on contact and eases out into free space.
+/// Only the length has inertia. The pivot and direction follow the target
+/// exactly, so turning a corner cannot swing the lens through a wall.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpringArm {
+    length_m: Option<f64>,
+}
+
+impl SpringArm {
+    /// Snap to the next safe offset, for example after a scene change.
+    pub fn reset(&mut self) {
+        self.length_m = None;
+    }
+
+    /// Sweep a cubic camera probe from a clear pivot to the requested offset.
+    /// Returns a position in world metres. A blocked pivot collapses the arm.
+    /// Shortening takes effect immediately, even with time paused. Set the
+    /// extension half-life to zero for a rigid arm.
+    pub fn follow(
+        &mut self,
+        world: &mut WorldVoxels,
+        pivot_m: DVec3,
+        offset_m: DVec3,
+        probe_half_m: f64,
+        half_life_s: f64,
+        dt_s: f64,
+    ) -> Result<DVec3> {
+        ensure!(
+            half_life_s.is_finite() && half_life_s >= 0. && dt_s.is_finite() && dt_s >= 0.,
+            "invalid spring arm timing"
+        );
+        let hit = sweep_box(world, pivot_m, DVec3::splat(probe_half_m), offset_m)?;
+        let requested = offset_m.length();
+        // Leave a small rounding margin at the plane, including for a
+        // non-binary probe size far from the world origin.
+        let safe = hit.map_or(requested, |h| {
+            (h.fraction * requested - f64::from(VOXEL_M) / 32.).max(0.)
+        });
+        let length = match self.length_m {
+            Some(old) if old < safe && half_life_s > 0. => {
+                safe - (safe - old) * (-dt_s / half_life_s).exp2()
+            }
+            _ => safe,
+        };
+        self.length_m = Some(length);
+        if length == 0. {
+            Ok(pivot_m)
+        } else {
+            Ok(pivot_m + offset_m * (length / requested))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MoveResult {
     pub centre_m: DVec3,
@@ -411,6 +464,57 @@ mod tests {
         phase[2] = Phase::Liquid;
         phase[3] = Phase::Nothing;
         (edited.clone(), WorldVoxels::new(edited, phase))
+    }
+
+    #[test]
+    fn camera_probe_catches_an_off_axis_post_and_recovers_in_real_time() {
+        for sign in [1, -1] {
+            let (edits, mut world) = world();
+            let mut arm = SpringArm::default();
+            let cell = f64::from(VOXEL_M);
+            let base = sign * 31_200_000;
+            let eye = DVec3::new(base as f64 + 0.5, 0.5, 0.5) * cell;
+            let offset = DVec3::X * sign as f64 * 4.;
+            assert_eq!(
+                arm.follow(&mut world, eye, offset, 0.10, 0.1, 0.).unwrap(),
+                eye + offset
+            );
+            // A ray to the centre of the screen clears this thin post.
+            let post = [base + sign * 16, 0, 2];
+            edits.edit(|e| e.set(post, 1));
+            world.forget(post, post);
+            let at = arm.follow(&mut world, eye, offset, 0.10, 0.1, 0.).unwrap();
+            assert!((0.85..0.88).contains(&at.distance(eye)));
+            assert!(sweep_box(&mut world, eye, DVec3::splat(0.10), at - eye)
+                .unwrap()
+                .is_none());
+            // The arm cannot interpolate laterally through the corner.
+            let side = DVec3::Z * 4.;
+            let mut split = arm;
+            let a = arm.follow(&mut world, eye, side, 0.10, 0.1, 0.10).unwrap();
+            split
+                .follow(&mut world, eye, side, 0.10, 0.1, 0.04)
+                .unwrap();
+            let b = split
+                .follow(&mut world, eye, side, 0.10, 0.1, 0.06)
+                .unwrap();
+            assert!(a.distance(b) < 1e-12);
+            assert_eq!(a.x, eye.x);
+            assert!((a.distance(eye) - (4. + at.distance(eye)) / 2.).abs() < 1e-10);
+            arm.reset();
+            assert_eq!(
+                arm.follow(&mut world, eye, side, 0.10, 0.1, 0.).unwrap(),
+                eye + side
+            );
+            assert_eq!(
+                arm.follow(&mut world, eye, DVec3::ZERO, 0.10, 0.1, 0.)
+                    .unwrap(),
+                eye
+            );
+            assert!(arm
+                .follow(&mut world, eye, side, 0.10, f64::NAN, 0.)
+                .is_err());
+        }
     }
 
     #[test]
