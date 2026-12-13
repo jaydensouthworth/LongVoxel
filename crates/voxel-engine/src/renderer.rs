@@ -1686,11 +1686,14 @@ impl TraceRenderer {
             ([a[0] as f32, a[1] as f32, (31.7f32 as f64 + b[0]) as f32, (31.7f32 as f64 + b[1]) as f32], [ka, kb, 0, 0])
         };
         let (drift_near, drift_far) = (drift(near_m), drift(far_m));
-        let ripples: [([f32; 4], u32); 3] = std::array::from_fn(|i| {
+        let ripples: [([f32; 2], u32); 3] = std::array::from_fn(|i| {
             let (rest, k) = corner::lattice([near_m.x, near_m.z], 1.0 / [1.7f32, 0.52, 0.19][i] as f64);
             // (each lattice's own offset, as water.glsl had it: f32)
             let own = [37.1f32 * i as f32, 11.9f32 * i as f32];
-            ([(own[0] as f64 + rest[0]) as f32, (own[1] as f64 + rest[1]) as f32, 0.0, 0.0], k)
+            ([(own[0] as f64 + rest[0]) as f32, (own[1] as f64 + rest[1]) as f32], k)
+        });
+        let chop = self.wind.map_or([([0.0; 2], 0); 3], |w| {
+            corner::water_lattices([near_m.x, near_m.z], wind_dir, setup.time_s * w.speed_m_s as f64)
         });
         let swash = corner::swash_phases([near_m.x, near_m.z]);
         // (where the wind blows harder: each zone's middle from the corner)
@@ -1779,7 +1782,11 @@ impl TraceRenderer {
             }),
             drift: [drift_near.0, drift_far.0],
             drift_k: [drift_near.1, drift_far.1],
-            ripple: ripples.map(|r| r.0),
+            ripple: std::array::from_fn(|i| {
+                let [u, v] = chop[i].0;
+                [ripples[i].0[0], ripples[i].0[1], u, v]
+            }),
+            chop_k: [chop[0].1, chop[1].1, chop[2].1, 0],
             ripple_k: [ripples[0].1, ripples[1].1, ripples[2].1, 0],
             phase: [
                 // (the tremble goes by five times the gust's phase, which

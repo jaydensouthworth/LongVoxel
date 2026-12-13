@@ -111,11 +111,12 @@ pub struct FrameParams {
     /// ... and x, y = what to add to those two lattices' hashes
     /// (`corner::lattice`).
     pub drift_k: [[u32; 4]; 2],
-    /// The ripples of still water (water.glsl), three lattices: of each,
-    /// xy = what to add to a place in it (its own offset with it) ...
+    /// Lattice offsets for still (xy) and wind-driven (zw) water.
     pub ripple: [[f32; 4]; 3],
     /// ... and x, y, z = what to add to each one's hashes.
     pub ripple_k: [u32; 4],
+    /// Hash offsets for wind-driven water.
+    pub chop_k: [u32; 4],
     /// x = the tremble of a blade held over by the wind, past what `wind`
     /// has (turns: svo.glsl `leanAt`); y, z = the two waves a front of
     /// swash is bent by, at the detailed tree's corner (radians:

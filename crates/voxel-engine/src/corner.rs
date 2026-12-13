@@ -58,6 +58,26 @@ pub fn lattice(corner_m: [f64; 2], per_m: f64) -> ([f64; 2], u32) {
     (rest, low(whole[0]).wrapping_mul(LATTICE_X).wrapping_add(low(whole[1]).wrapping_mul(LATTICE_Z)))
 }
 
+/// Moving ripples have longer crests across the wind. Reduce the
+/// projected origin and the travel at the same precision as the other
+/// lattices. No clock reset or window shift should restart a crest.
+pub fn water_lattices(
+    origin_m: [f64; 2], direction: [f32; 2], travel_m: f64,
+) -> [([f32; 2], u32); 3] {
+    let [x, z] = origin_m;
+    let [u, v] = direction.map(f64::from);
+    let along = x * u + z * v;
+    let across = (z * u - x * v) * 0.625;
+    // Wavelengths also used by water.glsl. Long waves outrun the chop.
+    std::array::from_fn(|i| {
+        let scale = 1.0f32 / [4.25, 1.125, 0.3125][i];
+        let advance = travel_m * [0.163, 0.077, 0.036][i];
+        let drift = advance * [0.077, -0.113, 0.093][i];
+        let (rest, k) = lattice([along - advance, across - drift], f64::from(scale));
+        (rest.map(|v| v as f32), k.wrapping_add((i + 1) as u32 * 471_109))
+    })
+}
+
 /// The wind's three waves (svo.glsl `leanAt`, wind.glsl `gustAt`) at a
 /// corner `corner_vox` voxels from the world's origin (x and z): how far
 /// along each the corner is, in turns under one - the gust, the swell
@@ -247,6 +267,31 @@ mod tests {
         // the swell's: a corner's phases are not one another's)
         let p = wind_phases(dir, k, [245 * 65536, -10 * 65536]);
         assert!(!near(p[2], p[0] + 0.7 * p[1]));
+    }
+
+    #[test]
+    fn wind_water_keeps_its_lattice_between_drawing_origins() {
+        let dir = [0.8f32, -0.6];
+        let sample = [3_427_815.75, -1_271_604.5];
+        let time = 12_345.625;
+        let direct = water_lattices(sample, dir, time);
+        assert_ne!(direct, water_lattices(sample, dir, time + 0.25));
+        for offset in [[-4096., 16.], [8192., 4096.], [-64., -16.]] {
+            let [x, z] = offset;
+            let [u, v] = dir.map(f64::from);
+            let delta = [x * u + z * v, (z * u - x * v) * 0.625];
+            let other = water_lattices([sample[0] - x, sample[1] - z], dir, time);
+            for i in 0..3 {
+                let scale = 1.0f32 / [4.25, 1.125, 0.3125][i];
+                let (at, key) = other[i];
+                let q = [0, 1].map(|k| f64::from(at[k]) + delta[k] * f64::from(scale));
+                let hash = key.wrapping_add(hashed(q[0].floor() as i64, q[1].floor() as i64));
+                assert_eq!(hash, direct[i].1);
+                for k in 0..2 {
+                    assert!((q[k].rem_euclid(1.) - f64::from(direct[i].0[k])).abs() < 1e-5);
+                }
+            }
+        }
     }
 
     #[test]

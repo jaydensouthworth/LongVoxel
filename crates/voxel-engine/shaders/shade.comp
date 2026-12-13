@@ -119,7 +119,7 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
         // against it, more the flatter the look
         float dist = tSurface * VOXEL_M;
         vec3 p = pc.pos.xyz + dir * dist;
-        vec3 n = waterNormal(p, dir, dist);
+        vec3 n = waterNormal(p, dir, dist, m.flags);
         float c = clamp(dot(-dir, n), 0.0, 1.0);
         float fres = m.f0 + (1.0 - m.f0) * pow(1.0 - c, 5.0);
         // (less, where whoever laid the water in says so: GBUF_DIM)

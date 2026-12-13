@@ -1,4 +1,4 @@
-// A still lake's surface: its ripples, for the pass that sends a ray up
+// The same water surface for the pass that sends a ray up
 // off it (mirror.comp) and the pass that lights what that ray found
 // (shade.comp) - the same surface for both. After frame.glsl (pcgHash).
 
@@ -47,11 +47,38 @@ vec2 rippleSlope(vec2 p, float grain) {
     return g;
 }
 
+// Three trains of long-crested ripples, travelling at different speeds.
+// The origin in each lattice includes the movement up to this frame
+// (corner::water_lattices). Attenuate by the projected footprint before
+// reflecting anything. Directions on both sides of a mirror ray must
+// agree, including when it crosses a window boundary.
+vec2 movingSlope(vec2 p, float grain) {
+    const float LEN[3] = float[3](4.25, 1.125, 0.3125);
+    const float AMP[3] = float[3](0.068, 0.047, 0.029);
+    vec2 a = pc.wind.xy;
+    vec2 b = vec2(-a.y, a.x) * 0.625;
+    vec2 at = vec2(dot(a, p), dot(b, p));
+    vec2 g = vec2(0.0);
+    for (int i = 0; i < 3; ++i) {
+        float w = clamp(LEN[i] / (3.0 * grain) - 0.5, 0.0, 1.0);
+        if (w > 0.0) {
+            vec2 uv = at * (1.0 / LEN[i]) + pc.ripple[i].zw;
+            g += noiseGrad(uv, pc.chopK[i]) * (AMP[i] * w);
+        }
+    }
+    return a * g.x + b * g.y;
+}
+
 // The surface's normal at `p` (metres, from the corner), `dist` metres from an eye
 // that looks along `dir`: the ripples a pixel there can show.
-vec3 waterNormal(vec3 p, vec3 dir, float dist) {
+vec3 waterNormal(vec3 p, vec3 dir, float dist, uint materialFlags) {
     // a pixel's reach across the surface, long at a flat look
     float grain = dist * (2.0 * pc.params.x / pc.params.w) / max(-dir.y, 0.02);
+    float waves = float(materialFlags >> 24) * (1.0 / 255.0);
+    float breeze = clamp(pc.wind.z * 2.4, 0.0, 1.0);
     vec2 g = rippleSlope(p.xz, grain);
+    if (waves * breeze > 0.0) {
+        g += movingSlope(p.xz, grain) * (waves * sqrt(breeze));
+    }
     return normalize(vec3(-g.x, 1.0, -g.y));
 }

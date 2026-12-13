@@ -126,13 +126,14 @@ void main() {
     vec3 dir = pixelMiddleRay(pix);
     // (what is kept if the walk runs out of turns: mirror.glsl)
     uint keep = (e.ray >> 28) & 3u;
-    float f0 = materials[(imageLoad(gbuf, gAt).a >> 22) & 0xFFu].f0;
+    MaterialDef medium = materials[(imageLoad(gbuf, gAt).a >> 22) & 0xFFu];
+    float f0 = medium.f0;
     float tS = e.tS;
 
     vec3 ro = pc.pos.xyz / VOXEL_M;
     float lodK = (2.0 * pc.params.x / pc.params.w) * (pc.misc.z <= 0.0 ? 1.0 : pc.misc.z);
     vec3 pw = ro + dir * tS;
-    vec3 nw = waterNormal(pw * VOXEL_M, dir, tS * VOXEL_M);
+    vec3 nw = waterNormal(pw * VOXEL_M, dir, tS * VOXEL_M, medium.flags);
     float fres = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(-dir, nw), 0.0, 1.0), 5.0);
     // (at a steep look the mirror is too faint for its image to matter:
     // the sky serves - shade.comp)

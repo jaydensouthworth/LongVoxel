@@ -35,6 +35,7 @@ pub(super) enum Field {
     Drift,
     Absorb,
     Reflect,
+    Waves,
     Sway,
 }
 
@@ -51,6 +52,7 @@ impl Field {
             Self::Sway => "wind",
             Self::Absorb => "absorb/m",
             Self::Reflect => "f0",
+            Self::Waves => "waves",
         }
     }
     fn cycle(self) -> bool {
@@ -60,7 +62,7 @@ impl Field {
         self.cycle()
             || matches!(
                 self,
-                Self::Emission | Self::Vary | Self::Drift | Self::Reflect
+                Self::Emission | Self::Vary | Self::Drift | Self::Reflect | Self::Waves
             )
     }
 }
@@ -74,6 +76,7 @@ pub(super) struct Draft {
     paint: bool,
     // Retain parameters when cycling past the clear surface.
     clear: ([f32; 3], f32),
+    waves: f32,
     opaque: (f32, f32),
 }
 
@@ -104,6 +107,7 @@ impl Draft {
             picker: Picker::new(m.albedo),
             cursor: 0,
             paint: false,
+            waves: m.waves,
             clear: if m.transparent {
                 (m.absorb, m.f0)
             } else {
@@ -124,7 +128,7 @@ impl Draft {
         use Field::*;
         let start = usize::from(self.original.is_some());
         let fields: &'static [Field] = if matches!(self.value.look, Look::Clear { .. }) {
-            &[Name, Color, Rgb, Surface, Emission, Absorb, Reflect, Sway]
+            &[Name, Color, Rgb, Surface, Emission, Absorb, Reflect, Waves, Sway]
         } else {
             &[Name, Color, Rgb, Surface, Emission, Vary, Drift, Sway]
         };
@@ -157,6 +161,7 @@ impl Draft {
             Field::Drift => self.opaque.1.to_string(),
             Field::Absorb => triple(self.clear.0),
             Field::Reflect => self.clear.1.to_string(),
+            Field::Waves => self.waves.to_string(),
             Field::Sway => if self.value.sways { "on" } else { "off" }.into(),
         }
     }
@@ -191,6 +196,7 @@ impl Draft {
                 scatter: albedo,
                 absorb,
                 f0,
+                waves: self.waves,
             },
         };
     }
@@ -213,6 +219,7 @@ impl Draft {
             Field::Vary => self.opaque.0 = (self.opaque.0 + 0.01 * d).clamp(0., 1.),
             Field::Drift => self.opaque.1 = (self.opaque.1 + 0.01 * d).clamp(0., 1.),
             Field::Reflect => self.clear.1 = (self.clear.1 + 0.01 * d).clamp(0., 1.),
+            Field::Waves => self.waves = (self.waves + 0.01 * d).clamp(0., 1.),
             _ => return Ok(()),
         }
         self.refresh(i, self.value.material().albedo);
@@ -250,6 +257,7 @@ impl Draft {
             Field::Drift => self.opaque.1 = scalar(true)?,
             Field::Absorb => self.clear.0 = parse3(text)?,
             Field::Reflect => self.clear.1 = scalar(true)?,
+            Field::Waves => self.waves = scalar(true)?,
             _ => bail!("Use h and l to cycle"),
         }
         if matches!(field, Field::Color | Field::Rgb) {

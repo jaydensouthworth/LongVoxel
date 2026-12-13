@@ -250,7 +250,14 @@ pub enum Look {
     /// Light passes through: the colour a deep body of it shows, what a
     /// metre of it takes from light, and what its surface sends back
     /// seen head on.
-    Clear { scatter: [f32; 3], absorb: [f32; 3], f0: f32 },
+    Clear {
+        scatter: [f32; 3],
+        absorb: [f32; 3],
+        f0: f32,
+        /// Surface chop in the scene wind, from still (0) to rough (1).
+        #[serde(default)]
+        waves: f32,
+    },
 }
 
 impl Part for MaterialDef {
@@ -265,7 +272,7 @@ impl MaterialDef {
             Look::Solid { albedo, vary, drift } => Material::solid(albedo, vary, drift),
             Look::Foliage { albedo, vary, drift } => Material::foliage(albedo, vary, drift),
             Look::Hard { albedo, vary, drift } => Material::hard(albedo, vary, drift),
-            Look::Clear { scatter, absorb, f0 } => Material::clear(scatter, absorb, f0),
+            Look::Clear { scatter, absorb, f0, waves } => Material { waves, ..Material::clear(scatter, absorb, f0) },
         };
         // (... and every field is named here, so that a new one is asked
         // of this kind by the compiler)
@@ -278,6 +285,7 @@ impl MaterialDef {
             foliage: base.foliage,
             hard_faces: base.hard_faces,
             transparent: base.transparent,
+            waves: base.waves,
             sways: self.sways,
             absorb: base.absorb,
             f0: base.f0,
@@ -755,7 +763,7 @@ mod tests {
         // (the two that have no default: a layer and a material say what they are)
         let layer = LayerDef { is: LayerIs::Generator { kind: "core:flat".into(), with: crate::file::raw("(top_m: 1.0)").unwrap() } };
         assert_eq!(Fields::of(&layer).unwrap().to::<LayerDef>().unwrap(), layer);
-        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02 }, sways: false, emission: 0., matter: None };
+        let water = MaterialDef { id: 4, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02, waves: 0. }, sways: false, emission: 0., matter: None };
         assert_eq!(Fields::of(&water).unwrap().to::<MaterialDef>().unwrap(), water);
         // (what it is to a body is written bare, and left out is not said)
         assert!(Fields::of(&water).unwrap().get("matter").is_none());
@@ -788,6 +796,25 @@ mod tests {
         assert_eq!((leaf.phase, leaf.density), (Phase::Nothing, own.density));
         // (written as an Option it is not read: there is one way to say it)
         assert!(ron::from_str::<Fields>(&format!("(id: 1, {look}, matter: Some(Nothing))")).unwrap().to::<MaterialDef>().is_err());
+    }
+
+    #[test]
+    fn water_motion_is_opt_in_and_limited_to_the_unit_interval() {
+        let read = |waves: &str| {
+            let text = format!("(id: 3, look: Clear(scatter: (0.1, 0.1, 0.1), absorb: (0.3, 0.9, 2.), f0: 0.026{waves}))");
+            ron::from_str::<MaterialDef>(&text).unwrap().material()
+        };
+        let mut r = voxel_engine::material::MaterialRegistry::new();
+        let still = read("");
+        assert_eq!(still.waves, 0.0);
+        r.try_set(3, "water", read(", waves: 0.4")).unwrap();
+        let bytes = r.gpu_bytes().to_owned();
+        assert_eq!(bytes.len(), 4 * 48);
+        assert!(r.is_transparent(3));
+        assert!(r.try_set(3, "water", read(", waves: 1.1")).is_err());
+        assert_eq!(r.gpu_bytes(), bytes);
+        r.try_set(3, "water", still).unwrap();
+        assert_ne!(r.gpu_bytes(), bytes);
     }
 
     #[test]

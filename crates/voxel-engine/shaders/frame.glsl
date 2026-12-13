@@ -51,8 +51,9 @@ layout(std140, binding = 12) uniform Frame {
     ivec4 corner[2];  // drawing origins in world coordinates, in their own units, wrapped to 32 bits
     vec4 drift[2];    // the tint that drifts over metres, for a place said from each drawing origin: xy = what to add to it in the lattice of 9 m, zw = in that of 47 m (svo.glsl, valueNoise2)
     uvec4 driftK[2];  // ... and x, y = what to add to those lattices' hashes
-    vec4 ripple[3];   // still water's ripples: of each of their lattices, xy = what to add to a place in it (water.glsl)
-    uvec4 rippleK;    // ... and x, y, z = what to add to each one's hashes
+    vec4 ripple[3];   // water.glsl: still lattice offsets in xy, moving in zw
+    uvec4 rippleK;    // ... and x, y, z = what to add to the still hashes
+    uvec4 chopK;      // ... and to the moving hashes
     vec4 phase;       // x = blade tremble (turns), y,z = swash at the corner (radians), w = ticks since gradual sun change plus one, or zero
     uvec4 localLights; // BVH node count, cache generation, emissive materials present, bodies within lamp reach
     uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
