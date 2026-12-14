@@ -239,6 +239,7 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
     float daylight = sun * weight;
     float sunWeight = weight;
     float shadow = 0.;
+    float cavity = 0.;
     vec3 energy = indirect * weight;
     float exposure = sky * weight;
     vec3 bevel = normal;
@@ -262,7 +263,13 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
         vec3 delta = pixelRay(xy) * d - ray * t;
         float gap = dot(delta, normal);
         float d2 = dot(delta, delta);
-        shadow += max(0., gap - 0.79) * inversesqrt(0.01 + d2) * max(0., 1. - d2 * 0.010);
+        float norm = inversesqrt(0.01+d2);
+        shadow += max(0., gap - 0.61) * norm * max(0., 1. - d2 * 0.012);
+        // The cache sees the room. Retain short contacts when a
+        // camera pixel covers more than one light texel, including
+        // an overhang or a step silhouetted against another surface.
+        float cone = max(0., gap - 0.41 - 0.19*min(pixel,2.5)) * norm;
+        cavity += cone * max(0., 1. - d2*0.0019);
         uvec4 peer = imageLoad(gbuf, q);
         if ((peer.r >> 30u) != 3u || ((peer.a >> 12) & 1023u) != 0u) continue;
         vec3 nn = readEmittingNormal(peer.g);
@@ -297,7 +304,9 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
     sun = mix(sun, daylight / sunWeight, blend);
     normal = normalize(mix(normal, bevel, blend));
     indirect = mix(indirect, energy / weight, blend);
-    contact = 1. - min(0.54, shadow * 0.39) * blend;
+    float ambient = clamp(0.45 * sky + 0.48*sun*max(0.,dot(normal,pc.sun.xyz)),0.,1.);
+    float buried = (shadow * 0.39 + cavity * (0.43-ambient*0.19)) * (4./float(neighbours));
+    contact = 1. - min(0.75, buried) * blend;
 }
 
 void main() {
@@ -458,7 +467,7 @@ void main() {
         }
         // light the open sky would have delivered arrives instead from
         // whatever blocks it: sunlit ground and foliage nearby
-        vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * (finished ? 0.19 : 0.55);
+        vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * (finished ? 0.142 : 0.55);
         vec3 light = pc.sunColor.rgb * (diff * sunVis)
             + skyAmbient(n) * skyVis + bounce;
         if (cached) {

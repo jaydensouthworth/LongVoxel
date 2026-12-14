@@ -39,11 +39,11 @@ vec3 emissionInTree(uint root, float size, vec3 org, vec3 dir, float start, floa
                 exposed = traceOcc(root, size, point, pc.sun.xyz, 0.055, 0., 480., 1., true);
             }
             float separation = hit.t * unitM;
-            float open = smoothstep(0., 3.5, separation);
+            float open = smoothstep(0., 4.65, separation);
             vec3 diffuse = mix(pc.ambSide.rgb, pc.ambUp.rgb, max(0., normal.y));
-            vec3 reflected = hit.color * (diffuse * (0.09 + open * 0.48)
-                             + pc.sunColor.rgb * (0.72 * exposed * facing));
-            radiance += transmission * min(reflected, pc.ambDown.rgb * 1.35);
+            vec3 reflected = hit.color * (diffuse * (0.066 + open * 0.42)
+                             + pc.sunColor.rgb * (0.82 * exposed * facing));
+            radiance += transmission * min(reflected, pc.ambDown.rgb * 2.30);
             // Single diffuse reflection from a nearby, lamp-lit surface.
             // Query only the static lighting tree. Never feed another
             // cache entry's learned irradiance back into the integrator.
@@ -51,7 +51,7 @@ vec3 emissionInTree(uint root, float size, vec3 org, vec3 dir, float start, floa
                 vec3 lit = sampleLocalLights(org + dir * hit.t, normal, face, hit.cellSize, false, false);
                 float falloff = 1. - smoothstep(0.85, BOUNCE_M, separation);
                 vec3 back = hit.color * lit;
-                radiance += transmission * (0.51 * falloff) * back / (vec3(1.) + 1.35 * back);
+                radiance += transmission * (0.78 * falloff) * back / (vec3(1.) + 1.85 * back);
             }
             blocked = true;
         }

@@ -24,6 +24,24 @@ vec2 groove(vec2 d, vec2 pixel, float radius) {
     return clamp((radius - abs(d))/width + 0.5, vec2(0.), min(vec2(1.), 2.*radius/width));
 }
 
+// Filter at the sample footprint before applying contrast. Stone pores
+// fall out first. The staining remains visible across several courses.
+// Use a single integer hash for the four lattice corners in parallel.
+vec3 fibreNoise(vec2 uv) {
+    vec2 p = fract(uv);
+    uvec2 i = uvec2(ivec2(floor(uv)));
+    uvec2 salt = uvec2(0x1f123bb5u,0x5f356495u);
+    uvec4 x = uvec4(i.x,i.x+1u,i.x,i.x+1u) & 1023u;
+    uvec4 y = uvec4(i.y,i.y,i.y+1u,i.y+1u) & 1023u;
+    uvec4 h = x * salt.x + y * salt.y;
+    h = ((h>>16u)^h) * 0x7feb352du;
+    h = ((h>>15u)^h) * 0x846ca68bu;
+    vec4 f = vec4(h)*(2./4294967296.)-1.;
+    vec2 t = p*p*(3.-2.*p);
+    vec2 row = mix(f.xz, f.yw,t.x);
+    return vec3(mix(row.x,row.y,t.y), 6.*p*(1.-p)*vec2(mix(f.y-f.x,f.w-f.z,t.y),row.y-row.x));
+}
+
 void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
                    inout vec3 n, inout vec3 albedo) {
     uint kind = reliefPattern(m.flags);
@@ -43,6 +61,9 @@ void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
     vec2 uv = vec2(laying(p,u*m.absorb.x), laying(p,v*m.absorb.y));
     vec2 size = VOXEL_M / m.absorb.xy;
     vec2 footprint = px / size;
+    // Integer frequencies in metres keep the grain continuous at
+    // the 1024 m wrap, independent of board or stretcher dimensions.
+    vec2 st = vec2(laying(p,u*VOXEL_M), laying(p,v*VOXEL_M));
     float amount = m.absorb.z * (1.-smoothstep(946.,1344.,t));
     float tint = 0.;
     vec2 tilt = vec2(0.);
@@ -52,16 +73,29 @@ void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
         // Lay alternate courses half a block out. A broken bond stays
         // legible on the return of a wall, even on oblique elevations.
         if (!board) uv.x += 0.5*mod(floor(uv.y),2.);
-        vec2 d = (fract(uv+0.5)-0.5)*size;
-        float cut = board ? 0.0035 : tile ? 0.006 : 0.0068;
-        vec2 seam = groove(d,px,cut);
-        vec2 shoulder = groove(d,px,cut*2.6) - seam;
-        vec2 resolved = 1.-smoothstep(vec2(0.13),vec2(0.6),footprint);
-        if (board) resolved.y = 0.;
-        seam *= resolved;
+        vec2 mid = (fract(uv)-0.5)*size;
+        vec2 dist = 0.5*size-abs(mid);
+        vec2 resolved = 1.-smoothstep(vec2(0.13),vec2(0.65),footprint);
+        float cut = board ? 0.0032 : tile ? 0.006 : 0.0059;
+        float tumble = 0.022+fleck(uv.yx+13.)*0.026;
+        if (board) {
+            resolved.y = 0.;
+        } else {
+            // Masons remove the high corners, the stretcher is
+            // otherwise level. The mortar is deepest along the sill.
+            dist -= max(vec2(0.),tumble-dist.yx)*.47;
+            cut += fleck(uv+233.)*.0026;
+        }
+        vec2 seam = groove(max(vec2(0.),dist),px,cut)*resolved;
+        vec2 shoulder = groove(max(vec2(0.),dist),px,cut+(board? .005:.013))*resolved;
         float joint = max(seam.x,seam.y);
-        tilt = -sign(d)*shoulder*resolved*0.63;
-        tint += fleck(uv) * (board ? 0.21 : 0.18) * resolved.x - 0.52*joint;
+        tilt = sign(mid)*(shoulder-seam)*0.68;
+        float die = fleck(uv);
+        tint += die * (board ? 0.266 : 0.318) * resolved.x - 0.51*joint
+            - 0.13*max(shoulder.x,shoulder.y);
+        albedo *= 1. + amount*resolved.x*vec3(.062,.012,-.061)*die;
+        tilt.x += resolved.x*die*0.089;
+        tilt.y += resolved.y*fleck(uv+11.)*0.069;
         if (tile) {
             tint += (fract(uv.y)-0.5)*0.21*resolved.y;
             tilt.x += 0.31 * (fract(uv.x)-0.5)*resolved.x;
@@ -108,8 +142,13 @@ void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
         float close = min(wear.x,wear.y);
         float dark = max(joint.x*wear.x,joint.y*wear.y);
         float trim = max(bank.x*wear.x,bank.y*wear.y);
-        tint += stone * 0.33 * close - dark * 0.48 - trim * 0.14;
-        tilt = sign(fromMid)*(bank-joint)*wear*0.78;
+        tint += stone * 0.52 * close - dark * 0.56 - trim * 0.14;
+        tilt = sign(fromMid)*(bank-joint)*wear*0.58;
+        vec2 crown = fromMid / (size*extent);
+        float temper = fleck(index+127.);
+        tilt += close * (vec2(stone,temper) * 0.205 + crown * 0.163);
+        tint += close * (0.055 - dot(crown,crown)*.26);
+        albedo *= 1. + amount*close*(temper*vec3(.207,.058,-.14)+stone*vec3(.14,.03,-.079));
         float edge = abs(dot(tilt, -slope));
         tint += min(0.14,edge*0.068)*trim;
         // Mineral grains on the face of the stone. Let the block
@@ -123,7 +162,33 @@ void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
         tint += fleck(uv) * (1.-smoothstep(0.27,0.93,projected)) * 0.084;
         tint += fleck(uv*4.) * (1.-smoothstep(0.11,0.30,projected)) * 0.122;
     }
-    albedo *= 1.+amount*tint;
+    // Weathering and grain use undistorted surface coordinates. Fade
+    // each octave at the sample footprint, including oblique views.
+    if (kind != WEAVE) {
+        bool timber = kind == GRAIN || kind == BOARDS;
+        vec3 stain = fibreNoise(st*2.);
+        vec2 cuts = st;
+        vec2 span = px;
+        if (timber) {
+            cuts = size.x < size.y ? st : st.yx;
+            cuts *= vec2(4.,0.5);
+            span = (size.x < size.y ? px : px.yx)*vec2(4.,0.5);
+            cuts.x += stain.x*0.050;
+        }
+        float width = max(span.x,span.y);
+        float bump = 1. - smoothstep(0.027,0.108,width);
+        float pock = 1. - smoothstep(0.006,0.030,width);
+        float micro = 1. - smoothstep(0.0014,0.0073,width);
+        vec3 bore = fibreNoise(cuts*10.) * bump;
+        vec3 grit = fibreNoise(cuts*38.) * pock;
+        vec3 pore = fibreNoise(cuts*150.) * micro;
+        albedo *= max(vec3(.25),1.+amount*(stain.x*vec3(.077,.112,.149)
+            + bore.x*.112 + grit.x*.162 + pore.x*.197));
+        if (!timber) {
+            tilt += 0.031*bore.yz + 0.036*grit.yz + 0.04*pore.yz;
+        }
+    }
+    albedo *= max(.22,1.+amount*tint);
     n = normalize(n + amount * (u*tilt.x + v*tilt.y));
 }
 
