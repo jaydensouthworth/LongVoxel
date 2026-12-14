@@ -143,6 +143,7 @@ pub struct FrameParams {
     pub blocker_ages: [[u32; 4]; 64],
     /// Eye relative to the centre and peak extinction, then reciprocal radii.
     pub mist: [[f32; 4]; 2],
+    pub sky_tint: [f32; 4],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

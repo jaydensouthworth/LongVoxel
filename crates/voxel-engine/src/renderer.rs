@@ -228,6 +228,7 @@ impl BounceDrift {
             || before.haze != next.haze
             || before.haze_height != next.haze_height
             || before.ambient_gain != next.ambient_gain
+            || before.sky_tint != next.sky_tint
             || before.cirrus != next.cirrus
         {
             *base = next_tint;
@@ -1832,6 +1833,7 @@ impl TraceRenderer {
         let (latest, blocker_ages) = self.blockers.params(self.frame_index);
         FrameParams {
             blocker_ages,
+            sky_tint: self.env.sky_tint.max(glam::Vec3::ZERO).extend(0.).to_array(),
             mist: self.env.mist.map_or([[0.; 4]; 2], |b| b.params(setup.camera.pos)),
             pos: cam[0],
             right: cam[1],

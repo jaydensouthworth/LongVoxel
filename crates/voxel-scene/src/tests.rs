@@ -1063,6 +1063,9 @@ fn effects_and_environment_follow_their_rows() {
     assert_eq!(scene.env().ambient_gain.to_array(), [1.; 3]);
     scene.apply(set(entity("air"), "Air", "ambient_gain", "(1.1, 1.2, 1.3)")).unwrap();
     assert_eq!((versions(&scene), scene.env().ambient_gain.to_array()), ((8, 10), [1.1, 1.2, 1.3]));
+    assert_eq!(scene.env().sky_tint.to_array(), [1.; 3]);
+    scene.apply(set(entity("air"), "Air", "sky_tint", "(0.5, 1.0, 1.5)")).unwrap();
+    assert_eq!((versions(&scene), scene.env().sky_tint.to_array()), ((8, 11), [0.5, 1., 1.5]));
     assert!(scene.drain().is_empty());
 
     // What decides voxels, and what the simulation is made of: the scene

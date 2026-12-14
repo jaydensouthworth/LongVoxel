@@ -75,6 +75,9 @@ pub struct Environment {
     /// RGB multiplier for indirect daylight. Does not affect the visible
     /// sky, the direct beam, an authored backdrop, or artificial sources.
     pub ambient_gain: Vec3,
+    /// Linear RGB gain of scattered skylight. The horizon, the solar
+    /// disc and the light arriving directly from the sun stay neutral.
+    pub sky_tint: Vec3,
     pub exposure: f32,
     pub backdrop: Option<Backdrop>,
 }
@@ -93,6 +96,7 @@ impl Environment {
             cirrus_offset_m: [0.; 2],
             ground_albedo: Vec3::new(0.105, 0.125, 0.070),
             ambient_gain: Vec3::ONE,
+            sky_tint: Vec3::ONE,
             exposure: 1.0,
             backdrop: None,
         }
@@ -175,7 +179,9 @@ fn sky_radiance(
     let src = e_sun * (phase + Vec3::splat(secondary));
     let vertical = beta_r * H_R + Vec3::splat(mist);
     let lift = (vertical * (0.5 * share * air_mass(env.sun_dir.y))).min(Vec3::splat(4.));
-    src * vexp(lift) * (Vec3::ONE - vexp(-vertical * m)) * std::f32::consts::PI
+    let f = (d.y / 0.24).clamp(0., 1.);
+    let tint = Vec3::ONE.lerp(env.sky_tint.max(Vec3::ZERO), f * f * (3. - 2. * f));
+    src * vexp(lift) * (Vec3::ONE - vexp(-vertical * m)) * std::f32::consts::PI * tint
 }
 
 /// Integrate the model for a camera at `alt` meters.
@@ -245,6 +251,17 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tinted_zenith_also_colours_indirect_light_but_leaves_the_beam_intact() {
+        let env = Environment::default();
+        let a = sky_terms(&env, 910.);
+        let b = sky_terms(&Environment { sky_tint: Vec3::new(0.5, 1., 1.5), ..env }, 910.);
+        assert_eq!(a.sun_color, b.sun_color);
+        assert_eq!(a.haze_extinction, b.haze_extinction);
+        assert_eq!(a.amb_up.y, b.amb_up.y);
+        assert!(a.amb_up.x > b.amb_up.x && a.amb_up.z < b.amb_up.z);
+    }
 
     #[test]
     fn indirect_gain_leaves_the_sky_and_beam_unchanged() {

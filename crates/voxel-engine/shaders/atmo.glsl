@@ -192,6 +192,9 @@ vec3 skyRadiance(vec3 d) {
     // for an opaque atmosphere, where the lower light may round to zero.
     vec3 lift = min(vec3(4.), vertical * (0.5 * share * airMass(pc.sun.y)));
     vec3 col = src * exp(lift) * (1.0 - exp(-vertical * m)) * PI;
+    // Tint the sky and its contribution to diffuse light together
+    // (sky_radiance in atmosphere.rs). Leave the solar disc alone.
+    col *= mix(vec3(1.), pc.skyTint.rgb, smoothstep(0., 0.24, d.y));
     // below the horizon: fade to a dim ground haze
     float below = clamp(-d.y * 6.0, 0.0, 1.0);
     col = mix(col, col * vec3(0.55, 0.57, 0.60), below);

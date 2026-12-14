@@ -482,6 +482,8 @@ pub struct Air {
     pub ground_albedo: [f32; 3],
     /// Linear RGB gain of the diffuse environment, after ground reflection.
     pub ambient_gain: [f32; 3],
+    /// Linear RGB multiplier on the clear zenith, fading out at the horizon.
+    pub sky_tint: [f32; 3],
     /// None uses the atmosphere. A colour replaces it in every direction.
     pub backdrop: Option<[f32; 3]>,
     /// Diffuse light in a scene without an atmosphere.
@@ -496,7 +498,7 @@ impl Default for Air {
             haze: 1.1e-5, haze_height_m: 1400.0, mist: None, backdrop: None,
             cirrus: 0., cirrus_offset_m: [0.; 2],
             ground_albedo: Environment::default().ground_albedo.to_array(),
-            ambient_gain: [1.; 3],
+            ambient_gain: [1.; 3], sky_tint: [1.; 3],
             ambient: [0.12, 0.14, 0.19], stars: 0., star_seed: 0,
         }
     }
@@ -527,6 +529,7 @@ pub fn environment(sun: &Sun, air: &Air, view: &View) -> Environment {
         cirrus_offset_m: air.cirrus_offset_m,
         ground_albedo: air.ground_albedo.map(|v| v.clamp(0., 1.)).into(),
         ambient_gain: air.ambient_gain.map(|v| v.max(0.)).into(),
+        sky_tint: air.sky_tint.map(|v| v.max(0.)).into(),
         exposure: view.exposure,
         backdrop: air.backdrop.map(|color| voxel_engine::atmosphere::Backdrop {
             color: color.map(|c| c.max(0.)).into(),

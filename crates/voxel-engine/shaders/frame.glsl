@@ -63,6 +63,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 refined[2];  // recently refined bounds in drawing voxels; w = active, nearest possible distance
     uvec4 blockerAges[64]; // 32x32 horizontal sectors, packed bytes
     vec4 mist[2];     // eye from bank centre (m), extinction, then reciprocal radii
+    vec4 skyTint;     // RGB gain for scattered light at the zenith
 } pc;
 
 const uint MAT_FINISH = 32u;
