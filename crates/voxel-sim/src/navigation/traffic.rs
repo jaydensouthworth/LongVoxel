@@ -44,7 +44,7 @@ pub enum Pass {
 impl Pass {
     /// Project the combined remaining clearance (left, right) and
     /// separation onto the common lateral axis. Returns a side only
-    /// if it is the sole way to fit both radii in the two corridors.
+    /// if only one bank has room to reliably pass at this width.
     /// A look-ahead controller can use this same choice before contact.
     pub fn required(
         forward: Vec2,
@@ -53,6 +53,17 @@ impl Pass {
         room: Vec2,
         radii: f32,
     ) -> Option<Pass> {
+        Self::select(forward, other_forward, to_other, room, radii, false)
+    }
+
+    fn select(
+        forward: Vec2,
+        other_forward: Vec2,
+        to_other: Vec2,
+        room: Vec2,
+        radii: f32,
+        contact: bool,
+    ) -> Option<Pass> {
         if forward.dot(other_forward) >= -0.66 {
             return None;
         }
@@ -60,11 +71,38 @@ impl Pass {
         let gap = -axis.perp_dot(to_other);
         let open = room * axis.length_squared();
         let need = radii * axis.length();
-        match (open.x - gap >= need, open.y + gap >= need) {
-            (true, false) => Some(Pass::Left),
-            (false, true) => Some(Pass::Right),
-            _ => None,
+        let left = open.x - gap - need;
+        let right = open.y + gap - need;
+        if left < 0. || right < 0. {
+            return if left >= 0. {
+                Some(Pass::Left)
+            } else if right >= 0. {
+                Some(Pass::Right)
+            } else {
+                None
+            };
         }
+        // A few centimetres of taper between consecutive steps can
+        // otherwise flip the only possible pass into a right-of-way
+        // choice and back again forever. Leave a shoulder's movement
+        // in reserve when a wider bank is available.
+        if left.min(right) < 0.068 && (left - right).abs() > 0.11 {
+            return Some(if left > right {
+                Pass::Left
+            } else {
+                Pass::Right
+            });
+        }
+        // In contact, preserve an established side until abreast.
+        // Normal route centring can cancel a sidestep against a kerb.
+        if contact
+            && axis.length_squared() >= 0.9
+            && axis.dot(to_other) > 0.
+            && gap.abs() >= radii * 0.26
+        {
+            return Some(if gap > 0. { Pass::Right } else { Pass::Left });
+        }
+        None
     }
 
     // A near-bank request can cancel the slide every frame. While
@@ -181,12 +219,13 @@ impl Traffic {
                     let forced =
                         if (i as usize) < space.len() && a.inverse_mass > 0. && b.inverse_mass > 0.
                         {
-                            Pass::required(
+                            Pass::select(
                                 a.forward,
                                 b.forward,
                                 b.at - a.at,
                                 space[i as usize] + space[j as usize],
                                 range,
+                                true,
                             )
                         } else {
                             None
@@ -403,6 +442,62 @@ mod tests {
             }
             assert!(pair.iter().all(|p| p.forward.x * p.at.x > 2.), "{pair:?}");
             assert!(closest > 0.74, "{closest}");
+        }
+    }
+    #[test]
+    fn stalled_counterflow_can_pass_with_either_bank_open() {
+        // Opposite door-to-shop routes overlap at a pinch point.
+        // One pedestrian is against the kerb, the other keeps turning
+        // back into that pedestrian under pressure from the queue.
+        for reverse in [false, true] {
+            let mut pair = [walk(0., 1.), walk(0.421, -1.)];
+            pair[1].at.y = -0.243;
+            if reverse {
+                pair.reverse();
+            }
+            let mut solver = Traffic::default();
+            for _ in 0..32 {
+                let edges = pair.map(|p| {
+                    if p.forward.x > 0. {
+                        Vec2::new(0.48 + p.at.y, -p.at.y)
+                    } else {
+                        Vec2::new(0.716 - p.at.y, 0.716 + p.at.y)
+                    }
+                });
+                for (p, free) in pair.iter_mut().zip(edges) {
+                    p.radius = 0.243;
+                    p.low.y = (-0.086f32).max(-free.x);
+                    p.high.y = 0.086f32.min(free.y);
+                    p.travel = if p.forward.x > 0. {
+                        Vec2::new(0.021, 0.086)
+                    } else {
+                        Vec2::new(0.025, -0.062)
+                    };
+                }
+                solver.resolve_with_clearance(&mut pair, 4, &edges);
+                for p in &mut pair {
+                    p.at = p.world();
+                }
+                assert!(pair[0].at.distance(pair[1].at) > 0.479);
+            }
+            assert!(
+                pair.iter().all(|p| p.forward.x * (p.at.x - 0.21) > 0.1),
+                "{pair:?}"
+            );
+        }
+    }
+    #[test]
+    fn a_centimetre_of_taper_does_not_reverse_a_shared_pass() {
+        for (d, room) in [
+            (Vec2::new(0.426, -0.19), Vec2::new(1.82, 0.274)),
+            (Vec2::new(0.471, -0.017), Vec2::new(1.65, 0.46)),
+        ] {
+            for f in [-Vec2::X, Vec2::X] {
+                assert_eq!(
+                    Pass::required(f, -f, f.rotate(d), room, 0.467),
+                    Some(Pass::Left)
+                );
+            }
         }
     }
     #[test]
