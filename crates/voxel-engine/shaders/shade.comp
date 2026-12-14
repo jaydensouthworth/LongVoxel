@@ -264,16 +264,19 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
         float gap = dot(delta, normal);
         float d2 = dot(delta, delta);
         float norm = inversesqrt(0.01+d2);
-        shadow += max(0., gap - 0.61) * norm * max(0., 1. - d2 * 0.012);
         // The cache sees the room. Retain short contacts when a
         // camera pixel covers more than one light texel, including
         // an overhang or a step silhouetted against another surface.
         float cone = max(0., gap - 0.41 - 0.19*min(pixel,2.5)) * norm;
-        cavity += cone * max(0., 1. - d2*0.0019);
         uvec4 peer = imageLoad(gbuf, q);
-        if ((peer.r >> 30u) != 3u || ((peer.a >> 12) & 1023u) != 0u) continue;
+        // A plane carried by a stepped voxel hull can be one cell above
+        // its neighbour. Such a join doesn't block the upper hemisphere.
         vec3 nn = readEmittingNormal(peer.g);
         float facing = dot(normal, nn);
+        float seam = 1. - smoothstep(0.84,0.98,facing) * (1. - smoothstep(1.47,2.52,gap));
+        shadow += max(0., gap - 0.61) * norm * max(0., 1. - d2 * 0.012) * seam;
+        cavity += cone * max(0., 1. - d2*0.0019) * seam;
+        if ((peer.r >> 30u) != 3u || ((peer.a >> 12) & 1023u) != 0u) continue;
         bevel += nn * (0.58 * smoothstep(-0.51, -0.07, facing)
                         * max(0., 1. - d2 * 0.26) * (1. - smoothstep(0.07, 0.94, gap)));
         float w = smoothstep(0.87, 0.994, facing)
