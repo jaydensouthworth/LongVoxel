@@ -10,26 +10,33 @@ layout(push_constant) uniform Window {
     float pixel;
 } window;
 
-// Opposing samples on the same sloping patch cancel. Only the local
-// crease between layers should darken. Exclude silhouettes and the
-// opposite wall of the room. Depth is in the camera's forward direction.
-float elevation(ivec2 p, float z, float r2) {
+// Opposing samples cancel on a sloping patch. Interleave short
+// and long baselines so a mug can darken the board next to its
+// foot without also darkening the opposite wall. Centre the depth
+// range in metres even as the window resolution and lens change.
+float elevation(ivec2 p, float z, float r2, float reach) {
     p = clamp(p, ivec2(window.bounds.xy), ivec2(window.bounds.zw));
-    float d = clamp(z-bodyForward(texelFetch(depth,p,0).x), -0.1, 0.1);
-    if (d < -0.035) return -1.;
-    return d * inversesqrt(r2+d*d) * (1.-smoothstep(0.012,0.056,abs(d)));
+    float d = clamp(z-bodyForward(texelFetch(depth,p,0).x), -reach, reach);
+    float light = d * inversesqrt(r2+d*d);
+    return mix(light, d < 0.? -1. : 0., smoothstep(reach*0.28, reach, abs(d)));
 }
 
 float crease(ivec2 p, float z, float pitch) {
-    const ivec2 offsets[6] = ivec2[6](
-        ivec2(3,0),ivec2(0,3),ivec2(4,4),ivec2(-4,4),ivec2(11,1),ivec2(-1,11));
-    float sum = 0.;
-    for (int i=0; i<6; ++i) {
-        ivec2 v = offsets[i];
-        float r2 = dot(vec2(v),vec2(v))*pitch*pitch;
-        sum += max(elevation(p+v,z,r2)+elevation(p-v,z,r2)-0.15,0.);
+    // A small, fixed spiral in screen space. No temporal accumulation
+    // on this layer: keep contacts still and the cloth free of grain.
+    const ivec2 offsets[8] = ivec2[8](
+        ivec2( 2,  0),ivec2( 0, 3),ivec2( 3,  3),ivec2( 4, -4),
+        ivec2( 7,  2),ivec2(-3, 9),ivec2(10, -4),ivec2( 4, 11));
+    float sum=0.;
+    for(int i=0;i<8;++i) {
+        ivec2 v=offsets[i];
+        float rr = dot(vec2(v),vec2(v))*pitch*pitch;
+        float reach = 0.034+float(i)*0.022;
+        float a = elevation(p+v,z,rr,reach);
+        float b = elevation(p-v,z,rr,reach);
+        sum += max(0.,a+b-0.14);
     }
-    return min(sum*0.08,0.205);
+    return min(sum*0.092,0.286);
 }
 
 void main() {
@@ -46,7 +53,7 @@ void main() {
     float pitch = z * window.pixel;
     if (pitch < 0.006 && sum.a == 4.) {
         float contact = crease(p,z,pitch);
-        sum.rgb *= 1.-contact*(1.-smoothstep(0.002,0.006,pitch));
+        sum.rgb *= 1.-contact*(1.-smoothstep(0.0031,0.006,pitch));
     }
     outColor = sum*0.25;
 }
