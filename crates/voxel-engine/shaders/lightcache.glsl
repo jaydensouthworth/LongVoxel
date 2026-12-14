@@ -165,6 +165,11 @@ uint lcFindOrInsert(ivec3 q, uint tag, out bool claimed) {
 
 // Incident light on a second surface can also reach a nearby receiver.
 const float BOUNCE_M = 4.;
+uint lcRefreshBounce(uint y) {
+    bool sunCurrent = (y & LC_SUN_COUNT) == 0u || (y & LC_BOUNCE_ONLY) != 0u;
+    return (y & 0x81FFFFFFu) | LC_RELIGHT | (sunCurrent ? LC_BOUNCE_ONLY : 0u);
+}
+
 uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
     uvec2 v = lcValue(slot);
     uint stamp = lcStamp(slot);
@@ -176,6 +181,9 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
     if (pc.phase.w > 0. && (v.y & 255u) != 0u && lcAge(v.y, slot) + 1u >= uint(pc.phase.w)) {
         y = (y & 0x81FFFFFFu) | LC_RELIGHT;
     }
+    uint ambient = pc.localLights.w >> 8u;
+    if (scatter && ambient != 0u && (v.y & 255u) != 0u && lcAge(v.y, slot) + 1u >= ambient)
+        y = lcRefreshBounce(y);
     if (pc.lampMotion[0].w > 0. && (v.y & (255u | LC_SEEDED)) != 0u) {
         uint age = lcAge(v.y, slot);
         if (age + 1u >= uint(pc.lampMotion[0].w)) {
@@ -184,19 +192,22 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
             // resampling, including a visit older than the swept bounds.
             float unitM = VOXEL_M * (farTree ? pc.misc3.z : 1.);
             vec3 at = (farTree ? point - pc.farAt.xyz : point) * unitM;
-            float pad = unitM * width + (scatter ? BOUNCE_M : 0.);
+            float size = unitM * width;
+            float pad = (scatter ? BOUNCE_M + size * 2.5 : size);
+            bool dirty = true;
+            if (size <= 1. && all(lessThan(abs(at.xz), vec2(1.e6)))) {
+                uvec2 xy = (uvec2(ivec2(floor(at.xz / VOXEL_M))) + uvec2(pc.corner[0].xz)) >> 7u;
+                uint bits = pc.lampSectors[(xy.y >> 2u) & 7u][xy.y & 3u];
+                dirty = (bits & (1u << (xy.x & 31u))) != 0u;
+            }
             if (age >= uint(pc.lampMotion[1].w) ||
-                (all(greaterThanEqual(at, pc.lampMotion[0].xyz - pad)) &&
+                (dirty && all(greaterThanEqual(at, pc.lampMotion[0].xyz - pad)) &&
                  all(lessThanEqual(at, pc.lampMotion[1].xyz + pad)))) {
                 y |= LC_LAMP;
                 // A direct light is replaced in a single visit. On a
                 // finished surface keep the sampler active for a cycle
                 // to update the short-range indirect term as well.
-                if (scatter) {
-                    bool sunCurrent = (y & LC_SUN_COUNT) == 0u || (y & LC_BOUNCE_ONLY) != 0u;
-                    y = (y & 0x81FFFFFFu) | LC_RELIGHT;
-                    if (sunCurrent) y |= LC_BOUNCE_ONLY;
-                }
+                if (scatter) y = lcRefreshBounce(y);
             }
         }
     }

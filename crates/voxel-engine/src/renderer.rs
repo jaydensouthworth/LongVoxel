@@ -204,6 +204,70 @@ impl Default for WorldInfo {
     }
 }
 
+// The down and side irradiance used directly by the material changes
+// immediately. Only the second, diffusely reflected term is learned.
+// Do not throw away converged direct shadows, or request a new indirect
+// cycle for every floating point step of a continuous surface survey.
+// Between cycles the normal cache verification rays still accumulate.
+#[derive(Default)]
+struct BounceDrift {
+    sampled: Option<glam::Vec3>,
+    changed: Option<u64>,
+}
+
+impl BounceDrift {
+    fn record(&mut self, frame: u64, before: Environment, next: Environment, sun: bool) {
+        let albedo = |e: Environment| e.ground_albedo.clamp(glam::Vec3::ZERO, glam::Vec3::ONE);
+        let base = self.sampled.get_or_insert_with(|| albedo(before));
+        let next_tint = albedo(next);
+        if sun {
+            // All finished surfaces will sample the new sky anyway.
+            *base = next_tint;
+            self.changed = None;
+        } else if (*base - next_tint).abs().max_element() >= 1. / 128.
+            || before.haze != next.haze
+            || before.haze_height != next.haze_height
+            || before.ambient_gain != next.ambient_gain
+            || before.cirrus != next.cirrus
+        {
+            *base = next_tint;
+            self.changed = Some(frame);
+        }
+    }
+
+    fn age(&self, frame: u64) -> u32 {
+        self.changed
+            .map_or(0, |at| (1 + (frame - at) / 8).min(97) as u32)
+    }
+}
+
+#[test]
+fn indirect_tint_accumulates_below_a_step_and_shares_the_next_sun_visit() {
+    let mut drift = BounceDrift::default();
+    let mut current = Environment::default();
+    for frame in 0..96 {
+        let next = Environment {
+            ground_albedo: current.ground_albedo + glam::Vec3::splat(1. / 8192.),
+            ..current
+        };
+        drift.record(frame, current, next, false);
+        current = next;
+        if frame < 63 {
+            assert_eq!(drift.age(frame), 0);
+        }
+    }
+    assert_eq!(drift.age(95), 5);
+    assert_eq!(drift.age(5000), 97);
+    let next = Environment {
+        ground_albedo: glam::Vec3::ZERO,
+        ..current
+    };
+    drift.record(5001, current, next, false);
+    assert_eq!(drift.age(5001), 1);
+    drift.record(5002, next, current, true);
+    assert_eq!(drift.age(5002), 0);
+}
+
 // Keep the vertical lens with the basis. This spare component is part of
 // the rest test and travels with Last, including across a window shift.
 // An aspect change discards history in set_viewport_aspect.
@@ -382,6 +446,7 @@ pub struct TraceRenderer {
     /// Last frame that changed only the direction of the sun by a
     /// fraction of the apparent disc. Converged sky samples stay useful.
     sun_changed: Option<u64>,
+    bounce_drift: BounceDrift,
     /// Temporal resolve must also respond to changes under a still camera.
     environment_changed: Option<u64>,
     /// Small movements of the sun can share a long history. Keep the
@@ -1023,6 +1088,7 @@ impl TraceRenderer {
                 lamp_motion: Default::default(),
                 blockers: Default::default(),
                 sun_changed: None,
+                bounce_drift: BounceDrift::default(),
                 environment_changed: None,
                 daylight_drift: None,
                 palette_changed: None,
@@ -1241,15 +1307,16 @@ impl TraceRenderer {
         }
         // The first or last lamp changes the cache layout. Otherwise
         // the same surface keys, sky and emissive samples stay useful.
-        if self.local_tree.len() == 0 || node_count == 0 {
+        let changed = if self.local_tree.len() == 0 || node_count == 0 {
             self.local_generation = self.local_generation.wrapping_add(1).max(1);
             self.lamp_motion = Default::default();
-        } else if !self.lamp_motion.record(self.frame_index, &update) {
-            self.local_tree.apply(update);
-            return Ok(());
-        }
+            true
+        } else {
+            self.lamp_motion.record(self.frame_index, &self.local_tree, &update)
+        };
         let writes = self.local_tree.apply(update);
         for slot in &mut self.local_pending { slot.merge(&writes); }
+        if !changed { return Ok(()); }
         if self.initialized { self.environment_changed = Some(self.frame_index); }
         self.note_world_changed();
         Ok(())
@@ -1266,6 +1333,7 @@ impl TraceRenderer {
             } else {
                 self.environment_changed = Some(self.frame_index);
             }
+            let sun_moves = self.env.sun_dir != env.sun_dir;
             if self.env.sun_radius != env.sun_radius
                 || (self.indirect_materials & 2 != 0
                     && (self.env.backdrop != env.backdrop || self.env.sun_intensity != env.sun_intensity))
@@ -1273,12 +1341,14 @@ impl TraceRenderer {
             {
                 self.local_generation = self.local_generation.wrapping_add(1).max(1);
                 self.sun_changed = None;
-            } else if self.env.sun_dir != env.sun_dir
-                || (self.indirect_materials & 2 != 0
-                    && (self.env.ground_albedo != env.ground_albedo || self.env.haze != env.haze
-                        || self.env.haze_height != env.haze_height || self.env.ambient_gain != env.ambient_gain))
-            {
-                self.sun_changed = Some(self.frame_index);
+                self.bounce_drift = BounceDrift::default();
+            } else {
+                if sun_moves {
+                    self.sun_changed = Some(self.frame_index);
+                }
+                if self.indirect_materials & 2 != 0 {
+                    self.bounce_drift.record(self.frame_index, self.env, env, sun_moves);
+                }
             }
             self.note_world_changed();
         }
@@ -1793,6 +1863,7 @@ impl TraceRenderer {
             misc3: self.world.far,
             local_lights: [self.local_tree.len() as u32, self.local_generation, self.indirect_materials, 0],
             hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
+            lamp_sectors: self.lamp_motion.sectors(),
             lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
             refined: refine::params(&self.refined, near_vox, setup.camera.pos),
             backdrop: if let Some(b) = self.env.backdrop {
@@ -2043,7 +2114,8 @@ impl TraceRenderer {
         let mut fp = self.frame_params(setup, ts, pose, prev_pose, origin);
         fp.local_lights[3] = u32::from(
             self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))
-        ) | (u32::from(self.has_point_lights() && self.binned[parity]) << 1);
+        ) | (u32::from(self.has_point_lights() && self.binned[parity]) << 1)
+            | (self.bounce_drift.age(self.frame_index) << 8);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo

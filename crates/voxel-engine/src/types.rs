@@ -124,13 +124,16 @@ pub struct FrameParams {
     /// particle.vert). w = ticks since a gradual sun change, plus one.
     pub phase: [f32; 4],
     /// Local-light BVH node count, cache generation, indirect lighting flags,
-    /// and query flags (bit 0 for body shadows, bit 1 for spatial lists).
+    /// query flags (bits 0,1 for body shadows and spatial lists) and age of
+    /// a diffuse-only change in cache ticks plus one (bits 8..14).
     pub local_lights: [u32; 4],
     /// Origin and stride of the recovery rays in the geometry buffer.
     pub hole_rect: [u32; 4],
     /// Bounds in metres of recently changed lights, relative to the
     /// drawing origin. w components are lighting-cache tick counts.
     pub lamp_motion: [[f32; 4]; 2],
+    /// Horizontal sector mask over both retained light-motion windows.
+    pub lamp_sectors: [[u32; 4]; 8],
     /// Linear clear colour and star brightness. Negative w selects
     /// atmosphere, with xy the high cloud phase and z its strength.
     pub backdrop: [f32; 4],

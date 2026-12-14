@@ -62,7 +62,11 @@ impl Bins {
             for z in z0..=z1 {
                 let dz = gap_sq(center[2], z);
                 for y in y0..=y1 {
-                    let dy = if all_heights { 0. } else { gap_sq(center[1], y) };
+                    let dy = if all_heights {
+                        0.
+                    } else {
+                        gap_sq(center[1], y)
+                    };
                     let row = ((z as usize & 31) * 8 + (y as usize & 7)) * 32;
                     for x in x0..=x1 {
                         if gap_sq(center[0], x) + dy + dz > reach_sq {
