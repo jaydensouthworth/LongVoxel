@@ -769,3 +769,91 @@ fn nearby_surface_shadows_the_current_pose_only() -> Result<()> {
     }
     Ok(())
 }
+
+/// At sixteen pixels high, each pair of narrow bands fills a pixel. A
+/// single centre sample makes the whole coat flash as it moves a little.
+#[test]
+#[ignore = "requires Vulkan with four-sample crowd coverage"]
+fn distant_paint_resolves_inside_the_silhouette_as_the_actor_moves() -> Result<()> {
+    use voxel_engine::crowd::{Paint, Part, Pose, SAMPLES};
+    let mut gpu = Gpu::new(false)?;
+    let site = DVec3::new(496., 8., 512.);
+    let scene = scene(site)?;
+    let cells: Vec<_> = (0..16 * 32 * 16)
+        .map(|n| 223 + ((n / 16) % 2) as u8)
+        .collect();
+    let pose = Pose {
+        translation: Vec3::new(-0.25, 0.5, -0.25),
+        rotation: glam::Quat::IDENTITY,
+    };
+    let mut model = Model::bake_sculpted(
+        &[Part {
+            dims: [16, 32, 16],
+            cells: &cells,
+            voxel_size_m: 1. / 32.,
+        }],
+        &[pose; SAMPLES],
+        1,
+        &[0.6],
+    )?;
+    for (id, albedo) in [(223, Vec3::X), (224, Vec3::Z)] {
+        model.set_carved_paint(
+            id,
+            Paint {
+                albedo,
+                roughness: 0.8,
+                f0: 0.,
+                wrap: 0.05,
+            },
+        )?;
+    }
+    let models = [model];
+    let mut r = HeadlessRenderer::new(&mut gpu, SMALL[0], SMALL[1])?;
+    let terrain = world(&scene, &mut gpu, &mut r)?;
+    r.set_crowd(&mut gpu, &models, 1)?;
+    let fov_y = 38f32.to_radians();
+    let distance = SMALL[1] as f64 / (32. * (0.5 * f64::from(fov_y)).tan());
+    let camera = Camera {
+        pos: site + DVec3::new(distance, 1., 0.),
+        yaw: std::f32::consts::PI,
+        pitch: 0.,
+        fov_y,
+    };
+    let mut changes = Vec::new();
+    for step in [0, 1, 2, 3] {
+        let actor = Instance {
+            at: site + DVec3::Y * ((f64::from(step) + 0.25) / 64.),
+            facing: Vec2::X,
+            phase: 0.,
+            uniform: [0; 2],
+            selected: false,
+        };
+        let f = view(&models, camera, &[actor])?;
+        assert_eq!(f.counts().geometry, 0);
+        let image = draw(&mut r, &gpu, camera, Some(&f), &format!("moving-{step}"))?;
+        let mut sum = [0; 3];
+        for y in 199..209 {
+            for x in 318..323 {
+                let p = (y * SMALL[0] as usize + x) * 4;
+                for k in 0..3 {
+                    sum[k] += i32::from(image[p + k]);
+                }
+            }
+        }
+        changes.push(sum.map(|x| x / 50));
+    }
+    r.destroy(&mut gpu);
+    terrain.destroy(&mut gpu);
+    eprintln!("moving paint {changes:?}");
+    for rgb in &changes {
+        assert!(
+            rgb[0].min(rgb[2]) > rgb[1] + 25,
+            "a band vanished {changes:?}"
+        );
+        assert!(
+            (rgb[0] - changes[0][0]).abs() < 12 && (rgb[2] - changes[0][2]).abs() < 12,
+            "paint flashed {changes:?}"
+        );
+    }
+    Ok(())
+}
