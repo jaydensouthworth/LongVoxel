@@ -203,6 +203,7 @@ fn new_near_detail_displaces_a_coarse_silhouette_in_a_few_visits() -> Result<()>
         let mut packet = Packet {
             blob: vec![0; 16],
             nearest: 17.,
+            refinement_clearance: Some((frame.camera.pos.to_array(), 17.)),
             refined: Some(voxel_engine::place::VoxelBox { lo: [0; 3], hi: [255; 3] }),
             ..Packet::default()
         };

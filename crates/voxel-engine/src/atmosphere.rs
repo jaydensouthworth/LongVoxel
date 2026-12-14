@@ -72,6 +72,9 @@ pub struct Environment {
     /// Linear diffuse reflectance of the surrounding ground. Used only
     /// for the lower hemisphere of daylight in an atmosphere.
     pub ground_albedo: Vec3,
+    /// RGB multiplier for indirect daylight. Does not affect the visible
+    /// sky, the direct beam, an authored backdrop, or artificial sources.
+    pub ambient_gain: Vec3,
     pub exposure: f32,
     pub backdrop: Option<Backdrop>,
 }
@@ -89,6 +92,7 @@ impl Environment {
             cirrus: 0.,
             cirrus_offset_m: [0.; 2],
             ground_albedo: Vec3::new(0.105, 0.125, 0.070),
+            ambient_gain: Vec3::ONE,
             exposure: 1.0,
             backdrop: None,
         }
@@ -227,19 +231,33 @@ pub fn sky_terms(env: &Environment, alt: f32) -> SkyTerms {
         down += ground * (-d.y);
     }
     let side = (side[0] + side[1] + side[2] + side[3]) * (1.0 / SAMPLE_COUNT as f32);
+    let gain = env.ambient_gain.max(Vec3::ZERO);
     SkyTerms {
         air_density,
         haze_extinction,
         sun_color,
-        amb_up: up,
-        amb_side: side,
-        amb_down: down * (4.0 / SAMPLE_COUNT as f32),
+        amb_up: up * gain,
+        amb_side: side * gain,
+        amb_down: down * (4.0 / SAMPLE_COUNT as f32) * gain,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_gain_leaves_the_sky_and_beam_unchanged() {
+        let env = Environment::default();
+        let gain = Vec3::new(0.52, 1.25, 1.58);
+        let a = sky_terms(&env, 100.);
+        let b = sky_terms(&Environment { ambient_gain: gain, ..env }, 100.);
+        assert_eq!(a.sun_color, b.sun_color);
+        assert_eq!(a.haze_extinction, b.haze_extinction);
+        assert_eq!(a.amb_up * gain, b.amb_up);
+        assert_eq!(a.amb_side * gain, b.amb_side);
+        assert_eq!(a.amb_down * gain, b.amb_down);
+    }
 
     /// Looking up from dusty ground, the same column of haze gives
     /// the same result regardless of how near the ground it settles.

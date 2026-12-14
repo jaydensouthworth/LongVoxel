@@ -556,7 +556,15 @@ void main() {
     // cells can see different horizons, and several workgroups may
     // request a sample in the same frame. Use a reproducible point on
     // its face, shared with reflections.
-    float s = tree == 1u ? cs : max(cs, exp2(ceil(log2(F))));
+    // At a grazing angle, an image sample covers an ellipse on
+    // the surface. Use its area to select the lighting resolution.
+    // Leave the ray traversal, silhouette, grain and normal alone.
+    float areaF = F;
+    // Limit sharing to smooth horizontal slabs. A raking shot of a
+    // thin hard edge (e.g. a roof) still needs a sample on each step.
+    if (finished && !hard && n.y > 0.895 && hit.normal.y > 0.)
+        areaF *= inversesqrt(max(0.082,abs(dot(n,dir))));
+    float s = tree == 1u ? cs : max(cs, exp2(ceil(log2(areaF))));
     bool nearTexel = (s == cs) && (cs >= 2.0 * F);
     bool perFace = (nearTexel || (finished && hard && s == cs)) && !hit.foliage;
     bool volumetric = nearTexel && hit.foliage;
@@ -565,7 +573,7 @@ void main() {
     vec3 litAt = tree == 1u ? cellMid + hit.normal * (0.5 * cs) : hp;
     vec3 litN = n;
     float litCs = cs;
-    float litF = F;
+    float litF = areaF;
     // A vertical pane shows a lit room. Reusing the sky exposure of
     // the window would erase lamps and leak sunlight through the wall.
     // Keep the established column lighting for water and top surfaces.
@@ -617,7 +625,8 @@ void main() {
             // down: the world's cell of the world's cell)
             for (uint k = 1u; k <= 3u && !seeded; k++) {
                 ivec3 qp = q >> int(k);
-                uint ps = lcFind(qp, (lvl + k) | (6u << 5) | (tree << 8));
+                uint parent = localFace ? face : 6u;
+                uint ps = lcFind(qp, (lvl + k) | (parent << 5) | (tree << 8));
                 if (ps == LC_NONE) continue;
                 uvec2 pv = lcValue(ps);
                 if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {

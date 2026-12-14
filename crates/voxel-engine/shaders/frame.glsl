@@ -59,7 +59,7 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
     vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
     vec4 backdrop;    // xyz = clear colour, w = star brightness or -1 for atmosphere
-    vec4 refined[2];  // recently refined near-tree bounds, in drawing voxels
+    vec4 refined[2];  // recently refined bounds in drawing voxels; w = active, nearest possible distance
     uvec4 blockerAges[64]; // 32x32 horizontal sectors, packed bytes
     vec4 mist[2];     // eye from bank centre (m), extinction, then reciprocal radii
 } pc;

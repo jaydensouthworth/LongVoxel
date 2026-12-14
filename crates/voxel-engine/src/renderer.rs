@@ -18,6 +18,7 @@
 
 mod cloud;
 mod pipelines;
+mod refine;
 use crate::atmosphere::{sky_terms, Environment};
 use crate::corner;
 use crate::gpu::{Buffer, Gpu, Image};
@@ -215,6 +216,28 @@ fn view_basis(camera: &Camera) -> [[f32; 4]; 3] {
     ]
 }
 
+// A small turn of the sun leaves both the old and new directions
+// inside the same shadow penumbra. A change to the sky, exposure or
+// local lights must still respond quickly, including at a sparse rate.
+fn daylight_drift(prev: Environment, next: Environment) -> bool {
+    prev.sun_dir.distance_squared(next.sun_dir) < (next.sun_radius * 0.21).powi(2)
+        && prev.ground_albedo.distance_squared(next.ground_albedo) < 0.0016
+        && Environment { sun_dir: next.sun_dir, ground_albedo: next.ground_albedo, ..prev } == next
+}
+
+#[test]
+fn a_clock_tick_is_different_from_relighting_a_room() {
+    let a = Environment::default();
+    let b = Environment {
+        sun_dir: (a.sun_dir + glam::Vec3::X * (0.1 * a.sun_radius)).normalize(),
+        ..a
+    };
+    assert!(daylight_drift(a, b));
+    assert!(!daylight_drift(a, Environment { sun_dir: -b.sun_dir, ..b }));
+    assert!(!daylight_drift(a, Environment { exposure: b.exposure * 1.2, ..b }));
+    assert!(!daylight_drift(a, Environment { ambient_gain: glam::Vec3::splat(2.), ..b }));
+}
+
 /// Do the two frames use the same position, orientation and lens?
 /// Ignore the eye's height above the datum in pos.w. Shifting the
 /// window may round it even when the camera hasn't moved in the window.
@@ -359,6 +382,10 @@ pub struct TraceRenderer {
     sun_changed: Option<u64>,
     /// Temporal resolve must also respond to changes under a still camera.
     environment_changed: Option<u64>,
+    /// Small movements of the sun can share a long history. Keep the
+    /// time of a discontinuous update separate, even if the sky moves
+    /// again while that update is still being resolved.
+    daylight_drift: Option<u64>,
     palette_changed: Option<u64>,
     // bit 0 emits, bit 1 receives short-range reflected daylight
     indirect_materials: u32,
@@ -455,7 +482,7 @@ pub struct TraceRenderer {
     changed_at: Option<f32>,
     /// One union per upload frame. A continuing stream does not keep
     /// the first frame's bounds alive after its own samples are fresh.
-    refined: Vec<(u64, crate::place::VoxelBox)>,
+    refined: Vec<refine::Change>,
     /// Boxes of the world just changed (voxels of the world, both
     /// corners in), and the frames each is still to be told of to the
     /// shaders (see `note_changed_box`). Said from the detailed tree's
@@ -993,6 +1020,7 @@ impl TraceRenderer {
                 blockers: Default::default(),
                 sun_changed: None,
                 environment_changed: None,
+                daylight_drift: None,
                 palette_changed: None,
                 indirect_materials: 0,
                 transparent_materials: false,
@@ -1228,7 +1256,11 @@ impl TraceRenderer {
 
     pub fn set_environment(&mut self, env: Environment) {
         if self.env != env && self.initialized {
-            self.environment_changed = Some(self.frame_index);
+            if daylight_drift(self.env, env) {
+                self.daylight_drift = Some(self.frame_index);
+            } else {
+                self.environment_changed = Some(self.frame_index);
+            }
             if self.env.sun_radius != env.sun_radius
                 || (self.indirect_materials & 2 != 0
                     && (self.env.backdrop != env.backdrop || self.env.sun_intensity != env.sun_intensity))
@@ -1239,7 +1271,7 @@ impl TraceRenderer {
             } else if self.env.sun_dir != env.sun_dir
                 || (self.indirect_materials & 2 != 0
                     && (self.env.ground_albedo != env.ground_albedo || self.env.haze != env.haze
-                        || self.env.haze_height != env.haze_height))
+                        || self.env.haze_height != env.haze_height || self.env.ambient_gain != env.ambient_gain))
             {
                 self.sun_changed = Some(self.frame_index);
             }
@@ -1589,10 +1621,7 @@ impl TraceRenderer {
                 self.note_changed_box(b.lo, b.hi);
             }
             if let Some(b) = p.refined {
-                match self.refined.last_mut() {
-                    Some((frame, area)) if *frame == self.frame_index => *area = area.union(b),
-                    _ => self.refined.push((self.frame_index, b)),
-                }
+                refine::record(&mut self.refined, self.frame_index, b, p.refinement_clearance);
             }
             self.changed_at = Some(self.changed_at.map_or(p.nearest, |at| at.min(p.nearest)));
         }
@@ -1656,7 +1685,6 @@ impl TraceRenderer {
     }
 
     fn environment_response(&self, setup: &FrameSetup) -> f32 {
-        let Some(at) = self.environment_changed else { return 0.; };
         let interval = 1 << self.trace_mode(setup);
         // A replaced material table can change radiance discontinuously.
         // Accept the next visit to each pixel in full, retaining depth
@@ -1667,8 +1695,14 @@ impl TraceRenderer {
         }
         // React for at least four visits to every pixel. Match the
         // history weight of a moving view, capped to keep fine detail.
-        if self.frame_index - at >= (4 * interval).max(16) { return 0.; }
-        if interval == 1 { 0.2 } else { 0.36 }
+        let recent = |t: u64| self.frame_index - t < (4 * interval).max(16);
+        if self.environment_changed.is_some_and(recent) {
+            if interval == 1 { 0.2 } else { 0.36 }
+        } else if self.daylight_drift.is_some_and(recent) {
+            // Keep a whole jitter cycle when the change is smaller
+            // than the solar disc, while letting slow shadows advance.
+            (0.05 * (interval as f32).sqrt()).min(0.16)
+        } else { 0. }
     }
 
     fn frame_params(&self, setup: &FrameSetup, ts: bool, cam: [[f32; 4]; 4], prev: [[f32; 4]; 4], near_vox: [i64; 3]) -> FrameParams {
@@ -1755,12 +1789,7 @@ impl TraceRenderer {
             local_lights: [self.local_tree.len() as u32, self.local_generation, self.indirect_materials, 0],
             hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
             lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
-            refined: self.refined.iter().map(|&(_, b)| b).reduce(crate::place::VoxelBox::union)
-                .map_or([[0.; 4]; 2], |b| {
-                    let lo = [0, 1, 2].map(|i| (b.lo[i] - near_vox[i]) as f32);
-                    let hi = [0, 1, 2].map(|i| (b.hi[i] - near_vox[i] + 1) as f32);
-                    [[lo[0], lo[1], lo[2], 1.], [hi[0], hi[1], hi[2], 0.]]
-                }),
+            refined: refine::params(&self.refined, near_vox, setup.camera.pos),
             backdrop: if let Some(b) = self.env.backdrop {
                 b.color.extend(b.stars.max(0.)).into()
             } else if self.env.cirrus > 0. {
@@ -2002,7 +2031,7 @@ impl TraceRenderer {
         }
         // Five fresh samples leave less than 3% of a coarse silhouette.
         let visits = 5u64 << self.trace_mode(setup);
-        self.refined.retain(|(at, _)| self.frame_index - *at < visits);
+        self.refined.retain(|c| self.frame_index - c.frame < visits);
         let mut fp = self.frame_params(setup, ts, pose, prev_pose, origin);
         fp.local_lights[3] = u32::from(
             self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))

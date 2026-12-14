@@ -133,7 +133,7 @@ pub struct FrameParams {
     /// Linear clear colour and star brightness. Negative w selects
     /// atmosphere, with xy the high cloud phase and z its strength.
     pub backdrop: [f32; 4],
-    /// Recent LOD refinement in drawing voxels, first W = active.
+    /// Recent LOD refinement in drawing voxels. W = active, nearest possible distance.
     pub refined: [[f32; 4]; 2],
     /// Recent changes in reach of lamps and emitting surfaces, one byte per sector.
     pub blocker_ages: [[u32; 4]; 64],

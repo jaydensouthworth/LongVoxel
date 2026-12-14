@@ -249,7 +249,7 @@ void main() {
             // trace.comp)
             for (uint k = 1u; k <= 3u && !seeded; k++) {
                 ivec3 qp = q >> int(k);
-                uint ps = lcFind(qp, (lvl + k) | (6u << 5) | (tree << 8));
+                uint ps = lcFind(qp, (lvl + k) | (face << 5) | (tree << 8));
                 if (ps == LC_NONE) continue;
                 uvec2 pv = lcValue(ps);
                 if ((pv.y & 0xFFu) >= 2u || (pv.y & LC_SEEDED) != 0u) {

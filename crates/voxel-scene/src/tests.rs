@@ -526,7 +526,7 @@ fn a_field_a_kind_has_not_names_the_file_and_the_line() {
 
     let text = yard.replace("\"oak\": (id: 3,", "\"oak\": (id: 3, shiny: true,");
     let e = open(&text);
-    assert!(e.contains(&format!("{file}:{}: material \"oak\" has a field \"shiny\", and a material has none of that name (it has: id, look, finish, emission, sways, matter)", line_with(&text, "shiny"))), "{e}");
+    assert!(e.contains(&format!("{file}:{}: material \"oak\" has a field \"shiny\", and a material has none of that name (it has: id, look, finish, relief, emission, sways, matter)", line_with(&text, "shiny"))), "{e}");
 
     let text = yard.replace("    entities: [", "    over: (\n        entities: {\n            \"sun\": (parts: { \"Sun\": (radius: 0.02,\n                azimuth: 10.0) }),\n        },\n    ),\n    entities: [");
     let e = open(&text);
@@ -1060,6 +1060,9 @@ fn effects_and_environment_follow_their_rows() {
     assert_eq!(versions(&scene), (8, 8));
     scene.apply(set(entity("air"), "Air", "mist", "None")).unwrap();
     assert_eq!((versions(&scene), scene.env().mist), ((8, 9), None));
+    assert_eq!(scene.env().ambient_gain.to_array(), [1.; 3]);
+    scene.apply(set(entity("air"), "Air", "ambient_gain", "(1.1, 1.2, 1.3)")).unwrap();
+    assert_eq!((versions(&scene), scene.env().ambient_gain.to_array()), ((8, 10), [1.1, 1.2, 1.3]));
     assert!(scene.drain().is_empty());
 
     // What decides voxels, and what the simulation is made of: the scene

@@ -757,6 +757,7 @@ impl Scene {
         let bits = |e: &Environment| [e.sun_dir.x, e.sun_dir.y, e.sun_dir.z, e.sun_radius, e.sun_intensity, e.haze, e.haze_height, e.exposure].map(f32::to_bits);
         if bits(&env) != bits(&self.env) || env.backdrop != self.env.backdrop
             || env.ground_albedo != self.env.ground_albedo || env.mist != self.env.mist
+            || env.ambient_gain != self.env.ambient_gain
             || env.cirrus != self.env.cirrus || env.cirrus_offset_m != self.env.cirrus_offset_m
         {
             self.env_version += 1;

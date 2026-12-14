@@ -23,6 +23,7 @@ fn validate(def: &MaterialDef) -> Result<()> {
         ensure!(!m.transparent && !m.foliage, "a finish requires an opaque surface");
         ensure!(unit(m.roughness), "roughness must be in 0..1");
     }
+    m.validate_relief()?;
     ensure!(unit(m.f0), "reflectance must be in 0..1");
     ensure!(
         m.absorb.into_iter().all(|a| a.is_finite() && a >= 0.),
@@ -67,6 +68,7 @@ impl Scene {
             emission: 0.,
             sways: false,
             finish: None,
+            relief: None,
             matter: None,
         })
     }
@@ -127,6 +129,14 @@ impl Scene {
         };
         if old.emission != def.emission {
             set("emission", raw_of(&def.emission)?);
+        }
+        if old.relief != def.relief {
+            changes.push(Change::Set {
+                target: Target::Def("material".into(), name.into()),
+                kind: "material".into(),
+                field: "relief".into(),
+                value: def.relief.as_ref().map(raw_of).transpose()?,
+            });
         }
         if old.finish != def.finish {
             changes.push(Change::Set {

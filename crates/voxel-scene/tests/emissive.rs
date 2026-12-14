@@ -405,6 +405,171 @@ fn upright_glass_preserves_sight_lines_and_reflects_the_room() -> Result<()> {
 }
 
 #[test]
+fn a_profile_is_a_finite_opaque_material_edit_at_every_world_resolution() -> Result<()> {
+    use voxel_engine::material::Pattern;
+    use voxel_scene::{
+        kinds::{Finish, Relief},
+        Cost,
+    };
+    let mut scene = room()?;
+    let original = scene.material_definition("plaster")?;
+    let mut def = original.clone();
+    let key = scene.cache_key("near", 0.001);
+    let bytes = scene.materials().gpu_bytes().to_vec();
+    def.relief = Some(Relief {
+        pattern: Pattern::RunningBond,
+        size_m: [0.61, 0.27],
+        strength: 0.8,
+    });
+    assert!(scene.material_change("plaster", &def).is_err());
+    def.finish = Some(Finish {
+        roughness: 0.77,
+        f0: 0.04,
+    });
+    for (width, height, strength) in [
+        (0., 1., 0.5),
+        (0.1, f32::NAN, 0.5),
+        (0.2, -0.1, 0.5),
+        (1., 2., 1.1),
+        (0.3, 0.2, f32::NAN),
+    ] {
+        let mut bad = def.clone();
+        bad.relief = Some(Relief {
+            pattern: Pattern::Boards,
+            size_m: [width, height],
+            strength,
+        });
+        assert!(scene.material_change("plaster", &bad).is_err());
+    }
+    let (set, cost) = scene.material_change("plaster", &def)?;
+    assert_eq!(cost, Cost::Reupload);
+    let undo = scene.apply(set)?;
+    let brick = scene.materials().gpu_bytes().to_vec();
+    assert_eq!(brick.len(), bytes.len());
+    assert_eq!(scene.material_definition("plaster")?, def);
+    assert_eq!(scene.cache_key("near", 0.001), key);
+    def.relief.as_mut().unwrap().pattern = Pattern::Boards;
+    let (wood, cost) = scene.material_change("plaster", &def)?;
+    assert_eq!(cost, Cost::Reupload);
+    scene.drain();
+    let restore = scene.apply(wood)?;
+    assert_eq!(scene.drain(), vec![Cost::Reupload]);
+    assert_ne!(scene.materials().gpu_bytes(), brick);
+    assert_eq!(scene.cache_key("near", 0.001), key);
+    scene.apply(restore)?;
+    assert_eq!(scene.materials().gpu_bytes(), brick);
+    scene.apply(undo)?;
+    assert_eq!(scene.materials().gpu_bytes(), bytes);
+    assert_eq!(scene.material_definition("plaster")?, original);
+    Ok(())
+}
+
+#[test]
+fn leads_require_a_solid_pane_and_leave_the_underlying_glass_intact() -> Result<()> {
+    use voxel_engine::material::Pattern;
+    use voxel_scene::{kinds::Relief, Cost};
+
+    let mut scene = room()?;
+    let key = scene.cache_key("near", 0.001);
+    let lattice = Relief {
+        pattern: Pattern::Lattice,
+        size_m: [0.21, 0.3],
+        strength: 0.9,
+    };
+    for name in ["pool", "plaster"] {
+        let mut def = scene.material_definition(name)?;
+        def.relief = Some(lattice);
+        assert!(scene.material_change(name, &def).is_err());
+    }
+    let mut pane = scene.material_definition("pane")?;
+    let initial = scene.materials().gpu_bytes().to_vec();
+    pane.relief = Some(lattice);
+    let (change, cost) = scene.material_change("pane", &pane)?;
+    assert_eq!(cost, Cost::Reupload);
+    let undo = scene.apply(change)?;
+    assert_eq!(scene.material_definition("pane")?, pane);
+    assert_eq!(scene.cache_key("near", 0.001), key);
+    assert_ne!(scene.materials().gpu_bytes(), initial);
+    scene.apply(undo)?;
+    assert_eq!(scene.materials().gpu_bytes(), initial);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan and the shared GPU measurement slot"]
+fn thin_leads_and_stone_joints_survive_a_sparse_resolve() -> Result<()> {
+    use voxel_engine::material::Pattern;
+    use voxel_scene::kinds::{Finish, Relief};
+    let mut scene = room()?;
+    scene.apply(emission("3.0")?)?;
+    // The middle of the red panel is behind glass. Its right neighbour
+    // is a solid white wall, with no pane between it and the camera.
+    fill(&scene, [3., 2.5, -0.52], [3.125, 6., 0.52], 5)?;
+    fill(&scene, [7.75, 2.5, -2.5], [8., 6., -1.], 1)?;
+    fill(&scene, [7.75, 2.5, 1.], [8., 6., 2.5], 1)?;
+    let mut plaster = scene.material_definition("plaster")?;
+    plaster.finish = Some(Finish {
+        roughness: 0.84,
+        f0: 0.04,
+    });
+    let (change, _) = scene.material_change("plaster", &plaster)?;
+    scene.apply(change)?;
+    let mut gpu = Gpu::new(false)?;
+    let mut r = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    r.inner.set_environment(scene.env());
+    let world = upload(&scene, &mut gpu, &mut r)?;
+    let mut frame = setup(1.);
+    frame.checkerboard = true;
+    frame.quarter = true;
+    let mut images = vec![];
+    for pass in 0..2 {
+        if pass == 1 {
+            for (id, pattern, size_m) in [
+                ("pane", Pattern::Lattice, [0.25, 0.32]),
+                ("plaster", Pattern::RunningBond, [0.42, 0.23]),
+            ] {
+                let mut m = scene.material_definition(id)?;
+                m.relief = Some(Relief {
+                    pattern,
+                    size_m,
+                    strength: 1.,
+                });
+                let (change, _) = scene.material_change(id, &m)?;
+                scene.apply(change)?;
+            }
+        }
+        r.inner.set_materials(&mut gpu, scene.materials())?;
+        for _ in 0..112 {
+            r.render(&gpu, &frame)?;
+        }
+        images.push(r.read_pixels(&gpu)?);
+    }
+    world.destroy(&mut gpu);
+    r.destroy(&mut gpu);
+    let red = |pass: usize, x: u32, y: u32| images[pass][((y * WIDTH + x) * 4) as usize];
+    let mut lead = 0;
+    let mut clear = 0;
+    let mut stone = 0;
+    for y in 52..89 {
+        for x in 172..212 {
+            let delta = i16::from(red(0, x, y)) - i16::from(red(1, x, y));
+            lead += usize::from(delta > 16);
+            clear += usize::from(delta.abs() < 4);
+        }
+        for x in 233..254 {
+            stone += usize::from(red(0, x, y).abs_diff(red(1, x, y)) > 3);
+        }
+    }
+    eprintln!("resolved glass {clear} leads {lead} shaped masonry {stone}");
+    assert!(
+        lead > 60 && clear > lead,
+        "a tracery with clear glass between the leads"
+    );
+    assert!(stone > 45, "stone relief disappeared");
+    Ok(())
+}
+
+#[test]
 fn dielectric_finish_edits_use_the_material_upload_without_changing_voxel_data() -> Result<()> {
     use voxel_scene::{
         kinds::{Finish, Look},

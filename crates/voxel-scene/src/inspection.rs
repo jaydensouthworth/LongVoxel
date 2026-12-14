@@ -133,6 +133,7 @@ pub(crate) fn register(reg: &mut Registry) {
             ("haze_height_m", number("m", 10., 0.01, MAX)),
             ("cirrus", number("", 0.05, 0., 1.)),
             ("ground_albedo", Color),
+            ("ambient_gain", Vector { axes: &["R","G","B"], unit: "", step: 0.025, min: 0., max: MAX }),
             ("ambient", Color),
             ("backdrop", OptionalColor),
             ("stars", GAIN),

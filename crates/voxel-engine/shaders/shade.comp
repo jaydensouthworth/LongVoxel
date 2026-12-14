@@ -95,6 +95,8 @@ vec3 mirrorLit(uvec2 mg, vec3 at, vec3 r, float image) {
 
 // Is the eye itself in transparent matter - under water? Then every ray
 // begins in it, and what is in the air lies beyond it.
+#include "relief.glsl"
+
 bool eyeInClear() { return pc.light2.w > 0.5; }
 
 
@@ -172,6 +174,8 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
         // (gas.comp) is of the eye's own rays.
         if (veils() && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach, true);
         col = mix(col, sky, fres);
+        if (pane && ((m.flags >> 6u) & 15u) == LATTICE && dist < 100.)
+            col = paneLattice(col, m, dir, p / VOXEL_M, n, light, dist);
     }
     return col;
 }
@@ -220,21 +224,36 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
     float a = float(phase) * 0.5890486;
     vec2 axis = vec2(cos(a), sin(a));
     float radius = clamp((0.60 + 1.82 * fract(float(phase) * 0.625 + 0.32)) / pixel, 1.12, 27.);
-    float weight = 0.86;
+    // At a low angle, one pixel along the street can span dozens of
+    // texels. Find the screen tangent of the surface. Along this axis
+    // two samples in the trace pattern stay neighbours on the object.
+    float facingEye = abs(dot(ray,normal));
+    float glancing = 1. - smoothstep(0.12,0.49,facingEye);
+    vec2 side = vec2(dot(normal,pc.up.xyz),dot(normal,pc.right.xyz));
+    side *= inversesqrt(max(1e-5,dot(side,side)));
+    float wide = smoothstep(0.129,0.47,pixel);
+    float stepPx = exp2(0.5 * float(traceMode()));
+    float radial = max(radius,stepPx * (1.125 + 1.22*fract(0.375*float(phase))));
+    float weight = mix(0.86,0.29,wide);
     float daylight = sun * weight;
+    float sunWeight = weight;
     float shadow = 0.;
     vec3 energy = indirect * weight;
     float exposure = sky * weight;
     vec3 bevel = normal;
     for (int j = 0; j < 4; j++) {
         axis = vec2(-axis.y, axis.x);
-        ivec2 p = centre + ivec2(round(radius * axis));
+        float sideStep = j < 2 ? radial : 1.9*radial;
+        vec2 along = side * (j%2==0 ? sideStep : -sideStep);
+        float fraction = glancing * (j<2 ? 1. : 0.68);
+        vec2 projected = mix(axis*radial,along,fraction);
+        ivec2 p = centre + ivec2(round(mix(radius*axis,projected,wide)));
         if (any(greaterThanEqual(uvec2(p), uvec2(pc.params.zw)))) continue;
         ivec2 q = gbufCell(uvec2(p));
         uvec2 xy = tracedPixel(uvec2(q));
         if (any(greaterThanEqual(xy, uvec2(pc.params.zw)))) continue;
         float d = imageLoad(tRay, q).r;
-        if (abs(d - t) > 10.) continue;
+        if (abs(d - t) > 10. + wide * 24.) continue;
         vec3 delta = pixelRay(xy) * d - ray * t;
         float gap = dot(delta, normal);
         float d2 = dot(delta, delta);
@@ -246,7 +265,7 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
         bevel += nn * (0.58 * smoothstep(-0.51, -0.07, facing)
                         * max(0., 1. - d2 * 0.26) * (1. - smoothstep(0.07, 0.94, gap)));
         float w = smoothstep(0.87, 0.994, facing) * (1. - smoothstep(0.62, 1.25, abs(gap)))
-            * (1. - smoothstep(6., 48., d2));
+            * (1. - smoothstep(6.+92.*wide,48.+742.*wide,d2));
         if (w <= 0. || (materials[peer.g >> 24].flags & MAT_FINISH) == 0u) continue;
         uint word = peer.b;
         if ((peer.a & GBUF_LIGHT_INLINE) == 0u) {
@@ -259,12 +278,16 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
             word = v.x;
         }
         exposure += w * (float(word >> 16) * (1. / 65535.));
-        daylight += w * (float(word & 65535u) * (1. / 65535.));
+        // Keep direct shadow boundaries much tighter than the
+        // indirect pass. Never average sunlight across a projecting lip.
+        float sw = w * (1.-smoothstep(4.,21.,d2));
+        daylight += sw * (float(word & 65535u) * (1. / 65535.));
+        sunWeight += sw;
         weight += w;
     }
     float blend = 1. - smoothstep(1060., 1450., t);
     sky = mix(sky, exposure / weight, blend);
-    sun = mix(sun, daylight / weight, blend);
+    sun = mix(sun, daylight / sunWeight, blend);
     normal = normalize(mix(normal, bevel, blend));
     indirect = mix(indirect, energy / weight, blend);
     contact = 1. - min(0.54, shadow * 0.39) * blend;
@@ -368,8 +391,11 @@ void main() {
         vec3 incoming = cached ? localUnpack(LC_LOCAL(g.b)) : vec3(0.);
         float contact = 1.;
         bool finished = kind == 3u && (materials[g.g >> 24].flags & MAT_FINISH) != 0u;
-        if (finished && !clear && t < 1450.)
+        if (finished && !clear && t < 1450.) {
+            vec3 plane = n;
             gatherDiffuse(ip, dir, t, n, sunVis, skyVis, incoming, contact);
+            surfaceRelief(materials[g.g >> 24], plane, dir, t, n, albedo);
+        }
         float wet = 0.0;
         vec2 open = vec2(1.0); // the share of the sun and of the sky that clouds leave, here
         if (pc.cloudN.x > 0.0) {

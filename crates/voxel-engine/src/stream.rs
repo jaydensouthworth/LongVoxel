@@ -146,6 +146,10 @@ pub struct Packet {
     /// Finer geometry arriving close to the eye. Only colour history
     /// needs to catch up here. Cached lighting and ray starts stay valid.
     pub refined: Option<crate::place::VoxelBox>,
+    /// An open ball containing none of this pass's refinements. Centre
+    /// in world metres, radius in detailed voxels. A large union of
+    /// distant changes can otherwise cover everything in the foreground.
+    pub refinement_clearance: Option<([f64; 3], f32)>,
 }
 
 /// Largest packet: a frame takes whole packets, so this is the grain of
@@ -2391,7 +2395,7 @@ struct Worker {
 /// with them, a pass's new tops, and how near the camera the pass came
 /// (`Packet::nearest`).
 type Packing = (Vec<Write>, Option<Vec<[i64; 3]>>, Option<Vec<i64>>, f32,
-    Option<crate::place::VoxelBox>, Option<crate::place::VoxelBox>);
+    Option<crate::place::VoxelBox>, Option<(crate::place::VoxelBox, [f64; 3], f32)>);
 
 /// How high the content of a built region reaches, from the region's
 /// floor, in its own units: `size` is the region's edge.
@@ -2591,7 +2595,10 @@ impl Worker {
                         // Split uploads can span several frames. Keep the
                         // bounds active through the final node write.
                         p.rebuilt = rebuilt;
-                        p.refined = refined;
+                        if let Some((bounds, eye, radius)) = refined {
+                            p.refined = Some(bounds);
+                            p.refinement_clearance = Some((eye, radius));
+                        }
                     }
                     if let Some(corners) = corners {
                         // A shift's writes and new window corners take effect together.
@@ -3438,6 +3445,7 @@ impl Worker {
         let mut rebuilt: Option<crate::place::VoxelBox> = None;
         let mut refined: Option<crate::place::VoxelBox> = None;
         let eye_in_near = self.trees[0].anchor(cam);
+        let mut clearance = f64::MAX;
         let mut nearest = f64::MAX;
         // the tree is locked for a few dozen patches at a time, so a
         // reader (the renderer's clearance query) is never held off
@@ -3525,6 +3533,7 @@ impl Worker {
                     if t.key.tree == 0 && (t.kind == Kind::Rebuild || detail) {
                         let lo = [0, 1, 2].map(|a| t.key.origin[a] + self.corners[0][a]);
                         let b = crate::place::VoxelBox { lo, hi: lo.map(|v| v + t.key.size - 1) };
+                        if detail { clearance = clearance.min(dist); }
                         let area = if detail { &mut refined } else { &mut rebuilt };
                         *area = Some(area.map_or(b, |prior| b.union(prior)));
                     }
@@ -3732,7 +3741,8 @@ impl Worker {
             self.shared.packing.fetch_add(1, Ordering::Relaxed);
             if let Some(tx) = &self.pack_tx {
                 let nearest = if nearest == f64::MAX { 0.0 } else { nearest as f32 };
-                let _ = tx.send((writes, None, higher.then(|| self.tops.clone()), nearest, rebuilt, refined));
+                let detail = refined.map(|bounds| (bounds, cam, clearance as f32));
+                let _ = tx.send((writes, None, higher.then(|| self.tops.clone()), nearest, rebuilt, detail));
             }
         }
         self.say_room();

@@ -32,6 +32,34 @@ pub const MAT_SWAY: u32 = 1 << 3;
 pub const MAT_PLANAR: u32 = 1 << 4;
 /// Gather short-range diffuse reflection and shade an opaque dielectric surface.
 pub const MAT_FINISH: u32 = 1 << 5;
+/// Bits 6..9 select a continuous relief pattern on finished surfaces.
+/// Like roughness, changing these does not change the world tree.
+pub const MAT_RELIEF: u32 = 15 << 6;
+
+/// Local profile of a material. The scale lives in metres
+/// independently of the density of the geometry that carries it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Pattern {
+    Mineral = 1,
+    RunningBond = 2,
+    Boards = 3,
+    Grain = 4,
+    Overlap = 5,
+    Weave = 6,
+    /// A fine diamond network on a transparent, solid pane.
+    Lattice = 7,
+    /// Worn flat stones with split ends, laid across horizontal surfaces.
+    Setts = 8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Relief {
+    pub pattern: Pattern,
+    pub size_m: [f32; 2],
+    pub strength: f32,
+}
+
 /// Upper byte of the GPU flags stores the strength of a clear
 /// surface's moving ripples. Keep the 48-byte material table stride.
 const WAVE_SHIFT: u32 = 24;
@@ -49,7 +77,8 @@ pub struct GpuMaterial {
     pub roughness: f32,
     pub emission: f32,
     pub flags: u32,
-    /// Transparent materials: extinction per metre, per colour.
+    /// Extinction per metre on transparent materials. On an opaque relief,
+    /// the same words hold the two frequencies (per voxel) and strength.
     pub absorb: [f32; 3],
     /// Reflectance of the surface seen head on.
     pub f0: f32,
@@ -68,6 +97,7 @@ pub struct Material {
     pub planar: bool,
     /// Enable the near-field light transport and dielectric highlight.
     pub finish: bool,
+    pub relief: Option<Relief>,
     pub transparent: bool,
     /// Motion of a wind-driven water surface in [0, 1]. Zero keeps
     /// the still reflection and is the default for every material.
@@ -79,6 +109,20 @@ pub struct Material {
 }
 
 impl Material {
+    pub fn validate_relief(&self) -> Result<()> {
+        if let Some(r) = self.relief {
+            if r.pattern == Pattern::Lattice {
+                ensure!(self.transparent && self.hard_faces, "needs solid glazing to carry a lattice");
+            } else {
+                ensure!(self.finish, "needs a finish to carry relief");
+            }
+            ensure!(r.size_m.into_iter().all(|s| (0.001..=16.).contains(&s))
+                && (0.0..=1.).contains(&r.strength),
+                "needs relief dimensions in 0.001..16 metres and strength in 0..1");
+        }
+        Ok(())
+    }
+
     pub const fn solid(albedo: [f32; 3], variation: f32, macro_variation: f32) -> Self {
         Self {
             albedo,
@@ -90,6 +134,7 @@ impl Material {
             hard_faces: false,
             planar: false,
             finish: false,
+            relief: None,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -109,6 +154,7 @@ impl Material {
             hard_faces: false,
             planar: false,
             finish: false,
+            relief: None,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -147,6 +193,7 @@ impl Material {
             hard_faces: false,
             planar: false,
             finish: false,
+            relief: None,
             transparent: true,
             waves: 0.0,
             sways: false,
@@ -176,6 +223,7 @@ impl Material {
             hard_faces: true,
             planar: false,
             finish: false,
+            relief: None,
             transparent: false,
             waves: 0.0,
             sways: false,
@@ -223,6 +271,7 @@ impl MaterialRegistry {
                 "material {name:?} reflectance and roughness must be in 0..1"
             );
         }
+        m.validate_relief().map_err(|e| anyhow::anyhow!("material {name:?} {e}"))?;
         ensure!(m.emission.is_finite() && m.emission >= 0., "material {name:?} emission must be finite and nonnegative");
         ensure!((0.0..=1.0).contains(&m.waves) && (m.transparent || m.waves == 0.0),
             "material {name:?} waves require a clear surface and a strength in 0..1");
@@ -234,20 +283,26 @@ impl MaterialRegistry {
             self.mats.resize(i + 1, GpuMaterial::zeroed());
             self.names.resize(i + 1, String::new());
         }
+        // Opaque profiles use the extinction slots. Glass needs those
+        // for transmission, but has no opaque grain or diffuse lobe.
+        let pane = m.relief.filter(|r| r.pattern == Pattern::Lattice);
         self.mats[i] = GpuMaterial {
             albedo: m.albedo,
-            variation: m.variation,
-            macro_variation: m.macro_variation,
-            roughness: m.roughness,
+            variation: pane.map_or(m.variation, |r| crate::VOXEL_SIZE_M / r.size_m[0]),
+            macro_variation: pane.map_or(m.macro_variation, |r| crate::VOXEL_SIZE_M / r.size_m[1]),
+            roughness: pane.map_or(m.roughness, |r| r.strength),
             emission: m.emission,
             flags: if m.foliage { MAT_FOLIAGE } else { 0 }
                 | if m.hard_faces { MAT_HARD_FACES } else { 0 }
                 | if m.planar { MAT_PLANAR } else { 0 }
                 | if m.finish { MAT_FINISH } else { 0 }
+                | m.relief.map_or(0, |r| (r.pattern as u32) << 6)
                 | if m.transparent { MAT_TRANSPARENT } else { 0 }
                 | if m.sways { MAT_SWAY } else { 0 }
                 | (((m.waves * 255.0).round() as u32) << WAVE_SHIFT),
-            absorb: m.absorb,
+            absorb: m.relief.filter(|_| !m.transparent).map_or(m.absorb, |r| {
+                [crate::VOXEL_SIZE_M / r.size_m[0], crate::VOXEL_SIZE_M / r.size_m[1], r.strength]
+            }),
             f0: m.f0,
         };
         self.names[i] = name.into();

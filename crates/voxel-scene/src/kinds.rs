@@ -132,6 +132,31 @@ impl Part for Placed {
     const NAME: &'static str = "Placed";
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "voxel_engine::material::Pattern")]
+enum Pattern {
+    Mineral,
+    RunningBond,
+    Boards,
+    Grain,
+    Overlap,
+    Weave,
+    Lattice,
+    Setts,
+}
+
+/// Detail below one voxel. Size in metres along the surface, before
+/// filtering by a ray's footprint. Lattice requires solid glazing.
+/// All other patterns require an opaque finish.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Relief {
+    #[serde(with = "Pattern")]
+    pub pattern: voxel_engine::material::Pattern,
+    pub size_m: [f32; 2],
+    pub strength: f32,
+}
+
 /// Opt-in response of an opaque surface at close range. The renderer
 /// gathers short-range diffuse reflection on these receivers.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
@@ -154,6 +179,8 @@ pub struct MaterialDef {
     pub look: Look,
     #[serde(default, deserialize_with = "said", serialize_with = "as_said", skip_serializing_if = "Option::is_none")]
     pub finish: Option<Finish>,
+    #[serde(default, deserialize_with = "said", serialize_with = "as_said", skip_serializing_if = "Option::is_none")]
+    pub relief: Option<Relief>,
     /// Emitted linear radiance in units of the material's albedo.
     #[serde(default)]
     pub emission: f32,
@@ -312,6 +339,9 @@ impl MaterialDef {
             hard_faces: base.hard_faces || base.transparent && matches!(self.matter, Some(Matter::Solid { .. })),
             planar: base.planar,
             finish: base.finish,
+            relief: self.relief.map(|r| voxel_engine::material::Relief {
+                pattern: r.pattern, size_m: r.size_m, strength: r.strength,
+            }),
             transparent: base.transparent,
             waves: base.waves,
             sways: self.sways,
@@ -444,6 +474,8 @@ pub struct Air {
     pub cirrus_offset_m: [f32; 2],
     /// Average diffuse reflectance below the horizon in linear RGB.
     pub ground_albedo: [f32; 3],
+    /// Linear RGB gain of the diffuse environment, after ground reflection.
+    pub ambient_gain: [f32; 3],
     /// None uses the atmosphere. A colour replaces it in every direction.
     pub backdrop: Option<[f32; 3]>,
     /// Diffuse light in a scene without an atmosphere.
@@ -458,6 +490,7 @@ impl Default for Air {
             haze: 1.1e-5, haze_height_m: 1400.0, mist: None, backdrop: None,
             cirrus: 0., cirrus_offset_m: [0.; 2],
             ground_albedo: Environment::default().ground_albedo.to_array(),
+            ambient_gain: [1.; 3],
             ambient: [0.12, 0.14, 0.19], stars: 0., star_seed: 0,
         }
     }
@@ -487,6 +520,7 @@ pub fn environment(sun: &Sun, air: &Air, view: &View) -> Environment {
         cirrus: air.cirrus.clamp(0., 1.),
         cirrus_offset_m: air.cirrus_offset_m,
         ground_albedo: air.ground_albedo.map(|v| v.clamp(0., 1.)).into(),
+        ambient_gain: air.ambient_gain.map(|v| v.max(0.)).into(),
         exposure: view.exposure,
         backdrop: air.backdrop.map(|color| voxel_engine::atmosphere::Backdrop {
             color: color.map(|c| c.max(0.)).into(),
@@ -754,7 +788,7 @@ pub(crate) fn register(reg: &mut Registry) {
         reg.def_kind_mut(name).expect("registered with the engine's own").cost = Cost::World;
     }
     let material = reg.def_kind_mut(MaterialDef::NAME).expect("registered with the engine's own");
-    material.field_cost = &[("matter", Cost::Sim), ("emission", Cost::Reupload), ("finish", Cost::Reupload)];
+    material.field_cost = &[("matter", Cost::Sim), ("emission", Cost::Reupload), ("finish", Cost::Reupload), ("relief", Cost::Reupload)];
     // There is one sun in the sky and one air, and a session starts in
     // one place. The clouds are worked out for where the sun stands.
     let sun = reg.part_kind_mut(Sun::NAME).expect("registered with the engine's own");
@@ -807,7 +841,7 @@ mod tests {
         // (the two that have no default: a layer and a material say what they are)
         let layer = LayerDef { is: LayerIs::Generator { kind: "core:flat".into(), with: crate::file::raw("(top_m: 1.0)").unwrap() } };
         assert_eq!(Fields::of(&layer).unwrap().to::<LayerDef>().unwrap(), layer);
-        let water = MaterialDef { id: 4, finish: None, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02, waves: 0. }, sways: false, emission: 0., matter: None };
+        let water = MaterialDef { id: 4, finish: None, relief: None, look: Look::Clear { scatter: [0.03, 0.12, 0.13], absorb: [1.0, 0.2, 0.15], f0: 0.02, waves: 0. }, sways: false, emission: 0., matter: None };
         assert_eq!(Fields::of(&water).unwrap().to::<MaterialDef>().unwrap(), water);
         // (what it is to a body is written bare, and left out is not said)
         assert!(Fields::of(&water).unwrap().get("matter").is_none());
