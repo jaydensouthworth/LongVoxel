@@ -34,6 +34,20 @@ impl Step {
     }
 
     #[inline]
+    fn brake_before(&mut self, leader: &mut Self, push: Vec2) {
+        let before = self.travel;
+        self.shift(push);
+        // A follower backing up against an end stop may not have
+        // enough room. Return the clipped component to the leader.
+        if leader.inverse_mass > 0. && self.travel.x <= self.low.x && self.low.x > -0.035 {
+            let used = self.forward.rotate(self.travel - before);
+            if (push - used).length_squared() > 1e-6 {
+                leader.shift(used - push);
+            }
+        }
+    }
+
+    #[inline]
     fn shift(&mut self, v: Vec2) {
         let local = Vec2::new(self.forward.dot(v), self.forward.perp_dot(v));
         self.travel = (self.travel + local).clamp(self.low, self.high);
@@ -282,11 +296,11 @@ impl Traffic {
                     let longitudinal = a.forward.dot(d);
                     if longitudinal * longitudinal > 0.55 * d2 {
                         if longitudinal < 0. && a.inverse_mass > 0. {
-                            a.shift(push);
+                            a.brake_before(b, push);
                             continue;
                         }
                         if longitudinal > 0. && b.inverse_mass > 0. {
-                            b.shift(-push);
+                            b.brake_before(a, -push);
                             continue;
                         }
                     }
@@ -318,6 +332,21 @@ mod tests {
             inverse_mass: 1.,
         }
     }
+    #[test]
+    fn end_of_lane_limits_how_far_a_queue_can_back_up() {
+        for order in [false, true] {
+            let mut front = walk(0.64, 1.);
+            front.travel.x = -0.085;
+            let mut next = walk(0., 1.);
+            next.low.x = -0.014;
+            next.travel.x = 0.;
+            let mut pair = if order { [next, front] } else { [front, next] };
+            Traffic::default().resolve(&mut pair, 4);
+            assert!((pair[0].world().distance(pair[1].world()) - 0.64).abs() < 0.0001);
+            assert!(pair.iter().all(|s| (s.travel.x + 0.014).abs() < 1e-5));
+        }
+    }
+
     #[test]
     fn closed_door_queues_then_releases_in_order() {
         let mut q: Vec<_> = (0..12).map(|i| walk(-1.1 * i as f32, 1.)).collect();
