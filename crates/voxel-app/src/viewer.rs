@@ -1,6 +1,7 @@
 //! Interactive windowed viewer: flycam + uncapped present for honest
 //! frame-pacing numbers (1% lows) on a moving camera.
 
+mod background;
 mod camera;
 mod editor;
 mod documents;
@@ -142,6 +143,7 @@ impl Drop for SurfaceImages {
 
 struct SwapCtx {
     surface: SurfaceImages,
+    detail: Option<voxel_engine::screen::Detail>,
     particles: voxel_engine::particles::ParticleRenderer,
     bodies: voxel_engine::bodies::BodyRenderer,
     gas: voxel_engine::gas::GasRenderer,
@@ -152,6 +154,7 @@ struct SwapCtx {
 
 impl SwapCtx {
     fn destroy(self, gpu: &mut Gpu) {
+        if let Some(detail) = self.detail { detail.destroy(gpu); }
         if let Some(grid) = self.grid { grid.destroy(gpu); }
         if let Some(ghost) = self.ghost { ghost.destroy(gpu); }
         self.particles.destroy(gpu);
@@ -710,6 +713,7 @@ impl App {
             log::info!("swapchain {}x{} {:?} {:?} x{}", extent.width, extent.height, format.format, present_mode, surface.images.len());
             if let Some(old) = &mut self.swap {
                 if old.surface.format != format.format {
+                    if let Some(detail) = old.detail.take() { detail.destroy(gpu); }
                     if let Some(grid) = old.grid.take() { grid.destroy(gpu); }
                     if let Some(ghost) = old.ghost.take() { ghost.destroy(gpu); }
                     old.bodies.set_surface_format(gpu, format.format)?;
@@ -1418,6 +1422,12 @@ impl App {
         let sheets = self.swap.as_mut().unwrap().sheet.prepare(gas_parity, eye, &live.sheets, self.cfg.sheet_liquid);
         renderer.set_sheets(sheets);
         let swap = self.swap.as_mut().unwrap();
+        let sharpness = self.cfg.display.settings.sharpness;
+        if sharpness > 0. && swap.detail.is_none() {
+            swap.detail = Some(voxel_engine::screen::Detail::new(
+                gpu, renderer.set_layout(), swap.surface.format,
+            )?);
+        }
         let grid = self.editor.grid_projection(self.cam.pos);
         if grid.is_some() && swap.grid.is_none() {
             swap.grid = Some(voxel_engine::grid::GridRenderer::new(
@@ -1525,100 +1535,13 @@ impl App {
                     g.submitted(mode as usize);
                 }
             }
-            let out_img = renderer.output().raw;
-
-            let swap_img = swap.surface.images[img_idx as usize];
-            let screen_transfer = vk::PipelineStageFlags2::BLIT | vk::PipelineStageFlags2::CLEAR;
-            let barriers = [vk::ImageMemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                .dst_stage_mask(screen_transfer)
-                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .old_layout(vk::ImageLayout::UNDEFINED)
-                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                .image(swap_img)
-                .subresource_range(COLOR_SUBRANGE)];
-            d.cmd_pipeline_barrier2(
-                cb,
-                &vk::DependencyInfo::default().image_memory_barriers(&barriers),
-            );
-            let whole = |w: u32, h: u32| {
-                [
-                    vk::Offset3D::default(),
-                    vk::Offset3D {
-                        x: w as i32,
-                        y: h as i32,
-                        z: 1,
-                    },
-                ]
-            };
             // The frame keeps its shape. A window of another shape (a
             // compositor that tiles gives a window what room it has: a
             // tall column, say) shows it as large as it fits, in the
             // middle, with black beside it - not stretched to the window.
             let shown_at = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
-            if shown_at.extent != swap.surface.extent {
-                d.cmd_clear_color_image(
-                    cb,
-                    swap_img,
-                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                    &vk::ClearColorValue { float32: [0.0, 0.0, 0.0, 1.0] },
-                    &[COLOR_SUBRANGE],
-                );
-                // The central blit overwrites part of the cleared image.
-                let cleared = vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
-                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::BLIT)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .image(swap_img)
-                    .subresource_range(COLOR_SUBRANGE);
-                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default()
-                    .image_memory_barriers(std::slice::from_ref(&cleared)));
-            }
-            d.cmd_blit_image(
-                cb,
-                out_img,
-                vk::ImageLayout::GENERAL,
-                swap_img,
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                &[vk::ImageBlit {
-                    src_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    src_offsets: whole(renderer.width, renderer.height),
-                    dst_subresource: vk::ImageSubresourceLayers {
-                        aspect_mask: vk::ImageAspectFlags::COLOR,
-                        mip_level: 0,
-                        base_array_layer: 0,
-                        layer_count: 1,
-                    },
-                    dst_offsets: [
-                        vk::Offset3D {
-                            x: shown_at.offset.x,
-                            y: shown_at.offset.y,
-                            z: 0,
-                        },
-                        vk::Offset3D {
-                            x: shown_at.offset.x + shown_at.extent.width as i32,
-                            y: shown_at.offset.y + shown_at.extent.height as i32,
-                            z: 1,
-                        },
-                    ],
-                }],
-                vk::Filter::LINEAR,
-            );
-            // ... drawn onto the frame where it is shown (what the
-            // renderer keeps is also its history).
-            let mut shown = (
-                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                vk::PipelineStageFlags2::BLIT,
-                vk::AccessFlags2::TRANSFER_WRITE,
-            );
+            let swap_img = swap.surface.images[img_idx as usize];
+            let mut shown = swap.background(d, cb, renderer, parity, img_idx as usize, shown_at, sharpness);
             renderer.timed_effects(d, cb, parity, true, |mark| {
                 if over.any(parity) || grid.is_some() || ghost.is_some() {
                     over.record_layer(d, cb, renderer.frame_set(parity), parity);

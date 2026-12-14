@@ -544,8 +544,36 @@ fn thin_leads_and_stone_joints_survive_a_sparse_resolve() -> Result<()> {
         }
         images.push(r.read_pixels(&gpu)?);
     }
+    // Toggle the display pass in a live renderer. A detailed frame
+    // must be measurably different, but the moment the pass is off
+    // the undisturbed accumulated image must be available again.
+    assert!(r.set_sharpness(&gpu, f32::NAN).is_err());
+    r.set_sharpness(&gpu, 1.)?;
+    r.render(&gpu, &frame)?;
+    let crisp = r.read_pixels(&gpu)?;
+    let input = r.read_resolved_pixels(&gpu)?;
+    for _ in 0..15 {
+        r.render(&gpu, &frame)?;
+    }
+    r.set_sharpness(&gpu, 0.)?;
+    r.render(&gpu, &frame)?;
+    let restored = r.read_pixels(&gpu)?;
+    let original = r.read_resolved_pixels(&gpu)?;
     world.destroy(&mut gpu);
     r.destroy(&mut gpu);
+    let changed = |bytes: &[u8], raw: &[u8]| {
+        bytes
+            .iter()
+            .zip(raw)
+            .filter(|(a, b)| a.abs_diff(**b) >= 4)
+            .count()
+    };
+    let (on, off) = (changed(&crisp, &input), changed(&restored, &original));
+    eprintln!("native display change {on} channels, later with filter off {off}");
+    assert!(
+        on > 200 && off == 0 && restored == original,
+        "display detail fed back into history"
+    );
     let red = |pass: usize, x: u32, y: u32| images[pass][((y * WIDTH + x) * 4) as usize];
     let mut lead = 0;
     let mut clear = 0;

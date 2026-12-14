@@ -3,7 +3,7 @@
 //! Pointer movement changes push constants and never changes the world tree.
 use crate::{
     gpu::{Buffer, Gpu},
-    grid::GridRenderer,
+    screen::{Pass, Mode},
     place::VoxelModel,
     shaders,
 };
@@ -110,7 +110,7 @@ struct Slot {
 }
 
 pub struct Renderer {
-    pass: GridRenderer,
+    pass: Pass,
     layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     slots: Vec<Slot>,
@@ -153,11 +153,12 @@ impl Renderer {
                         .descriptor_pool(pool)
                         .set_layouts(&vec![layout; slots]),
                 )?;
-                let pass = GridRenderer::with_shader::<Push>(
+                let pass = Pass::new::<Push>(
                     gpu,
                     &[frame, gas, layout],
                     format,
                     shaders::GHOST_FRAG,
+                    Mode::Over,
                 )?;
                 let slots = sets
                     .into_iter()

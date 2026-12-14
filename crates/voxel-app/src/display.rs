@@ -73,6 +73,7 @@ mod tests {
         let saved = Graphics {
             fullscreen: true,
             target_fps: 120.,
+            sharpness: 0.65,
             presentation: Presentation::VSync,
             trace_rate: TraceRate::Half,
             min_trace_rate: TraceRate::Quarter,
@@ -127,6 +128,9 @@ mod tests {
             ..saved
         };
         assert!(invalid.save(&path).is_err());
+        for sharpness in [-0.01, 1.01, f32::NAN] {
+            assert!(Graphics { sharpness, ..saved }.save(&path).is_err());
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "(broken: true)");
         std::fs::remove_dir_all(root).unwrap();
     }

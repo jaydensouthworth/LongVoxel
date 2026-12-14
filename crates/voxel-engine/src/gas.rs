@@ -269,58 +269,7 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
 
 impl GasRenderer {
     fn draw_pipeline(gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format) -> Result<vk::Pipeline> {
-        Self::composite_pipeline(gpu, layout, format, crate::shaders::GAS_VERT, crate::shaders::GAS_FRAG)
-    }
-
-    pub(crate) fn composite_pipeline(
-        gpu: &Gpu, layout: vk::PipelineLayout, format: vk::Format, vert: &[u8], frag: &[u8],
-    ) -> Result<vk::Pipeline> {
-        let d = &gpu.device;
-        gpu.surface_pipeline(vert, frag, |stages| unsafe {
-            let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
-            let assembly =
-                vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_STRIP);
-            let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-            let raster = vk::PipelineRasterizationStateCreateInfo::default()
-                .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(vk::CullModeFlags::NONE)
-                .line_width(1.0);
-            let multisample =
-                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
-            // (what the shader puts out is the light the gas adds, and
-            // how much of what is there already shows through it; the
-            // image's fourth component is left as it is)
-            let blend_att = [vk::PipelineColorBlendAttachmentState::default()
-                .blend_enable(true)
-                .src_color_blend_factor(vk::BlendFactor::ONE)
-                .dst_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
-                .color_blend_op(vk::BlendOp::ADD)
-                .src_alpha_blend_factor(vk::BlendFactor::ZERO)
-                .dst_alpha_blend_factor(vk::BlendFactor::ONE)
-                .alpha_blend_op(vk::BlendOp::ADD)
-                .color_write_mask(vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B)];
-            let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
-            let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-            let dynamic_state = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic);
-            let formats = [format];
-            let mut rendering = vk::PipelineRenderingCreateInfo::default().color_attachment_formats(&formats);
-            d
-                .create_graphics_pipelines(
-                    gpu.pipeline_cache(),
-                    &[vk::GraphicsPipelineCreateInfo::default()
-                        .stages(stages)
-                        .vertex_input_state(&vertex_input)
-                        .input_assembly_state(&assembly)
-                        .viewport_state(&viewport)
-                        .rasterization_state(&raster)
-                        .multisample_state(&multisample)
-                        .color_blend_state(&blend)
-                        .dynamic_state(&dynamic_state)
-                        .layout(layout)
-                        .push_next(&mut rendering)],
-                    None,
-                )
-        })
+        crate::screen::pipeline(gpu, layout, format, crate::shaders::GAS_VERT, crate::shaders::GAS_FRAG, crate::screen::Mode::Over)
     }
 
     /// Change the swapchain colour format while the GPU is idle. Keep the frame and simulation data.

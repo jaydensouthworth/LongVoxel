@@ -1,6 +1,11 @@
 //! Display-space construction guides. Lazy in the editor and completely
 //! absent in games. Projection, snapping and picking share the same plane.
-use crate::{gas::GasRenderer, gpu::Gpu, ray::VoxelHit, shaders, VOXEL_SIZE_M};
+use crate::{
+    gpu::Gpu,
+    ray::VoxelHit,
+    screen::{Mode, Pass},
+    shaders, VOXEL_SIZE_M,
+};
 use anyhow::Result;
 use ash::vk;
 use glam::DVec3;
@@ -99,10 +104,7 @@ struct Push {
     bodies: u32,
 }
 
-pub struct GridRenderer {
-    layout: vk::PipelineLayout,
-    pipeline: vk::Pipeline,
-}
+pub struct GridRenderer(Pass);
 
 impl GridRenderer {
     pub fn new(
@@ -111,43 +113,17 @@ impl GridRenderer {
         gas_layout: vk::DescriptorSetLayout,
         format: vk::Format,
     ) -> Result<Self> {
-        Self::with_shader::<Push>(gpu, &[frame_layout, gas_layout], format, shaders::GRID_FRAG)
-    }
-
-    /// Common depth-aware, premultiplied full-screen guide pipeline.
-    pub(crate) fn with_shader<T: bytemuck::Pod>(
-        gpu: &Gpu,
-        layouts: &[vk::DescriptorSetLayout],
-        format: vk::Format,
-        fragment: &[u8],
-    ) -> Result<Self> {
-        let push = [vk::PushConstantRange::default()
-            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
-            .size(std::mem::size_of::<T>() as u32)];
-        let layout = unsafe {
-            gpu.device.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default()
-                    .set_layouts(layouts)
-                    .push_constant_ranges(&push),
-                None,
-            )?
-        };
-        match GasRenderer::composite_pipeline(gpu, layout, format, shaders::GRID_VERT, fragment) {
-            Ok(pipeline) => Ok(Self { layout, pipeline }),
-            Err(err) => {
-                unsafe {
-                    gpu.device.destroy_pipeline_layout(layout, None);
-                }
-                Err(err)
-            }
-        }
+        Ok(Self(Pass::new::<Push>(
+            gpu,
+            &[frame_layout, gas_layout],
+            format,
+            shaders::GRID_FRAG,
+            Mode::Over,
+        )?))
     }
 
     pub fn destroy(self, gpu: &Gpu) {
-        unsafe {
-            gpu.device.destroy_pipeline(self.pipeline, None);
-            gpu.device.destroy_pipeline_layout(self.layout, None);
-        }
+        self.0.destroy(gpu);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -174,80 +150,7 @@ impl GridRenderer {
             axis: projection.axis as u32,
             bodies: bodies as u32,
         };
-        self.draw(d, cb, &sets, target, area, &push);
-    }
-
-    pub(crate) fn draw<T: bytemuck::Pod>(
-        &self,
-        d: &ash::Device,
-        cb: vk::CommandBuffer,
-        sets: &[vk::DescriptorSet],
-        target: vk::ImageView,
-        area: vk::Rect2D,
-        push: &T,
-    ) {
-        let width = area.extent.width as f32;
-        let height = area.extent.height as f32;
-        let x = area.offset.x as f32;
-        let y = area.offset.y as f32;
-        unsafe {
-            let color = vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT;
-            let mem = [vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | color)
-                .src_access_mask(
-                    vk::AccessFlags2::SHADER_WRITE | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                )
-                .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER | color)
-                .dst_access_mask(
-                    vk::AccessFlags2::SHADER_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_READ
-                        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
-                )];
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&mem));
-            let attachments = [vk::RenderingAttachmentInfo::default()
-                .image_view(target)
-                .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-                .load_op(vk::AttachmentLoadOp::LOAD)
-                .store_op(vk::AttachmentStoreOp::STORE)];
-            d.cmd_begin_rendering(
-                cb,
-                &vk::RenderingInfo::default()
-                    .render_area(area)
-                    .layer_count(1)
-                    .color_attachments(&attachments),
-            );
-            d.cmd_set_viewport(
-                cb,
-                0,
-                &[vk::Viewport {
-                    x,
-                    y,
-                    width,
-                    height,
-                    min_depth: 0.,
-                    max_depth: 1.,
-                }],
-            );
-            d.cmd_set_scissor(cb, 0, &[area]);
-            d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipeline);
-            d.cmd_bind_descriptor_sets(
-                cb,
-                vk::PipelineBindPoint::GRAPHICS,
-                self.layout,
-                0,
-                sets,
-                &[],
-            );
-            d.cmd_push_constants(
-                cb,
-                self.layout,
-                vk::ShaderStageFlags::FRAGMENT,
-                0,
-                bytemuck::bytes_of(push),
-            );
-            d.cmd_draw(cb, 3, 1, 0, 0);
-            d.cmd_end_rendering(cb);
-        }
+        self.0.draw(d, cb, &sets, target, area, &push);
     }
 }
 

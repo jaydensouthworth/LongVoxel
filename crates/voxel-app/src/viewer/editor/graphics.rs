@@ -23,7 +23,7 @@ const MODES: [Presentation; 3] = [
 const LINK: [u8; 3] = [145, 214, 222];
 const FIRST_ROW: f64 = 44.;
 const STEP: f64 = 30.;
-const SAVE: usize = 5;
+const SAVE: usize = 6;
 
 pub(in crate::viewer) enum GraphicsAction {
     Close,
@@ -63,6 +63,7 @@ impl GraphicsMenu {
             1 | 2 => return None,
             3 => g.presentation = cycle(&MODES, g.presentation, dir),
             4 => g.fullscreen = !g.fullscreen,
+            5 => g.sharpness = ((20. * g.sharpness).round() + dir as f32).clamp(0., 20.) * 0.05,
             _ => return Some(GraphicsAction::Save),
         }
         Some(GraphicsAction::Change(g))
@@ -72,7 +73,7 @@ impl GraphicsMenu {
         if let Some(controls) = &self.controls {
             return controls.panel(scale);
         }
-        let size = [WIDTH, 261].map(|s| (f64::from(s) * scale).ceil() as u32);
+        let size = [WIDTH, 291].map(|s| (f64::from(s) * scale).ceil() as u32);
         let mut p = Panel {
             rgba: [25, 31, 37, 255].repeat((size[0] * size[1]) as usize),
             size,
@@ -95,6 +96,7 @@ impl GraphicsMenu {
         } else {
             "Fixed rate".into()
         };
+        let sharpness = format!("{:.0}%", 100. * g.sharpness);
         let mode = match g.presentation {
             Presentation::Uncapped => "Uncapped",
             Presentation::Mailbox => "Mailbox",
@@ -120,6 +122,7 @@ impl GraphicsMenu {
                     "Windowed"
                 },
             ),
+            ("Native sharpness", sharpness.as_str()),
             ("Save for next launch", ""),
         ]
         .iter()
@@ -148,7 +151,7 @@ impl GraphicsMenu {
         } else {
             self.status.clone()
         };
-        p.column(15., 359., 232., 15., &status, LINK);
+        p.column(15., 359., 262., 15., &status, LINK);
         p
     }
 }
@@ -365,6 +368,13 @@ mod tests {
         };
         assert_eq!(next.presentation, Presentation::VSync);
         editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
+        editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
+        let Some(GraphicsAction::Change(raised)) =
+            editor.graphics_key(KeyCode::ArrowRight, ModifiersState::empty())
+        else {
+            panic!("sharpness")
+        };
+        assert_eq!(raised.sharpness, 0.05);
         editor.graphics_key(KeyCode::ArrowDown, ModifiersState::empty());
         assert!(matches!(
             editor.graphics_key(KeyCode::Enter, ModifiersState::empty()),

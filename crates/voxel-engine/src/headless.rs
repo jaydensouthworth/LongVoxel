@@ -34,6 +34,8 @@ pub struct HeadlessRenderer {
     /// renderer's own output is also its history, and must stay clean).
     present: Image,
     hud: Option<OverlayRenderer>,
+    detail: Option<crate::screen::Detail>,
+    strength: f32,
     overlaid: bool,
     frames: u64,
 }
@@ -75,6 +77,7 @@ fn overlay(
     present: &Image,
     over: &OverFrame,
     hud: Option<&OverlayRenderer>,
+    detail: Option<(&crate::screen::Detail, f32)>,
     dset: vk::DescriptorSet,
     parity: usize,
     mark: &dyn Fn(u32),
@@ -82,46 +85,56 @@ fn overlay(
     use vk::{AccessFlags2 as A, ImageLayout as L, PipelineStageFlags2 as S};
     let effects = over.any(parity);
     let hud = hud.filter(|h| h.has_draws(0));
-    if !effects && hud.is_none() { return; }
+    if !effects && hud.is_none() && detail.is_none() { return; }
     if !effects { mark(3); }
     if effects {
         over.record_layer(d, cb, dset, parity);
         mark(0);
     }
-    let layers = vk::ImageSubresourceLayers {
-        aspect_mask: vk::ImageAspectFlags::COLOR,
-        mip_level: 0,
-        base_array_layer: 0,
-        layer_count: 1,
-    };
-    layout_change(d, cb, present.raw, (L::UNDEFINED, S::NONE, A::NONE), (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE));
-    unsafe {
-        d.cmd_copy_image(
-            cb,
-            frame,
-            L::GENERAL,
-            present.raw,
-            L::TRANSFER_DST_OPTIMAL,
-            &[vk::ImageCopy {
-                src_subresource: layers,
-                src_offset: vk::Offset3D::default(),
-                dst_subresource: layers,
-                dst_offset: vk::Offset3D::default(),
-                extent: extent.into(),
-            }],
-        );
-    }
-    layout_change(
-        d,
-        cb,
-        present.raw,
-        (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
-        (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
-    );
     let area = vk::Rect2D {
         offset: vk::Offset2D::default(),
         extent,
     };
+    if let Some((pass, strength)) = detail {
+        let color = (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT,
+            A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE);
+        layout_change(d, cb, present.raw, (L::UNDEFINED, S::NONE, A::NONE), color);
+        pass.record(d, cb, dset, present.view, area, strength);
+        if effects || hud.is_some() {
+            layout_change(d, cb, present.raw, color, color);
+        }
+    } else {
+        let layers = vk::ImageSubresourceLayers {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            mip_level: 0,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        layout_change(d, cb, present.raw, (L::UNDEFINED, S::NONE, A::NONE), (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE));
+        unsafe {
+            d.cmd_copy_image(
+                cb,
+                frame,
+                L::GENERAL,
+                present.raw,
+                L::TRANSFER_DST_OPTIMAL,
+                &[vk::ImageCopy {
+                    src_subresource: layers,
+                    src_offset: vk::Offset3D::default(),
+                    dst_subresource: layers,
+                    dst_offset: vk::Offset3D::default(),
+                    extent: extent.into(),
+                }],
+            );
+        }
+        layout_change(
+            d,
+            cb,
+            present.raw,
+            (L::TRANSFER_DST_OPTIMAL, S::COPY, A::TRANSFER_WRITE),
+            (L::COLOR_ATTACHMENT_OPTIMAL, S::COLOR_ATTACHMENT_OUTPUT, A::COLOR_ATTACHMENT_READ | A::COLOR_ATTACHMENT_WRITE),
+        );
+    }
     if effects { over.record(d, cb, dset, parity, present.view, area, mark); }
     if let Some(hud) = hud {
         if effects {
@@ -189,9 +202,21 @@ impl HeadlessRenderer {
             crowd_frame_ready: false,
             present,
             hud: None,
+            detail: None, strength: 0.,
             overlaid: false,
             frames: 0,
         })
+    }
+
+    /// Adjust display detail at the same native resolution as the viewer.
+    /// A zero amount bypasses the pass and keeps the original readback.
+    pub fn set_sharpness(&mut self, gpu: &Gpu, strength: f32) -> Result<()> {
+        anyhow::ensure!((0.0..=1.0).contains(&strength), "sharpness must be in 0..1");
+        if strength > 0. && self.detail.is_none() {
+            self.detail = Some(crate::screen::Detail::new(gpu, self.inner.set_layout(), HDR)?);
+        }
+        self.strength = strength;
+        Ok(())
     }
 
     /// What the scene has to draw over each frame (see `effects.rs`).
@@ -324,7 +349,8 @@ impl HeadlessRenderer {
         let gas = &self.gas;
         let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
         let hud = self.hud.as_ref().filter(|h| h.has_draws(0));
-        self.overlaid = over.any(gas_parity) || hud.is_some();
+        let detail = self.detail.as_ref().filter(|_| self.strength > 0.).map(|p| (p, self.strength));
+        self.overlaid = over.any(gas_parity) || hud.is_some() || detail.is_some();
         let sheets = self.sheet.prepare(gas_parity, eye, &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
@@ -340,7 +366,7 @@ impl HeadlessRenderer {
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, |mark| {
                     let size = vk::Extent2D { width: inner.width, height: inner.height };
-                    overlay(d, cb, inner.output().raw, size, present, &over, hud, inner.frame_set(parity), parity, mark)
+                    overlay(d, cb, inner.output().raw, size, present, &over, hud, detail, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;
@@ -385,7 +411,8 @@ impl HeadlessRenderer {
         let gas = &self.gas;
         let over = OverFrame { bodies, body_count, gas, particles, draws: &draws };
         let hud = self.hud.as_ref().filter(|h| h.has_draws(0));
-        self.overlaid = over.any(gas_parity) || hud.is_some();
+        let detail = self.detail.as_ref().filter(|_| self.strength > 0.).map(|p| (p, self.strength));
+        self.overlaid = over.any(gas_parity) || hud.is_some() || detail.is_some();
         let sheets = self.sheet.prepare(gas_parity, eye, &self.sheet_list, self.sheet_material);
         self.inner.set_sheets(sheets);
         let sheet = &self.sheet;
@@ -405,7 +432,7 @@ impl HeadlessRenderer {
             if let Ok(parity) = recorded {
                 inner.timed_effects(d, cb, parity, true, |mark| {
                     let size = vk::Extent2D { width: inner.width, height: inner.height };
-                    overlay(d, cb, inner.output().raw, size, present, &over, hud, inner.frame_set(parity), parity, mark)
+                    overlay(d, cb, inner.output().raw, size, present, &over, hud, detail, inner.frame_set(parity), parity, mark)
                 });
             }
         })?;
@@ -459,8 +486,18 @@ impl HeadlessRenderer {
 
     /// The last rendered frame as rgba8.
     pub fn read_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
+        self.read_colour(gpu, self.overlaid)
+    }
+
+    /// The resolved frame of the same submission, before display filtering
+    /// and overlays. Both this and read_pixels can be sampled in any order.
+    pub fn read_resolved_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
+        self.read_colour(gpu, false)
+    }
+
+    fn read_colour(&mut self, gpu: &Gpu, composed: bool) -> Result<Vec<u8>> {
         let (w, h) = (self.inner.width, self.inner.height);
-        let (src, layout) = if self.overlaid {
+        let (src, layout) = if composed {
             (self.present.raw, vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
         } else {
             (self.inner.output().raw, vk::ImageLayout::GENERAL)
@@ -506,6 +543,7 @@ impl HeadlessRenderer {
 
     pub fn destroy(self, gpu: &mut Gpu) {
         if let Some(hud) = self.hud { hud.destroy(gpu); }
+        if let Some(detail) = self.detail { detail.destroy(gpu); }
         self.particles.destroy(gpu);
         self.bodies.destroy(gpu);
         self.gas.destroy(gpu);

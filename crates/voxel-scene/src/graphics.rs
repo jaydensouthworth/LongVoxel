@@ -32,6 +32,8 @@ pub struct Graphics {
     pub target_fps: f32,
     pub presentation: Presentation,
     pub fullscreen: bool,
+    /// Native display detail, after temporal resolve and before overlays.
+    pub sharpness: f32,
 }
 
 impl Default for Graphics {
@@ -42,6 +44,7 @@ impl Default for Graphics {
             target_fps: 280.,
             presentation: Presentation::Uncapped,
             fullscreen: false,
+            sharpness: 0.,
         }
     }
 }
@@ -56,6 +59,7 @@ impl Graphics {
             self.target_fps.is_finite() && self.target_fps >= 1.,
             "graphics target_fps must be finite and at least 1"
         );
+        ensure!((0.0..=1.0).contains(&self.sharpness), "graphics sharpness must be in 0..1");
         Ok(())
     }
 

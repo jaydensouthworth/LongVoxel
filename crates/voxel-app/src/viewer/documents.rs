@@ -110,6 +110,7 @@ impl Layers {
         } = self;
         SwapCtx {
             surface,
+            detail: None,
             grid: None,
             ghost: None,
             particles,
@@ -120,6 +121,7 @@ impl Layers {
     }
 
     fn install(mut self, swap: &mut SwapCtx, gpu: &mut Gpu) {
+        if let Some(detail) = swap.detail.take() { detail.destroy(gpu); }
         if let Some(grid) = swap.grid.take() {
             grid.destroy(gpu);
         }
