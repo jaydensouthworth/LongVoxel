@@ -354,3 +354,94 @@ fn an_oblique_wall_keeps_daylight_across_voxel_steps() -> Result<()> {
         Ok(())
     })
 }
+
+// Look squarely at the lower edge of a projecting course. Its silhouette
+// in the vertical section is a straight line, even where the camera sees
+// both risers and treads of the underlying 3D grid.
+#[test]
+#[ignore = "requires Vulkan"]
+fn a_cornice_on_an_oblique_wall_is_one_course() -> Result<()> {
+    use voxel_engine::source::WallGrid;
+    struct Course {
+        axis: glam::Vec2,
+        grid: WallGrid,
+    }
+    impl VoxelSource for Course {
+        fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+            RegionClass::Mixed
+        }
+
+        fn sample_block(
+            &self,
+            o: [i64; 3],
+            d: i64,
+            mats: &mut [u8; 64],
+            normal: &mut [f32; 3],
+        ) -> u64 {
+            assert_eq!(d, 1);
+            *normal = [self.axis.x, 0., self.axis.y];
+            let mut mask = 0;
+            for i in 0..64 {
+                let cell = [o[0] + (i & 3), o[2] + (i >> 4)];
+                let d = self.grid.project(cell.map(|a| a as f64 + 0.5 - 128.), cell);
+                let ledge = o[1] + ((i >> 2) & 3) >= 128;
+                if d >= -8. && d <= if ledge { 2.3 } else { 0. } {
+                    mask |= 1u64 << i;
+                    mats[i as usize] = if ledge { 1 } else { 2 };
+                }
+            }
+            mask
+        }
+    }
+    let mut materials = MaterialRegistry::new();
+    for (i, name, colour) in [
+        (1, "cap", [0.9, 0.05, 0.05]),
+        (2, "wall", [0.04, 0.12, 0.7]),
+    ] {
+        let mut mat = Material::planar(colour, 0., 0.).finished(0.8, 0.04);
+        mat.contour = true;
+        materials.try_set(i, name, mat)?;
+    }
+    let axis = glam::Vec2::new(-1., 0.57).normalize();
+    let course = Course {
+        axis,
+        grid: WallGrid::new(axis.to_array()),
+    };
+    with_world(384, 192, &course, &materials, |gpu, view, mut frame| {
+        let [x, z] = axis.to_array().map(f64::from);
+        frame.camera = Camera {
+            pos: DVec3::new(128. + x * 42., 111., 128. + z * 42.) / 16.,
+            yaw: (-axis.y).atan2(-axis.x),
+            pitch: 0.41,
+            fov_y: 0.55,
+        };
+        for quarter in [false, true] {
+            frame.quarter = quarter;
+            frame.temporal_start = quarter;
+            for _ in 0..24 {
+                view.render(gpu, &frame)?;
+            }
+            let pixels = view.read_pixels(gpu)?;
+            let heights: Vec<_> = (24..360)
+                .map(|x| {
+                    (0..192)
+                        .filter(|y| {
+                            let i = 4 * (y * 384 + x);
+                            pixels[i] > pixels[i + 2]
+                        })
+                        .count()
+                })
+                .collect();
+            let (lo, hi) = (
+                *heights.iter().min().unwrap(),
+                *heights.iter().max().unwrap(),
+            );
+            eprintln!("course (quarter {quarter}) = {lo}..{hi}");
+            anyhow::ensure!(
+                lo > 68 && hi < 124 && hi - lo <= 2,
+                "broken course at {lo}..{hi}"
+            );
+        }
+        Ok(())
+    })
+}

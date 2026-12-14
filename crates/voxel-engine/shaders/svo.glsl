@@ -40,6 +40,7 @@ const uint MAT_HARD_FACES = 2u;
 const uint MAT_TRANSPARENT = 4u;
 const uint MAT_SWAY = 8u;
 const uint MAT_PLANAR = 16u;
+const uint MAT_CONTOUR = 1024u;
 // node meta, bit 25: most of the node's content is transparent.
 const uint META_CLEAR = 1u << 25;
 // Optical depth (in the least absorbed colour) beyond which nothing is

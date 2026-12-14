@@ -219,3 +219,116 @@ pub trait VoxelSource: Sync {
         normal: &mut [f32; 3],
     ) -> u64;
 }
+
+/// An oblique wall sampled on the ordinary voxel grid.
+///
+/// At the finest level, sample the signed distance with [`Self::project`]
+/// in place of the dot product with the outward normal. Supply the same
+/// normal to [`VoxelSource::sample_block`], and use a planar material with
+/// `contour` enabled. Window openings, ledges, damage and the identity of
+/// every stone remain in the volume. No additional surface data is stored.
+#[derive(Clone, Copy, Debug)]
+pub struct WallGrid {
+    normal: [f32; 2],
+    pitch: i16,
+    across: u8,
+}
+
+impl WallGrid {
+    /// Unit outward normal in the XZ plane. Construct once per wall. Match
+    /// the octahedral normal the GPU reads, including its quantisation.
+    pub fn new(outward: [f32; 2]) -> Self {
+        let [x, _, z] =
+            crate::world::oct_decode(crate::world::oct_encode([outward[0], 0., outward[1]]));
+        let (major, minor, across) = if x.abs() > z.abs() {
+            (x, z, 1)
+        } else {
+            (z, x, 0)
+        };
+        let pitch = (minor / major.abs() * 1024.).round() as i16;
+        if pitch.abs() < 40 {
+            return Self {
+                normal: outward,
+                pitch: 0,
+                across,
+            };
+        }
+        let rise = f32::from(pitch) / 1024.;
+        let scale = 1. / (1. + rise * rise).sqrt();
+        let mut normal = [major.signum() * scale, rise * scale];
+        if across == 0 {
+            normal.swap(0, 1);
+        }
+        Self {
+            normal,
+            pitch,
+            across,
+        }
+    }
+
+    /// Project the displacement of a voxel centre from a local reference
+    /// point onto the wall normal. Input and output are in voxels. Pass
+    /// the absolute (unrebased) XZ cell as integers to preserve the phase.
+    ///
+    /// For outward coordinates (u,v), a cell's depth index is
+    /// `u + floor(v * slope)`. A step in that index is exactly one
+    /// voxel along the dominant axis. Snap the sampling site toward
+    /// the interior by the fractional part plus the centre offset.
+    /// This covers the whole front of each projected course and the ray
+    /// can only move deeper when finding the contact (see contour.glsl).
+    #[inline]
+    pub fn project(self, offset: [f64; 2], cell: [i64; 2]) -> f64 {
+        let across = self.across as usize;
+        let line = if self.pitch < 0 {
+            !cell[across]
+        } else {
+            cell[across]
+        };
+        let pitch = i64::from(self.pitch.abs());
+        let phase = ((line & 1023) * pitch) & 1023;
+        let shift = (2 * phase + pitch) as f64 / 2048.;
+        let [x, z] = self.normal.map(f64::from);
+        offset[0] * x + offset[1] * z - shift * f64::from(self.normal[1 - across].abs())
+    }
+}
+
+// The same infinite course can cross billions of grid origins. The
+// offset supplied to project() stays local to a wall, but the phase must
+// keep its low bits across a whole-tree rebase, also on the negative side.
+#[test]
+fn oblique_courses_keep_their_level_across_cell_boundaries() {
+    for i in 0..360 {
+        let (s, c) = (i as f32).to_radians().sin_cos();
+        let grid = WallGrid::new([c, s]);
+        if grid.pitch == 0 {
+            let d = grid.project([4., -2.], [-18, 422]);
+            assert!((d - f64::from(c * 4. - s * 2.)).abs() < 1.0e-6);
+            continue;
+        }
+        let major = 1 - usize::from(grid.across);
+        let sign = if grid.normal[major] > 0. { 1 } else { -1 };
+        for start in [-(1_i64 << 48) + 31, -24, (1_i64 << 48) - 3] {
+            let depth = |line: i64| {
+                let q = if grid.pitch < 0 { !line } else { line };
+                (q * i64::from(grid.pitch.abs())).div_euclid(1024)
+            };
+            let at = |line| {
+                let advance = -sign * (depth(line) - depth(start));
+                let mut p = [advance, line];
+                let mut delta = [advance as f64, (line - start) as f64];
+                if major == 1 {
+                    p.swap(0, 1);
+                    delta.swap(0, 1);
+                }
+                grid.project(delta, p)
+            };
+            let first = at(start);
+            for n in 0..128 {
+                assert!(
+                    (at(start + n) - first).abs() < 1.0e-5,
+                    "{i} degrees, cell {n}"
+                );
+            }
+        }
+    }
+}

@@ -35,6 +35,8 @@ pub const MAT_FINISH: u32 = 1 << 5;
 /// Bits 6..9 select a continuous relief pattern on finished surfaces.
 /// Like roughness, changing these does not change the world tree.
 pub const MAT_RELIEF: u32 = 15 << 6;
+/// Intersect the oblique courses supplied by a WallGrid.
+pub const MAT_CONTOUR: u32 = 1 << 10;
 
 /// Local profile of a material. The scale lives in metres
 /// independently of the density of the geometry that carries it.
@@ -95,6 +97,8 @@ pub struct Material {
     pub hard_faces: bool,
     /// Use a block's horizontal surface normal on its vertical faces.
     pub planar: bool,
+    /// Recover the faces of [`crate::source::WallGrid`] courses at close range.
+    pub contour: bool,
     /// Enable the near-field light transport and dielectric highlight.
     pub finish: bool,
     pub relief: Option<Relief>,
@@ -110,6 +114,8 @@ pub struct Material {
 
 impl Material {
     pub fn validate_relief(&self) -> Result<()> {
+        ensure!(!self.contour || (self.finish && self.planar && self.hard_faces && !self.transparent && !self.foliage),
+            "needs an opaque finished planar surface for a contour");
         if let Some(r) = self.relief {
             if r.pattern == Pattern::Lattice {
                 ensure!(self.transparent && self.hard_faces, "needs solid glazing to carry a lattice");
@@ -133,6 +139,7 @@ impl Material {
             foliage: false,
             hard_faces: false,
             planar: false,
+            contour: false,
             finish: false,
             relief: None,
             transparent: false,
@@ -153,6 +160,7 @@ impl Material {
             foliage: true,
             hard_faces: false,
             planar: false,
+            contour: false,
             finish: false,
             relief: None,
             transparent: false,
@@ -192,6 +200,7 @@ impl Material {
             foliage: false,
             hard_faces: false,
             planar: false,
+            contour: false,
             finish: false,
             relief: None,
             transparent: true,
@@ -222,6 +231,7 @@ impl Material {
             foliage: false,
             hard_faces: true,
             planar: false,
+            contour: false,
             finish: false,
             relief: None,
             transparent: false,
@@ -295,6 +305,7 @@ impl MaterialRegistry {
             flags: if m.foliage { MAT_FOLIAGE } else { 0 }
                 | if m.hard_faces { MAT_HARD_FACES } else { 0 }
                 | if m.planar { MAT_PLANAR } else { 0 }
+                | if m.contour { MAT_CONTOUR } else { 0 }
                 | if m.finish { MAT_FINISH } else { 0 }
                 | m.relief.map_or(0, |r| (r.pattern as u32) << 6)
                 | if m.transparent { MAT_TRANSPARENT } else { 0 }

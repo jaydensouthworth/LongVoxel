@@ -194,7 +194,12 @@ impl Draft {
                 vary,
                 drift,
             },
-            4 => Look::Planar { albedo, vary, drift },
+            4 => Look::Planar {
+                albedo,
+                vary,
+                drift,
+                contour: matches!(self.value.look, Look::Planar { contour: true, .. }),
+            },
             _ => Look::Clear {
                 scatter: albedo,
                 absorb,

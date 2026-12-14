@@ -101,6 +101,7 @@ layout(local_size_x = 64) in;
 #define PRIMARY_TRACE
 #include "svo.glsl"
 #include "lightcache.glsl"
+#include "contour.glsl"
 
 // What each ray saw first: a pattern ray's depth goes where its G-buffer
 // entry is, beside its neighbours' (the resolve copies it to the pixel);
@@ -297,6 +298,7 @@ void main() {
     // the benchmark flight's trace was 1.74 -> 1.80 ms, three pairs of
     // three. What the simulation has taken is put right after the rays
     // instead - sheet.comp - which costs nothing when nothing is taken.)
+    bool opaqueFront = hit.valid && !hit.clear;
     if (hit.valid && hit.clear) {
         // Water (or the like): on through it, to what lies behind. From
         // where it was met - unless the ray began inside it (the camera
@@ -464,6 +466,10 @@ void main() {
             seenCells[slot + 1u] = w1;
         }
     }
+    float hullT = hit.t;
+    // Only the primary walk leaves the right ancestors for contourMaterial.
+    if (opaqueFront && hit.valid && tree == 0u && hit.t < 550. && hit.cellSize == 1.)
+        followContour(roHit, dir, hit);
     // where this ray's G-buffer entry goes (see gbufCell)
     ivec2 gAt = rayBase == 0u ? gbufCell(pix) : gbufHole(rayBase - holeBase() + rayIndex);
     if (pane != 0u && clearT > 0. && (materials[clearMat].flags & MAT_HARD_FACES) != 0u) {
@@ -570,7 +576,9 @@ void main() {
     bool volumetric = nearTexel && hit.foliage;
     vec3 cellMid = hit.cellPos + 0.5 * cs;
     // where the texel's light is gathered, and from which side
-    vec3 litAt = tree == 1u ? cellMid + hit.normal * (0.5 * cs) : hp;
+    // A contact inset into an oblique course still receives light
+    // from the exposed face of the voxel that owns it.
+    vec3 litAt = tree == 1u || hit.t != hullT ? cellMid + hit.normal * (0.5 * cs) : hp;
     vec3 litN = n;
     float litCs = cs;
     float litF = areaF;

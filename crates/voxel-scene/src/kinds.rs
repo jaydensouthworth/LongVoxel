@@ -281,6 +281,9 @@ pub enum Look {
     },
     /// Cut surfaces with a shared vertical plane, even on an oblique grid.
     Planar {
+        /// Recover courses sampled on a voxel_engine::source::WallGrid.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        contour: bool,
         albedo: [f32; 3],
         #[serde(default)]
         vary: f32,
@@ -319,7 +322,9 @@ impl MaterialDef {
         let base = match self.look {
             Look::Solid { albedo, vary, drift } => Material::solid(albedo, vary, drift),
             Look::Foliage { albedo, vary, drift } => Material::foliage(albedo, vary, drift),
-            Look::Planar { albedo, vary, drift } => Material::planar(albedo, vary, drift),
+            Look::Planar { albedo, vary, drift, contour } => Material {
+                contour, ..Material::planar(albedo, vary, drift)
+            },
             Look::Hard { albedo, vary, drift } => Material::hard(albedo, vary, drift),
             Look::Clear { scatter, absorb, f0, waves } => Material { waves, ..Material::clear(scatter, absorb, f0) },
         };
@@ -338,6 +343,7 @@ impl MaterialDef {
             foliage: base.foliage,
             hard_faces: base.hard_faces || base.transparent && matches!(self.matter, Some(Matter::Solid { .. })),
             planar: base.planar,
+            contour: base.contour,
             finish: base.finish,
             relief: self.relief.map(|r| voxel_engine::material::Relief {
                 pattern: r.pattern, size_m: r.size_m, strength: r.strength,
@@ -874,6 +880,24 @@ mod tests {
         assert_eq!((leaf.phase, leaf.density), (Phase::Nothing, own.density));
         // (written as an Option it is not read: there is one way to say it)
         assert!(ron::from_str::<Fields>(&format!("(id: 1, {look}, matter: Some(Nothing))")).unwrap().to::<MaterialDef>().is_err());
+    }
+
+    #[test]
+    fn contour_edits_round_trip_and_require_a_finished_wall() {
+        let wall: MaterialDef = ron::from_str(
+            "(id: 2, look: Planar(contour: true, albedo: (0.6, 0.5, 0.4)))"
+        ).unwrap();
+        let restored: MaterialDef = ron::from_str(&ron::to_string(&wall).unwrap()).unwrap();
+        let mut m = restored.material();
+        assert!(m.contour);
+        let mut r = MaterialRegistry::new();
+        assert!(r.try_set(2, "wall", m).is_err());
+        m = m.finished(0.85, 0.04);
+        r.try_set(2, "wall", m).unwrap();
+        let contoured = r.gpu_bytes().to_vec();
+        m.contour = false;
+        r.try_set(2, "wall", m).unwrap();
+        assert_ne!(contoured, r.gpu_bytes());
     }
 
     #[test]
