@@ -76,6 +76,95 @@ impl Section {
     }
 }
 
+/// One horizontal line of a part swept through the local XY plane.
+/// At `height` the point (x, height, z) maps to (origin + axis*x, z).
+/// Use an increasing sequence of heights and keep neighbouring lines
+/// from crossing over the occupied portion of the grid.
+#[derive(Clone, Copy, Debug)]
+pub struct Crossbar {
+    pub height: f32,
+    pub origin: Vec2,
+    pub axis: Vec2,
+}
+
+impl Crossbar {
+    /// Interpolate between bars, extrapolating the end intervals
+    /// for knots just outside the first and last bars.
+    pub fn apply(bars: [Self; 3], p: Vec3) -> Vec3 {
+        let i = usize::from(p.y >= bars[1].height);
+        let (a, b) = (bars[i], bars[i + 1]);
+        let t = (p.y - a.height) / (b.height - a.height);
+        (a.origin + a.axis * p.x)
+            .lerp(b.origin + b.axis * p.x, t)
+            .extend(p.z)
+    }
+
+    fn profile(bars: [Self; 3]) -> [[f32; 4]; 4] {
+        let [a, b, c] = bars;
+        assert!(
+            a.height < b.height
+                && b.height < c.height
+                && bars.iter().all(|k| k.height.is_finite()
+                    && k.origin.is_finite()
+                    && k.axis.is_finite()
+                    && k.axis.length_squared() > 0.),
+            "invalid crossbars"
+        );
+        // Header order distinguishes this from a Section without a
+        // tag or an extra buffer. The first word is reserved for lighting.
+        let bar = |p: Self| [p.origin.x, p.origin.y, p.axis.x, p.axis.y];
+        [[0., c.height, a.height, b.height], bar(a), bar(b), bar(c)]
+    }
+}
+
+/// Skin the bottom of a component to a second pose in the original
+/// grid frame. Below `lower` the full change is applied, above `upper`
+/// none is applied. Heights are in metres from the grid's low corner.
+/// The ordinary part placement is applied last. Use small rotations
+/// and keep enough space between heights to prevent folding the mesh.
+#[derive(Clone, Copy, Debug)]
+pub struct Bend {
+    pub lower: f32,
+    pub upper: f32,
+    pub delta: Pose,
+}
+
+impl Bend {
+    /// Evaluate the same smooth weights as the vertex shader.
+    pub fn apply(self, p: Vec3) -> Vec3 {
+        let t = ((self.upper - p.y) / (self.upper - self.lower)).clamp(0., 1.);
+        p.lerp(
+            self.delta.rotation * p + self.delta.translation,
+            t * t * (3. - 2. * t),
+        )
+    }
+
+    fn profile(self) -> [[f32; 4]; 4] {
+        let Pose {
+            rotation,
+            translation,
+        } = self.delta;
+        assert!(
+            self.lower.is_finite()
+                && self.upper.is_finite()
+                && self.lower < self.upper
+                && rotation.is_normalized()
+                && translation.is_finite(),
+            "invalid bend"
+        );
+        // Descending heights distinguish a bend from a section profile
+        // (ascending) or a palette override (equal). Store the change
+        // from rest, so applying it takes a single multiply and add.
+        let col = |e: Vec3, d: f32| (rotation * e - e).extend(d).to_array();
+        [
+            [0., 1. / (self.upper - self.lower), self.upper, self.lower],
+            col(Vec3::X, translation.x),
+            col(Vec3::Y, translation.y),
+            col(Vec3::Z, translation.z),
+        ]
+    }
+}
+
 /// Per-frame writer for one figure. Invisible pieces require neither
 /// transforms nor draw work. A component may be reused e.g. on both
 /// shoulders, or with two different hands.
@@ -123,6 +212,27 @@ impl Assembly<'_> {
             });
             self.push(part, transform, Some(index));
         });
+    }
+
+    /// Blend two poses through the component without separating the
+    /// mesh. Like [Self::shape], this consumes two reservation slots.
+    pub fn bend(&mut self, part: usize, transform: PartTransform, bend: Bend) {
+        assert!(self.left >= 2, "too many components on one actor");
+        self.left -= 1;
+        let index = self.profiles.len() as u32;
+        self.profiles.push(bend.profile());
+        self.push(part, transform, Some(index));
+    }
+
+    /// Sweep the part through three tilted cross sections before
+    /// applying the rigid placement. Uses two slots like [Self::shape].
+    /// Include a row of knots at the middle crossbar.
+    pub fn sweep(&mut self, part: usize, transform: PartTransform, bars: [Crossbar; 3]) {
+        assert!(self.left >= 2, "too many components on one actor");
+        self.left -= 1;
+        let index = self.profiles.len() as u32;
+        self.profiles.push(Crossbar::profile(bars));
+        self.push(part, transform, Some(index));
     }
 
     /// Interpolate three ordered cross sections along local Y. The
@@ -272,6 +382,62 @@ impl Collector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tilted_sections_share_one_edge_and_use_one_profile() {
+        let bars = [-2., -0.35, 0.67].map(|height| Crossbar {
+            height,
+            origin: Vec2::new(height * height * 0.55, height),
+            axis: Vec2::new(1., -height * 0.19),
+        });
+        let profile = Crossbar::profile(bars);
+        let [_, top, low, mid] = profile[0];
+        assert!(low < mid && mid < top);
+        for y in [low - 0.02, low, -0.6, mid, 0.2, top, top + 0.01] {
+            let i = usize::from(y >= mid);
+            let [start, end] = if i == 1 { [mid, top] } else { [low, mid] };
+            for x in [-0.43, 0., 0.31] {
+                let t = (y - start) / (end - start);
+                let sample = |j: usize| {
+                    let [a, b, c, d] = profile[j];
+                    Vec2::new(a + c * x, b + d * x)
+                };
+                let expected = sample(i + 1).lerp(sample(i + 2), t).extend(-0.08);
+                let q = Crossbar::apply(bars, Vec3::new(x, y, -0.08));
+                assert!((q - expected).length() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn bent_parts_pin_the_top_and_follow_the_bottom_joint() {
+        let bend = Bend {
+            lower: 1.,
+            upper: 3.,
+            delta: Pose {
+                rotation: Quat::from_rotation_z(0.15),
+                translation: Vec3::new(0., -0.07, 0.015),
+            },
+        };
+        let [header, a, b, c] = bend.profile();
+        assert!(header[2] > header[3]);
+        for y in [0., 1., 1.25, 2., 2.75, 3., 4.] {
+            let p = Vec3::new(0.24, y, -0.21);
+            let t = ((header[2] - y) * header[1]).clamp(0., 1.);
+            let diff = Vec3::new(a[3], b[3], c[3])
+                + Vec3::from_slice(&a) * p.x
+                + Vec3::from_slice(&b) * p.y
+                + Vec3::from_slice(&c) * p.z;
+            let v = bend.apply(p);
+            assert!((p + diff * t * t * (3. - 2. * t)).abs_diff_eq(v, 1e-6));
+            if y >= 3. {
+                assert_eq!(v, p);
+            }
+            if y <= 1. {
+                assert!(v.abs_diff_eq(bend.delta.rotation * p + bend.delta.translation, 1e-6));
+            }
+        }
+    }
 
     #[test]
     fn shaped_parts_stretch_about_a_fixed_axis_and_clamp_ends() {

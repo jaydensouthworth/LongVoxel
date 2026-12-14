@@ -68,7 +68,7 @@ impl FineSurface {
                 let u = p[1] - p[0] + (p[2] - p[3]);
                 let v = p[3] - p[0] + (p[2] - p[1]);
                 let Some(n) = u.cross(v).try_normalize() else {
-                    anyhow::bail!("degenerate fine cell")
+                    anyhow::bail!("degenerate fine cell on joint {joint} at {p:?}")
                 };
                 let f = quad[0].face;
                 let axis = ((f >> 9) & 3) as usize;

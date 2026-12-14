@@ -104,6 +104,34 @@ void main() {
             if (row.z==row.w) {
                 // Rigid attachments can share one palette override.
                 u.style = (u.style & 65536u) | (uint(row.y)<<17u) | uint(row.z);
+            } else if (row.z>row.w) {
+                // Smooth two-pose blend. The derivative of the weight
+                // contributes to the Y column. Cofactors transform the
+                // normal even through the joint's transition region.
+                vec4 a = live[profile+1u], b = live[profile+2u], c = live[profile+3u];
+                mat3 delta = mat3(a.xyz,b.xyz,c.xyz);
+                vec3 movement = delta*point + vec3(a.w,b.w,c.w);
+                float t = clamp((row.z-point.y)*row.y,0.,1.);
+                float weight = t*t*(3.-2.*t);
+                point += weight*movement;
+                mat3 J = mat3(1.) + weight*delta;
+                J[1] -= (6.*row.y*t*(1.-t))*movement;
+                n = mat3(cross(J[1],J[2]),cross(J[2],J[0]),cross(J[0],J[1]))*n;
+            } else if (row.y>row.w) {
+                // Tilted sections, ordered bottom/middle/top in Z/W/Y.
+                // Columns of the local Jacobian are the interpolated bar
+                // vector and the change along the sweep at this X.
+                bool upper = point.y>=row.w;
+                vec2 span = upper ? row.wy : row.zw;
+                uint first = profile+(upper ? 2u : 1u);
+                vec4 a = live[first], b = live[first+1u];
+                float invH = 1.0/(span.y-span.x);
+                float t = (point.y-span.x)*invH;
+                vec2 u = mix(a.zw,b.zw,t);
+                vec2 p = a.xy + point.x*a.zw;
+                vec2 v = (b.xy + point.x*b.zw - p)*invH;
+                point.xy = p+v*(point.y-span.x);
+                n = vec3(v.y*n.x-u.y*n.y, u.x*n.y-v.x*n.x, (u.x*v.y-u.y*v.x)*n.z);
             } else {
                 bool upper = point.y>=row.z;
                 vec2 span = upper ? row.zw : row.yz;
@@ -159,6 +187,9 @@ void main() {
     coverage = sightCoverage(u.position);
 #ifdef NEAR_RECEIVE
     localPoint = position;
+    // Four successive corners share one facet. Keep any small
+    // difference in dye on that facet as the geometry deforms.
+    material |= (uint(gl_VertexIndex)>>2u)<<8u;
     // Surface extraction always emits four successive corners per quad.
     uint i = uint(gl_VertexIndex) & 3u;
     cornerUV = vec2(float(i==1u || i==2u),float(i>=2u));

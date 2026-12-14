@@ -25,7 +25,7 @@ layout(set=1,binding=7) uniform sampler2D nearSun;
 float nearOcclusion(vec3 relative, vec3 normal, float beyond) {
     mat3 light = sunAxes();
     vec3 n = normal*light;
-    if (n.z < 0.001) return beyond;
+    n.z = max(0.28, n.z);
     vec3 p = nearProject(relative,light);
     float edge = max(abs(p.x),abs(p.y));
     if (edge >= 1. || p.z<=0. || p.z>=1.) return beyond;
@@ -39,16 +39,18 @@ float nearOcclusion(vec3 relative, vec3 normal, float beyond) {
     vec2 slope = (n.xy / max(0.08,n.z)) * (nearSpan/(nearSide*24.));
     // The four locations in a Vulkan gather are (0,1) (1,1) (1,0) (0,0).
     vec4 bias = slope.x * vec4(0.,1.,1.,0.) + slope.y * vec4(1.,1.,0.,0.);
+    float depthBias = (0.0021 + 0.0033 * (1. - smoothstep(0.2,0.85,n.z))) / 24.;
+    const float penumbra = 0.0019 / 24.;
     float shade = 0.;
     float total = 0.;
     for (int j= -1;j<=1;j+=2) for (int i= -1;i<=1;i+=2) {
         vec2 delta = vec2(i,j);
         vec4 depths = textureGather(nearSun,center+delta/nearSide);
-        vec4 reference = vec4(p.z + dot(slope,delta-t) - (0.0021/24.)) + bias;
+        vec4 reference = vec4(p.z + dot(slope,delta-t) - depthBias) + bias;
         vec4 x = 2.-abs(vec4(0.,1.,1.,0.)+delta.x-t.x);
         vec4 y = 2.-abs(vec4(1.,1.,0.,0.)+delta.y-t.y);
         vec4 weight = max(x,0.) * max(y,0.);
-        shade += dot(weight,smoothstep(vec4(-0.001/24.), vec4(0.001/24.), reference-depths));
+        shade += dot(weight,smoothstep(vec4(-penumbra), vec4(penumbra), reference-depths));
         total += dot(weight,vec4(1.));
     }
     float fade = (1.-smoothstep(0.76,1.,edge)) * (1.-smoothstep(6.,9.,length(relative)));

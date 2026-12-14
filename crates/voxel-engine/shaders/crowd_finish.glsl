@@ -39,7 +39,7 @@ Grain footprint(vec3 relative) {
     // cells. Suppress the roll when opposite edges share a pixel.
     vec2 width = inversesqrt(max(ux*ux + uy*uy,vec2(1.e-15)));
     float pixel = 2.*pc.params.x*dot(relative,pc.forward.xyz)/cp.target.y;
-    float radius = min(0.00085/max(pixel,1.e-5),6.);
+    float radius = min(0.00132/max(pixel,1.e-5),6.);
     vec2 side = cornerUV - 0.5;
     vec2 dist = (0.5-abs(side))*width;
     vec2 weight = sign(side) * smoothstep(vec2(3.),vec2(10.),width)
@@ -53,13 +53,16 @@ Grain footprint(vec3 relative) {
 void finishEdge(Grain g, inout vec3 n, inout vec3 albedo, float rough, float wrap) {
     // A broad, diffuse response also softens submillimetre edges.
     // Otherwise the control cells show through continuous planes.
-    float edge = mix(0.31,0.04,smoothstep(0.09,0.30,wrap));
+    float soft = smoothstep(0.09,0.30,wrap);
+    float edge = mix(0.46,0.052,soft);
     n = normalize(n+g.roll*edge);
+    float wear = min(1., dot(g.roll,g.roll)) * (1.-soft);
+    albedo += wear * (albedo * 0.14 + vec3(0.013) * rough);
     if (g.footprint<0.006) {
         float nap = tooth(localPoint*164.)*(1.-smoothstep(0.0018,0.006,g.footprint));
         if (g.footprint<0.002) {
             nap += tooth(localPoint*641.)*(1.-smoothstep(0.00062,0.002,g.footprint))*1.55;
         }
-        albedo *= 1.+nap*(0.026+0.059*rough);
+        albedo *= 1.+nap*(0.025+0.073*rough);
     }
 }

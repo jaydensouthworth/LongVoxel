@@ -24,12 +24,14 @@ vec3 decodeNormal(uint encoded) {
 
 vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occlusion, vec3 opening) {
 #ifdef NEAR_RECEIVE
-    // Evaluate derivatives on the full quad before a depth rejection.
-    // The actual receiver plane can differ from its shading normal.
+    // A small triangle at a silhouette can borrow helper invocations
+    // far off its own plane. Use the supplied surface normal before
+    // rolling its edge for lighting. Avoid fitting a shadow slope to
+    // derivatives of the projected position at these boundaries.
     Grain grain = footprint(relative);
-    vec3 plane = cross(dFdx(relative),dFdy(relative));
-    plane *= inversesqrt(max(1.e-28,dot(plane,plane)));
-    if (dot(plane,normal)<0.) plane = -plane;
+    uint patchIndex = material >> 8u;
+    material &= 255u;
+    vec3 plane = normal;
 #endif
     vec2 at = (gl_FragCoord.xy - cp.origin) / cp.target;
     float terrainM = imageLoad(tOut, ivec2(at * pc.params.zw)).r * VOXEL_M;
@@ -63,8 +65,15 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
             wrap = float((flags>>20u) & 1023u) / 1023.;
             m.emission = 0.;
 #ifdef NEAR_RECEIVE
-            if ((flags & (1u<<30u)) != 0u)
+            if ((flags & (1u<<30u)) != 0u) {
                 finishEdge(grain,normal,m.albedo,m.roughness,wrap);
+                uint key = patchIndex * 0x9e3779b9u;
+                key ^= key >> 15u;
+                key *= 0x85ebca6bu;
+                float shade = float(key)*(2./4294967296.)-1.;
+                float detail = (1.-smoothstep(0.003,0.014,grain.footprint));
+                m.albedo *= 1.+shade * detail * mix(0.147,0.021,smoothstep(0.08,0.28,wrap));
+            }
 #endif
         }
     }
@@ -85,10 +94,33 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     vec3 local = vec3(0.);
     if (crowdPointLights && pc.localLights.x>0u)
         local = sampleLocalLights(p,normal,normal,1.,false,false);
-    vec3 energy = skyAmbient(normal) * sky + bounce + pc.sunColor.rgb * direct + local;
-    vec3 colour = energy * m.albedo;
-    if (finish) colour += highlight(m,normal,-relative/distanceM,sunMask,sky,local);
-    colour *= 1. - occlusion;
+    vec3 indirect = skyAmbient(normal) * sky + bounce;
+    vec3 colour;
+    if (finish) {
+        // The opening illuminates the figure and the nearby ground.
+        // Neither a wall nor the shadow of a hat turns off the lower
+        // hemisphere. Broadly scattering finishes see around ridges.
+        float wrapMix = smoothstep(0.08,0.34,wrap);
+        float exposed = clamp(opening.y,0.,1.);
+        float returnLight = (0.32 + 0.45*exposed) * (1.0 - 0.64*sky);
+        float tilt = 1. - 0.40 * normal.y;
+        indirect += pc.ambDown.rgb * returnLight * tilt * (0.21 + 0.60*wrapMix);
+        float ao = occlusion * (1. - 0.4*wrapMix);
+        vec3 directLight = pc.sunColor.rgb * direct + local;
+        vec3 horizon = pc.ambDown.rgb * (0.14 + 0.19*sky) * (1. - normal.y * 0.41);
+        indirect += horizon * mix(vec3(0.43),vec3(0.48,0.82,0.89),wrapMix);
+        vec3 view = -relative/distanceM;
+        float rim = 1.0-clamp(dot(view,normal),0.,1.);
+        vec3 l = normal + vec3(0.,0.15,0.);
+        float glint = smoothstep(0.,0.86,l.y);
+        float haze = rim * rim * (0.45+glint) * (0.5+0.5*sky);
+        float cloth = smoothstep(0.45,0.87,m.roughness);
+        colour = m.albedo * (indirect * (1.-ao) + directLight * (1.-ao * 0.46));
+        colour += highlight(m,normal,view,sunMask,sky,local) * (1.-ao);
+        colour += (pc.ambUp.rgb + pc.sunColor.rgb * (0.18*visibility)) * haze * (0.036 + 0.088*cloth);
+    } else {
+        colour = m.albedo * (indirect + pc.sunColor.rgb * direct + local) * (1.-occlusion);
+    }
     colour += emittedRadiance(m.albedo,m.emission);
     if ((style&65536u)!=0u) colour = colour*0.75 + vec3(0.1,1.1,0.6);
     return vec4(tonemap(aerialPerspective(colour,relative/distanceM,distanceM)),1.);

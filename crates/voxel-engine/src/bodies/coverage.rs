@@ -178,7 +178,13 @@ impl Layer {
             )?;
             let layouts = [self.set_layout];
             self.layout = d.create_pipeline_layout(
-                &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts),
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&layouts)
+                    .push_constant_ranges(&[vk::PushConstantRange {
+                        stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                        offset: 0,
+                        size: 20,
+                    }]),
                 None,
             )?;
             self.pool = d.create_descriptor_pool(
@@ -271,11 +277,27 @@ impl Layer {
         self.transition(d, cb, false);
     }
 
-    pub(super) fn overlay(&self, d: &ash::Device, cb: vk::CommandBuffer, resolve: vk::Pipeline) {
+    pub(super) fn overlay(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        resolve: vk::Pipeline,
+        area: [f32; 4],
+        span: f32,
+    ) {
         let graphics = vk::PipelineBindPoint::GRAPHICS;
         unsafe {
             d.cmd_bind_pipeline(cb, graphics, resolve);
             d.cmd_bind_descriptor_sets(cb, graphics, self.layout, 0, &[self.set], &[]);
+            let [w, h, x, y] = area;
+            let window = [x, y, x + w - 1., y + h - 1., span / h];
+            d.cmd_push_constants(
+                cb,
+                self.layout,
+                vk::ShaderStageFlags::FRAGMENT,
+                0,
+                bytemuck::bytes_of(&window),
+            );
             d.cmd_draw(cb, 3, 1, 0, 0);
         }
     }

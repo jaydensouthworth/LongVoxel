@@ -330,6 +330,7 @@ pub(super) struct CrowdDraw {
     pipelines: Pipelines,
     visible: [bool; 2],
     sight: [[f32; 5]; 2],
+    span: [f32; 2],
 }
 
 impl CrowdDraw {
@@ -473,6 +474,7 @@ impl CrowdDraw {
                 pipelines,
                 visible: [false; 2],
                 sight: [[0.; 5]; 2],
+                span: [0.; 2],
             }),
             Err(error) => {
                 unsafe {
@@ -629,6 +631,7 @@ impl CrowdDraw {
         debug_assert!(start + n as usize * 64 <= end);
         self.visible[parity] = true;
         self.sight[parity] = frame.sight;
+        self.span[parity] = frame.span;
         Ok(())
     }
 
@@ -826,7 +829,7 @@ impl CrowdDraw {
         }
         if !multisampled {
             if let (Some(layer), Some(resolve)) = (&self.layer, self.pipelines.resolve) {
-                layer.overlay(d, cb, resolve);
+                layer.overlay(d, cb, resolve, pass, self.span[parity]);
             }
         }
     }

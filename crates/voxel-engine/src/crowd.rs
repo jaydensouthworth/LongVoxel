@@ -4,7 +4,7 @@
 //! character. Nearby actors can additionally stream individual poses.
 mod atlas;
 mod components;
-pub use components::{Assembly, Section};
+pub use components::{Assembly, Bend, Crossbar, Section};
 pub(crate) use components::{Parts, Sections};
 mod fine;
 mod surface;
@@ -504,6 +504,8 @@ pub struct Frame {
     culled: usize,
     // Bytes 44..64 of CrowdPass. Height, eye-relative actor anchor and radius.
     pub(crate) sight: [f32; 5],
+    // Vertical span in metres at a depth of one metre.
+    pub(crate) span: f32,
 }
 
 impl Frame {
@@ -613,6 +615,7 @@ impl Frame {
         }
         let basis = camera.basis();
         let y = (camera.fov_y * 0.5).tan();
+        self.span = 2. * y;
         let x = y * w as f32 / h as f32;
         Ok(Collector {
             frame: self,
@@ -656,7 +659,8 @@ impl Collector<'_> {
     #[inline]
     pub fn sphere_visible(&self, center: DVec3, radius: f32) -> bool {
         debug_assert!(radius.is_finite() && radius >= 0.);
-        self.in_view((center - self.eye).as_vec3a(), radius).is_some()
+        self.in_view((center - self.eye).as_vec3a(), radius)
+            .is_some()
     }
 
     /// Does an instance at this depth qualify for individual geometry?
@@ -1053,7 +1057,10 @@ mod tests {
         first.add_palette(&[[8, 199]])?;
         first.add_palette(&[[8, 177]])?;
         assert_eq!(soft.atlas, first.atlas);
-        assert_eq!(resident_bytes(std::slice::from_ref(&flat), 123), flat.bytes() as u64);
+        assert_eq!(
+            resident_bytes(std::slice::from_ref(&flat), 123),
+            flat.bytes() as u64
+        );
         let base = (soft.bytes() + first.bytes()) as u64;
         let pair = [soft, first];
         assert_eq!(resident_bytes(&pair, 123), base + 123 * 32);
