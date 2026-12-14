@@ -311,7 +311,7 @@ impl Gpu {
         usage: vk::ImageUsageFlags,
     ) -> Result<Image> {
         self.create_image(name, vk::ImageType::TYPE_2D, vk::Extent3D { width, height, depth: 1 },
-            format, usage, vk::ImageAspectFlags::COLOR)
+            format, usage, vk::ImageAspectFlags::COLOR, vk::SampleCountFlags::TYPE_1)
     }
 
     /// A depth buffer to draw into.
@@ -325,10 +325,11 @@ impl Gpu {
             // into it - gas.rs)
             vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::DEPTH,
+            vk::SampleCountFlags::TYPE_1,
         )
     }
 
-    fn create_image(
+    pub(crate) fn create_image(
         &mut self,
         name: &str,
         image_type: vk::ImageType,
@@ -336,6 +337,7 @@ impl Gpu {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
+        samples: vk::SampleCountFlags,
     ) -> Result<Image> {
         let vk::Extent3D { width, height, depth } = extent;
         let (view_type, limit) = if image_type == vk::ImageType::TYPE_3D {
@@ -353,7 +355,7 @@ impl Gpu {
                     .extent(extent)
                     .mip_levels(1)
                     .array_layers(1)
-                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .samples(samples)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage)
                     .initial_layout(vk::ImageLayout::UNDEFINED),
@@ -405,7 +407,7 @@ impl Gpu {
             "invalid RGBA8 volume {name:?}: {dims:?} with {} bytes", data.len());
         let extent = vk::Extent3D { width: dims[0], height: dims[1], depth: dims[2] };
         let image = self.create_image(name, vk::ImageType::TYPE_3D, extent, vk::Format::R8G8B8A8_UNORM,
-            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR)?;
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST, vk::ImageAspectFlags::COLOR, vk::SampleCountFlags::TYPE_1)?;
         if let Err(error) = self.upload_volume_rgba8(image.raw, extent, data) {
             self.destroy_image(image);
             return Err(error).with_context(|| format!("uploading RGBA8 volume {name:?} {dims:?}"));

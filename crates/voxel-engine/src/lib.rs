@@ -73,6 +73,8 @@ pub mod shaders {
     pub const CROWD_REFINED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_receive.vert.spv"));
     pub const CROWD_RECEIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_receive.frag.spv"));
     pub const CROWD_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd.frag.spv"));
+    pub const CROWD_RESOLVE_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_resolve.vert.spv"));
+    pub const CROWD_RESOLVE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_resolve.frag.spv"));
     pub const CROWD_FAR_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far.vert.spv"));
     pub const CROWD_FAR_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far.frag.spv"));
     pub const CROWD_GROUND_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_ground.vert.spv"));

@@ -14,6 +14,7 @@
 //! those that have moved, and for the rest in turn.
 
 mod bounds;
+mod coverage;
 mod formations;
 mod mesh;
 mod sun;
@@ -208,7 +209,7 @@ impl LightingPipelines {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, CrowdCast, CrowdReceive, Distant, Footprint }
+enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, CrowdCast, CrowdReceive, Distant, Footprint, Resolve }
 
 impl BodyRenderer {
     fn compute(gpu: &Compiler, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
@@ -231,6 +232,11 @@ impl BodyRenderer {
 
     fn surface(gpu: &Compiler, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format,
         program: Program, spec: Option<(&vk::SpecializationInfo, bool)>) -> Result<vk::Pipeline> {
+        Self::raster(gpu, layout, format, depth_format, program, spec, vk::SampleCountFlags::TYPE_1)
+    }
+
+    fn raster(gpu: &Compiler, layout: vk::PipelineLayout, format: vk::Format, depth_format: vk::Format,
+        program: Program, spec: Option<(&vk::SpecializationInfo, bool)>, samples: vk::SampleCountFlags) -> Result<vk::Pipeline> {
         use crate::shaders;
         let d = &gpu.device;
         let depth_only = matches!(program,Program::MeshSun|Program::CrowdCast);
@@ -249,6 +255,7 @@ impl BodyRenderer {
             Program::CrowdCast => (shaders::CROWD_CAST, shaders::CROWD_FRAG),
             Program::CrowdReceive => (shaders::CROWD_REFINED, shaders::CROWD_RECEIVE),
             Program::Crowd => (shaders::CROWD_VERT, shaders::CROWD_FRAG),
+            Program::Resolve => (shaders::CROWD_RESOLVE_VERT, shaders::CROWD_RESOLVE_FRAG),
             Program::Distant => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_FRAG),
             Program::Footprint => (shaders::CROWD_GROUND_VERT, shaders::CROWD_GROUND_FRAG),
             Program::Ground => (shaders::MESH_GROUND_VERT, shaders::MESH_GROUND_FRAG),
@@ -284,15 +291,21 @@ impl BodyRenderer {
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let multisample =
-                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
+                vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(samples);
             let depth_state = vk::PipelineDepthStencilStateCreateInfo::default()
                 .depth_test_enable(true)
                 .depth_write_enable(true)
                 .depth_compare_op(if depth_only { vk::CompareOp::LESS } else { vk::CompareOp::GREATER });
-            // (the image's fourth component is left as it is)
-            let blend_att = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(
-                vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B,
-            )];
+            // Preserve frame alpha. Only the intermediate actor pass records coverage.
+            let mut mask = vk::ColorComponentFlags::R | vk::ColorComponentFlags::G | vk::ColorComponentFlags::B;
+            if samples != vk::SampleCountFlags::TYPE_1 {
+                mask |= vk::ColorComponentFlags::A;
+            }
+            let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+                .color_write_mask(mask)
+                .blend_enable(program == Program::Resolve)
+                .src_color_blend_factor(vk::BlendFactor::ONE)
+                .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)];
             let colors = usize::from(!depth_only);
             let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att[..colors]);
             let dynamic = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
@@ -757,6 +770,12 @@ impl BodyRenderer {
     /// Replace the window-sized depth attachment, with the device idle.
     pub fn resize_depth(&mut self, gpu: &mut Gpu, extent: vk::Extent2D) -> Result<()> {
         let next = gpu.create_depth_image("body-depth", extent.width, extent.height)?;
+        if let Some(layer) = self.crowd.as_mut().and_then(|c| c.layer.as_mut()) {
+            if let Err(e) = layer.resize(gpu, extent) {
+                gpu.destroy_image(next);
+                return Err(e);
+            }
+        }
         gpu.destroy_image(std::mem::replace(&mut self.depth, next));
         Ok(())
     }
@@ -891,13 +910,27 @@ impl BodyRenderer {
                 .store_op(if keep_depth { vk::AttachmentStoreOp::STORE } else { vk::AttachmentStoreOp::DONT_CARE })
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
-            if let Some(crowd) = self.crowd.as_ref().filter(|c| c.visible(parity)) {
+            let crowd = self.crowd.as_ref().filter(|c| c.visible(parity));
+            if let Some(crowd) = crowd {
                 crowd.cast(d,cb,self.layout,parity,self.sun_up[parity]);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 1, &[self.set], &[]);
             }
             let mesh = self.meshes.as_ref().filter(|_| self.has_meshes(parity));
             if let Some(draw) = mesh {
                 draw.cast(d, cb, self.layout, parity, self.sun_up[parity]);
+            }
+            let pass = [
+                area.extent.width as f32,
+                area.extent.height as f32,
+                area.offset.x as f32,
+                area.offset.y as f32,
+            ];
+            if let Some(draw) = crowd {
+                if let Some(layer) = &draw.layer {
+                    layer.begin(d, cb, area);
+                    draw.record(d, cb, self, parity, pass, true);
+                    layer.finish(d, cb);
+                }
             }
             d.cmd_begin_rendering(
                 cb,
@@ -920,15 +953,9 @@ impl BodyRenderer {
                 }],
             );
             d.cmd_set_scissor(cb, 0, &[area]);
-            let pass = [
-                area.extent.width as f32,
-                area.extent.height as f32,
-                area.offset.x as f32,
-                area.offset.y as f32,
-            ];
-            if let Some(draw) = self.crowd.as_ref().filter(|c| c.visible(parity)) {
-                draw.record(d, cb, self, parity, pass);
-                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 1, &[self.set], &[]);
+            if let Some(draw) = crowd {
+                draw.record(d, cb, self, parity, pass, false);
+                d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
             }
             if let Some(draw) = mesh {
                 draw.ground(d, cb, self.layout, parity, pass, self.sun_up[parity]);

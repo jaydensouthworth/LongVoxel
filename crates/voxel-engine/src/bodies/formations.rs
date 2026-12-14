@@ -1,5 +1,6 @@
 //! The rig and directional views stay in device-local memory. Two
 //! independent ranges in the mapped instance stream match frame fences.
+use super::coverage::{Layer, COLOR, SAMPLES};
 use super::sun::SunMap;
 use super::{BodyRenderer, LightingPipelines, Program, STAGES};
 use crate::{
@@ -17,6 +18,7 @@ struct Pipelines {
     ground: vk::Pipeline,
     light: vk::Pipeline,
     contact: Option<(vk::Pipeline, LightingPipelines)>,
+    resolve: Option<vk::Pipeline>,
 }
 
 impl Pipelines {
@@ -26,9 +28,26 @@ impl Pipelines {
         format: vk::Format,
         depth: vk::Format,
         refined: bool,
+        layer: Option<&Layer>,
     ) -> Result<Self> {
-        let lit =
-            |program| BodyRenderer::draw_pipeline(&gpu.compiler(), layout, format, depth, program);
+        let (attachment, samples) = if layer.is_some() {
+            (COLOR, SAMPLES)
+        } else {
+            (format, vk::SampleCountFlags::TYPE_1)
+        };
+        let lit = |program| {
+            LightingPipelines::new(&gpu.device, |spec, lamps| {
+                BodyRenderer::raster(
+                    &gpu.compiler(),
+                    layout,
+                    attachment,
+                    depth,
+                    program,
+                    Some((spec, lamps)),
+                    samples,
+                )
+            })
+        };
         let detail = lit(Program::Crowd)?;
         let distant = match lit(Program::Distant) {
             Ok(p) => p,
@@ -71,7 +90,24 @@ impl Pipelines {
             ground,
             light,
             contact: None,
+            resolve: None,
         };
+        if let Some(layer) = layer {
+            match BodyRenderer::surface(
+                &gpu.compiler(),
+                layer.layout,
+                format,
+                depth,
+                Program::Resolve,
+                None,
+            ) {
+                Ok(p) => out.resolve = Some(p),
+                Err(e) => {
+                    out.destroy(&gpu.device);
+                    return Err(e);
+                }
+            }
+        }
         if refined {
             let contact = (|| -> Result<_> {
                 let cast = BodyRenderer::surface(
@@ -103,6 +139,9 @@ impl Pipelines {
         unsafe {
             d.destroy_pipeline(self.ground, None);
             d.destroy_pipeline(self.light, None);
+            if let Some(resolve) = self.resolve {
+                d.destroy_pipeline(resolve, None);
+            }
             if let Some((cast, lit)) = self.contact {
                 d.destroy_pipeline(cast, None);
                 lit.destroy(d);
@@ -267,6 +306,7 @@ pub(super) struct CrowdDraw {
     instances: Buffer,
     sun: Buffer,
     contact: Option<SunMap>,
+    pub(super) layer: Option<Layer>,
     pool: vk::DescriptorPool,
     models: Vec<Resident>,
     pipelines: Pipelines,
@@ -349,6 +389,7 @@ impl CrowdDraw {
         };
         let mut models = Vec::with_capacity(sources.len());
         let mut contact = None;
+        let mut layer = None;
         let init = (|| -> Result<Pipelines> {
             let layouts = vec![bodies.set_layout; sources.len()];
             let sets = unsafe {
@@ -386,12 +427,16 @@ impl CrowdDraw {
                     source,
                 )?);
             }
+            if sources.iter().any(|m| m.painted) {
+                layer = Layer::new(gpu, &bodies.depth)?;
+            }
             Pipelines::new(
                 gpu,
                 bodies.layout,
                 bodies.format,
                 bodies.depth.format,
                 contact.is_some(),
+                layer.as_ref(),
             )
         })();
         match init {
@@ -404,6 +449,7 @@ impl CrowdDraw {
                 instances,
                 sun,
                 contact,
+                layer,
                 pool,
                 models,
                 pipelines,
@@ -413,6 +459,9 @@ impl CrowdDraw {
             Err(error) => {
                 unsafe {
                     gpu.device.destroy_descriptor_pool(pool, None);
+                }
+                if let Some(layer) = layer {
+                    layer.destroy(gpu);
                 }
                 if let Some(map) = contact {
                     map.destroy(gpu);
@@ -434,7 +483,14 @@ impl CrowdDraw {
         format: vk::Format,
         depth: vk::Format,
     ) -> Result<()> {
-        let next = Pipelines::new(gpu, layout, format, depth, self.contact.is_some())?;
+        let next = Pipelines::new(
+            gpu,
+            layout,
+            format,
+            depth,
+            self.contact.is_some(),
+            self.layer.as_ref(),
+        )?;
         std::mem::replace(&mut self.pipelines, next).destroy(&gpu.device);
         Ok(())
     }
@@ -635,6 +691,7 @@ impl CrowdDraw {
         bodies: &BodyRenderer,
         parity: usize,
         pass: [f32; 4],
+        multisampled: bool,
     ) {
         let layout = bodies.layout;
         let lit = bodies.point_lights[parity];
@@ -675,9 +732,12 @@ impl CrowdDraw {
                     &[m.set],
                     &[],
                 );
-                if bodies.sun_up[parity] && detail + distant > 0 {
+                if !multisampled && bodies.sun_up[parity] && detail + distant > 0 {
                     d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipelines.ground);
                     d.cmd_draw(cb, 4, detail + distant, 0, first);
+                }
+                if !multisampled && self.layer.is_some() {
+                    continue;
                 }
                 let regular = detail - assembled;
                 if regular > 0 || !m.sections.is_empty() {
@@ -734,10 +794,18 @@ impl CrowdDraw {
                 }
             }
         }
+        if !multisampled {
+            if let (Some(layer), Some(resolve)) = (&self.layer, self.pipelines.resolve) {
+                layer.overlay(d, cb, resolve);
+            }
+        }
     }
 
     pub(super) fn destroy(self, gpu: &mut Gpu) {
         self.pipelines.destroy(&gpu.device);
+        if let Some(layer) = self.layer {
+            layer.destroy(gpu);
+        }
         unsafe {
             gpu.device.destroy_descriptor_pool(self.pool, None);
         }

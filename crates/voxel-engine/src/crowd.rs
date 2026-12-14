@@ -419,6 +419,27 @@ impl Model {
     }
 }
 
+/// Device-local bytes for the library and shared attachments. Count the
+/// four-sample RGBA8 and D32 surfaces once, even with many painted models.
+/// Callers can round the window area up to the renderer's allocation tiles.
+pub fn resident_bytes(models: &[Model], pixels: u64) -> u64 {
+    let mut bytes = 0u64;
+    let mut painted = false;
+    let mut refined = false;
+    for model in models {
+        bytes = bytes.saturating_add(model.bytes() as u64);
+        painted |= model.painted;
+        refined |= model.has_refinement();
+    }
+    if refined {
+        bytes = bytes.saturating_add(1536 * 1536 * 4);
+    }
+    if painted {
+        bytes = bytes.saturating_add(pixels.saturating_mul(4 * (4 + 4)));
+    }
+    bytes
+}
+
 /// World-relative data is narrowed to f32 after subtracting the eye.
 /// Facing is (cos yaw, sin yaw), turning +X toward +Z.
 #[derive(Debug, Clone, Copy)]
@@ -667,7 +688,7 @@ impl Collector<'_> {
         }
     }
 
-    /// Dither intervening close actors along the line of sight to keep one
+    /// Fade intervening close actors along the line of sight to keep one
     /// subject in view. All pieces submitted at its exact world anchor
     /// remain opaque. Aim `height_m` above that anchor, with the given
     /// radius in the horizontal plane. Leaves shadows and distant images intact.
@@ -1029,6 +1050,11 @@ mod tests {
         first.add_palette(&[[8, 199]])?;
         first.add_palette(&[[8, 177]])?;
         assert_eq!(soft.atlas, first.atlas);
+        assert_eq!(resident_bytes(std::slice::from_ref(&flat), 123), flat.bytes() as u64);
+        let base = (soft.bytes() + first.bytes()) as u64;
+        let pair = [soft, first];
+        assert_eq!(resident_bytes(&pair, 123), base + 123 * 32);
+        assert_eq!(resident_bytes(&pair, u64::MAX), u64::MAX);
         Ok(())
     }
 

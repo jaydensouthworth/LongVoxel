@@ -7,13 +7,14 @@ use voxel_scene::{Built, OpenOptions, Scene};
 pub struct Budget {
     free: u64,
     renderer: u64,
+    pixels: u64,
 }
 
 impl Budget {
     /// The old renderer is resident but the incoming scene may add its
     /// first point light. Reserve it even for a currently unlit scene.
     pub fn replacement(free: u64) -> Self {
-        Self { free, renderer: (192 << 20) + EMISSION_CACHE_BYTES }
+        Self { free, pixels: 0, renderer: (192 << 20) + EMISSION_CACHE_BYTES }
     }
 
     pub fn new(free: u64, width: u32, height: u32) -> Self {
@@ -30,22 +31,19 @@ impl Budget {
             (u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))).saturating_mul(1024);
         Self {
             free,
+            pixels,
             renderer: (Self::replacement(free).renderer + ((384 + 12 + 320) << 20))
                 .saturating_add(pixels.saturating_mul(176)),
         }
     }
 
     /// Game-owned models are installed after the world. Account for
-    /// the actual library and its contact depth image before apportioning
+    /// the library and its shared render targets before apportioning
     /// spare streaming space. The two instance streams are host visible.
     pub fn with_actors(mut self, actors: Option<&crate::runtime::Actors>) -> Self {
         if let Some(actors) = actors {
-            let mut extra = 0;
-            for m in &actors.models {
-                self.renderer = self.renderer.saturating_add(m.bytes() as u64);
-                if m.has_refinement() { extra = 1536 * 1536 * 4; }
-            }
-            self.renderer = self.renderer.saturating_add(extra);
+            let bytes = voxel_engine::crowd::resident_bytes(&actors.models, self.pixels);
+            self.renderer = self.renderer.saturating_add(bytes);
         }
         self
     }
@@ -280,7 +278,7 @@ mod tests {
         let initial = resident(&world);
         let room = [3600., 1100.];
         let wanted = capacities(&world, room, None, true, u32::MAX).unwrap();
-        let budget = |free| Budget { free, renderer: 0 };
+        let budget = |free| Budget { free, renderer: 0, pixels: 0 };
         assert!(capacities(&world, room, Some(budget(bytes(initial) - 1)), true, u32::MAX).is_err());
         assert_eq!(
             capacities(&world, room, Some(budget(1)), false, u32::MAX)
@@ -326,7 +324,7 @@ mod tests {
         let (coarse, _) = scene.build_streamed_voxels(&options(angle * 4., None))?;
         let coarse_bytes = bytes(resident(&coarse.world));
         assert!(coarse_bytes < full_bytes);
-        let open = |free| streamed(&scene, &opt, || Some(Budget { free, renderer: 0 }));
+        let open = |free| streamed(&scene, &opt, || Some(Budget { free, renderer: 0, pixels: 0 }));
         let (normal, _) = open(full_bytes)?;
         assert_eq!(normal.world.nodes.len(), full.world.nodes.len());
         let (limited, boxes) = open((full_bytes + coarse_bytes) / 2)?;

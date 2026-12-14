@@ -11,8 +11,8 @@
 layout(location=0) in vec3 position;
 layout(location=1) in uint face;
 
-layout(location=0) out vec3 relative;
-layout(location=1) out vec3 normal;
+layout(location=0) centroid out vec3 relative;
+layout(location=1) centroid out vec3 normal;
 layout(location=2) flat out uint material;
 layout(location=3) flat out uint style;
 layout(location=4) out float occlusion;
@@ -60,7 +60,7 @@ float sightCoverage(vec3 root) {
     float rise = max(0.,abs(delta.y+cp.sightHeight)-0.48);
     float d = length(vec2(side,rise));
     float overlap = 1.-smoothstep(0.27*cp.sight.w,cp.sight.w,d);
-    return 1.-0.865*overlap*smoothstep(0.,0.29,(1.-t)*sqrt(end));
+    return 1.-overlap*smoothstep(0.,0.29,(1.-t)*sqrt(end));
 }
 
 void main() {

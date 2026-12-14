@@ -620,6 +620,59 @@ fn painted_instances_keep_the_palette_and_overhead_shadow_across_detail_levels()
         assert!(samples[1][2] > 2 * samples[1][0]);
         assert!(samples[1][2] > samples[2][2] + 24);
     }
+    // Red passes between a blue subject and the camera. A coarse screen
+    // door pattern would alternate between almost pure red and pure blue
+    // in the middle of two perfectly flat faces.
+    let camera = Camera {
+        pos: site + DVec3::new(4., 1., 0.),
+        yaw: std::f32::consts::PI,
+        pitch: 0.,
+        fov_y: 38f32.to_radians(),
+    };
+    let subject = Instance {
+        at: site,
+        facing: Vec2::X,
+        phase: 0.,
+        uniform: [0; 2],
+        selected: false,
+    };
+    for (side, protected, name) in [
+        (0., false, "opaque"),
+        (0., true, "hidden"),
+        (0.127, true, "crossing"),
+    ] {
+        let mut f = Frame::default();
+        let mut view = f.begin(&models, camera, SMALL)?;
+        if protected {
+            view.keep_in_view(site, 1., 0.2);
+        }
+        view.push_with_palette(0, subject, Vec2::ZERO, blue);
+        view.push(
+            0,
+            Instance {
+                at: site + DVec3::new(1.6, 0., side),
+                ..subject
+            },
+        );
+        let image = draw(&mut r, &gpu, camera, Some(&f), name)?;
+        let mut lo = i16::MAX;
+        let mut hi = i16::MIN;
+        for y in 194..212 {
+            for x in 311..329 {
+                let p = (y * SMALL[0] as usize + x) * 4;
+                let signal = i16::from(image[p]) - i16::from(image[p + 2]);
+                lo = lo.min(signal);
+                hi = hi.max(signal);
+            }
+        }
+        eprintln!("sight {name}: {lo}..{hi}");
+        assert!(hi - lo < 30, "grain across {name} face: {lo}..{hi}");
+        if !protected {
+            assert!(lo > 20);
+        } else if side == 0. {
+            assert!(hi < -20);
+        }
+    }
     r.destroy(&mut gpu);
     terrain.destroy(&mut gpu);
     Ok(())
