@@ -2,8 +2,6 @@
 // and cached lighting use the original normal. Work on the *sample* at
 // the end, once per lit ray, so glazing bars can cast a shadow across a
 // stone joint and a groove can turn the highlight within one voxel.
-const uint MINERAL = 1u, RUNNING_BOND = 2u, BOARDS = 3u,
-           GRAIN = 4u, OVERLAP = 5u, WEAVE = 6u, LATTICE = 7u, SETTS = 8u;
 
 // A rolling fixed point coordinate. Do not project a float world
 // position onto the surface. A window shift would slide the pattern.
@@ -28,7 +26,7 @@ vec2 groove(vec2 d, vec2 pixel, float radius) {
 
 void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
                    inout vec3 n, inout vec3 albedo) {
-    uint kind = (m.flags >> 6u) & 15u;
+    uint kind = reliefPattern(m.flags);
     if (kind == 0u || t >= 1344.) return;
     // A roadbed can crown or turn down to a drain. Keep one course
     // over its steps even where the lighting normal varies per sample.

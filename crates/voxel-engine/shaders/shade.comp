@@ -174,7 +174,7 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
         // (gas.comp) is of the eye's own rays.
         if (veils() && fres > 0.02) sky = cloudOverFrom(sky, p, r, reach, true);
         col = mix(col, sky, fres);
-        if (pane && ((m.flags >> 6u) & 15u) == LATTICE && dist < 100.)
+        if (pane && reliefPattern(m.flags) == LATTICE && dist < 100.)
             col = paneLattice(col, m, dir, p / VOXEL_M, n, light, dist);
     }
     return col;

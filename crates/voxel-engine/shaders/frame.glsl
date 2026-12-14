@@ -65,6 +65,10 @@ layout(std140, binding = 12) uniform Frame {
 } pc;
 
 const uint MAT_FINISH = 32u;
+// Material::relief, independent of finish for transparent panes.
+const uint MINERAL = 1u, RUNNING_BOND = 2u, BOARDS = 3u,
+           GRAIN = 4u, OVERLAP = 5u, WEAVE = 6u, LATTICE = 7u, SETTS = 8u;
+uint reliefPattern(uint flags) { return (flags >> 6u) & 15u; }
 bool hasEmission() { return (pc.localLights.z & 1u) != 0u; }
 
 bool usesLocalIrradiance() { return (pc.localLights.x | pc.localLights.z) != 0u; }

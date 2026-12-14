@@ -177,7 +177,10 @@ bool planarSide(uint flags, Hit hit, inout vec3 bearing) {
     // Use only the outward side. A cap supplied with a straight-up
     // normal must leave an adjoining vertical face alone.
     if ((flags & MAT_FINISH) != 0u && bearing.y > 0.08 && bearing.y < 0.985)
-        return dot(face, bearing) > 0.04;
+        // A row of overlapping blocks has narrow transverse cuts.
+        // Follow a shallow return around the lip (including the trim).
+        // A steep reverse face and the underside keep their own light.
+        return face.y >= 0. && dot(face, bearing) > -0.27;
     float side = dot(face, bearing);
     bool take = abs(bearing.y) < 0.015
                 && face.y == 0. && abs(side) > 0.12;
