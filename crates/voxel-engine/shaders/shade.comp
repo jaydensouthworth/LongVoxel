@@ -218,7 +218,7 @@ void emit(vec3 col, float code) {
 // A one-cell bevel catches light at a joint. Only mix irradiance within
 // the same plane, never across a doorway or a projecting course.
 void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
-                   inout float sun, inout float sky, inout vec3 indirect, out float contact) {
+                   inout float sun, inout float sky, inout vec3 indirect, out float contact, uint count) {
     float pixel = max(0.0001, t * (2. * pc.params.x / pc.params.w));
     uint phase = (uint(pc.misc.x) >> uint(traceMode())) & 7u;
     float a = float(phase) * 0.5890486;
@@ -234,26 +234,31 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
     float wide = smoothstep(0.129,0.47,pixel);
     float stepPx = exp2(0.5 * float(traceMode()));
     float radial = max(radius,stepPx * (1.125 + 1.22*fract(0.375*float(phase))));
-    float weight = mix(0.86,0.29,wide);
+    float noise = (1. - smoothstep(3.,17.,float(count))) * wide;
+    float weight = mix(0.86,0.59,wide);
     float daylight = sun * weight;
     float sunWeight = weight;
     float shadow = 0.;
     vec3 energy = indirect * weight;
     float exposure = sky * weight;
     vec3 bevel = normal;
-    for (int j = 0; j < 4; j++) {
+    // A newly visible surface has seen few directions of the sky.
+    // Take a second ring until the texels have their own estimates.
+    int neighbours = noise > 0.19 ? 8 : 4;
+    for (int j = 0; j < neighbours; j++) {
+        int ring = j & 3;
         axis = vec2(-axis.y, axis.x);
-        float sideStep = j < 2 ? radial : 1.9*radial;
-        vec2 along = side * (j%2==0 ? sideStep : -sideStep);
-        float fraction = glancing * (j<2 ? 1. : 0.68);
-        vec2 projected = mix(axis*radial,along,fraction);
+        float span = float(1 + j/2);
+        vec2 along = side * ((j%2==0 ? 1. : -1.) * (span+fract(phase*0.618)) * stepPx);
+        float fraction = glancing * (ring<2 || facingEye<0.135 ? 1. : 0.68);
+        vec2 projected = mix(axis * radial * (j<4 ? 1. : 2.15), along, fraction);
         ivec2 p = centre + ivec2(round(mix(radius*axis,projected,wide)));
         if (any(greaterThanEqual(uvec2(p), uvec2(pc.params.zw)))) continue;
         ivec2 q = gbufCell(uvec2(p));
         uvec2 xy = tracedPixel(uvec2(q));
         if (any(greaterThanEqual(xy, uvec2(pc.params.zw)))) continue;
         float d = imageLoad(tRay, q).r;
-        if (abs(d - t) > 10. + wide * 24.) continue;
+        if (abs(d - t) > 10. + wide * 56.) continue;
         vec3 delta = pixelRay(xy) * d - ray * t;
         float gap = dot(delta, normal);
         float d2 = dot(delta, delta);
@@ -264,14 +269,16 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
         float facing = dot(normal, nn);
         bevel += nn * (0.58 * smoothstep(-0.51, -0.07, facing)
                         * max(0., 1. - d2 * 0.26) * (1. - smoothstep(0.07, 0.94, gap)));
-        float w = smoothstep(0.87, 0.994, facing) * (1. - smoothstep(0.62, 1.25, abs(gap)))
-            * (1. - smoothstep(6.+92.*wide,48.+742.*wide,d2));
+        float w = smoothstep(0.87, 0.994, facing)
+            * (1. - smoothstep(0.62, 1.25 + 1.04*wide, abs(gap)))
+            * (1. - smoothstep(6.+181.*wide,48.+1420.*wide,d2));
         if (w <= 0. || (materials[peer.g >> 24].flags & MAT_FINISH) == 0u) continue;
         uint word = peer.b;
         if ((peer.a & GBUF_LIGHT_INLINE) == 0u) {
             if (word == LC_NONE) continue;
             uvec2 v = lcValue(word);
             if ((v.y & 0x10000FFu) == 0u) continue;
+            w *= 1. + noise * smoothstep(1., 14., float(v.y & 255u));
             vec3 e = localUnpack(LC_LOCAL(word));
             vec3 limit = indirect * 0.65 + pc.ambSide.rgb * 0.44;
             energy += w * clamp(e, indirect - limit, indirect + limit);
@@ -285,7 +292,7 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
         sunWeight += sw;
         weight += w;
     }
-    float blend = 1. - smoothstep(1060., 1450., t);
+    float blend = 1. - smoothstep(2280., 3400., t);
     sky = mix(sky, exposure / weight, blend);
     sun = mix(sun, daylight / sunWeight, blend);
     normal = normalize(mix(normal, bevel, blend));
@@ -391,10 +398,10 @@ void main() {
         vec3 incoming = cached ? localUnpack(LC_LOCAL(g.b)) : vec3(0.);
         float contact = 1.;
         bool finished = kind == 3u && (materials[g.g >> 24].flags & MAT_FINISH) != 0u;
-        if (finished && !clear && t < 1450.) {
+        if (finished && !clear && t < 3400.) {
             vec3 plane = n;
-            gatherDiffuse(ip, dir, t, n, sunVis, skyVis, incoming, contact);
-            surfaceRelief(materials[g.g >> 24], plane, dir, t, n, albedo);
+            gatherDiffuse(ip, dir, t, n, sunVis, skyVis, incoming, contact, cnt);
+            if (t < 1344.) surfaceRelief(materials[g.g >> 24], plane, dir, t, n, albedo);
         }
         float wet = 0.0;
         vec2 open = vec2(1.0); // the share of the sun and of the sky that clouds leave, here
