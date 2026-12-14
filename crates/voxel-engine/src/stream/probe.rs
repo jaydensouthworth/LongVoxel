@@ -555,7 +555,7 @@ mod tests {
             },
             vec![quick],
         );
-        let check = |mask| {
+        let check = |mask, angle| {
             let start = Instant::now();
             stream.set_camera(camera);
             while !stream.settled() {
@@ -569,11 +569,17 @@ mod tests {
                 compare_trees(nodes, 0, None, &expected.nodes, 0, None, 256, &mut |_, _| false).unwrap();
             });
         };
-        check(3);
+        check(3, angle);
+        // A resize can move this same boundary through the speck with
+        // no camera motion. Both cuts have cached empty siblings.
+        stream.set_generation_angle(quick);
+        check(2, quick);
+        stream.set_generation_angle(angle);
+        check(3, angle);
         for live in [false, true] {
             source.0.store(live, Ordering::Relaxed);
             stream.rebuild(0, [16, 0, 0], [16, 0, 0]);
-            check(if live { 3 } else { 2 });
+            check(if live { 3 } else { 2 }, angle);
         }
     }
 }

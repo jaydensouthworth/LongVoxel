@@ -397,7 +397,10 @@ impl NodeAlloc {
     }
 
     fn low(&self, margin: usize) -> bool {
-        self.reserve > 0 && self.cap.saturating_sub(self.used) <= self.reserve * margin
+        // Even if startup left almost no slack, protect one complete
+        // child block (64 nodes, or 64 material units). Trying to split
+        // with a handful of slots left repeatedly fails at the same cut.
+        self.cap.saturating_sub(self.used) <= (self.reserve * margin).max(64)
     }
 
     fn set(&mut self, from: usize, n: usize, used: bool) {
@@ -534,6 +537,11 @@ impl NodeAlloc {
 
     fn alloc(&mut self, n: usize, hint: u32) -> Option<u32> {
         debug_assert!((1..=64).contains(&n));
+        // A small material buffer can have no complete units. Also
+        // avoid searching every page on each miss in a full pool.
+        if n > self.cap.saturating_sub(self.used) {
+            return None;
+        }
         let last = self.run.len() - 1;
         let p = ((hint >> self.shift) as usize).min(last);
         for page in [p, p.saturating_sub(1), (p + 1).min(last)] {
@@ -617,13 +625,20 @@ struct MatAlloc {
     live: Vec<u8>,
     /// Bytes in use in all: leaves' materials, to the byte.
     bytes: usize,
+    /// A final short unit is available only for runs that actually fit.
+    tail: usize,
+    tail_touched: bool,
 }
 
 impl MatAlloc {
     fn new(used: u32, cap: u32) -> Self {
+        assert!(used <= cap, "built materials exceed the streaming buffer");
+        // The initial tree is byte-packed and can extend past the last
+        // complete unit. Account for its leaves in live[], while keeping
+        // the short unit outside the allocator of full 64-byte runs.
         let n_units = cap as usize / MAT_UNIT;
-        let used = (used as usize).min(n_units * MAT_UNIT);
-        let mut live = vec![0u8; n_units];
+        let used = used as usize;
+        let mut live = vec![0u8; (cap as usize).div_ceil(MAT_UNIT)];
         // (the tree as it was built: every byte below `used` is some leaf's)
         live[..used / MAT_UNIT].fill(MAT_UNIT as u8);
         if used % MAT_UNIT != 0 {
@@ -631,22 +646,40 @@ impl MatAlloc {
         }
         Self {
             // (pages of 1024 units: 64 kB)
-            units: NodeAlloc::new(used.div_ceil(MAT_UNIT) as u32, n_units as u32, 10),
+            units: NodeAlloc::new(used.div_ceil(MAT_UNIT).min(n_units) as u32, n_units as u32, 10),
             live,
             bytes: used,
+            tail: cap as usize % MAT_UNIT,
+            tail_touched: used > n_units * MAT_UNIT,
         }
     }
 
     /// The end of the highest run ever given out, in bytes.
     fn top(&self) -> usize {
-        self.units.top as usize * MAT_UNIT
+        if self.tail_touched {
+            self.units.cap * MAT_UNIT + self.tail
+        } else {
+            self.units.top as usize * MAT_UNIT
+        }
+    }
+
+    fn occupied(&self) -> usize {
+        let short = self.tail != 0 && self.live[self.units.cap] != 0;
+        self.units.used * MAT_UNIT + if short { self.tail } else { 0 }
     }
 
     /// `n` bytes (1..=4096) near byte `hint`.
     fn alloc(&mut self, n: usize, hint: u32) -> Option<u32> {
         debug_assert!((1..=64 * MAT_UNIT).contains(&n));
         let k = n.div_ceil(MAT_UNIT);
-        let at = self.units.alloc(k, hint / MAT_UNIT as u32)? as usize;
+        let at = match self.units.alloc(k, hint / MAT_UNIT as u32) {
+            Some(at) => at as usize,
+            None if n <= self.tail && self.live[self.units.cap] == 0 => {
+                self.tail_touched = true;
+                self.units.cap
+            }
+            None => return None,
+        };
         self.live[at..at + k].fill(MAT_UNIT as u8);
         self.live[at + k - 1] = (n - (k - 1) * MAT_UNIT) as u8;
         self.bytes += n;
@@ -664,7 +697,7 @@ impl MatAlloc {
             let stop = end.min((u + 1) * MAT_UNIT);
             debug_assert!(self.live[u] as usize >= stop - at);
             self.live[u] = self.live[u].saturating_sub((stop - at) as u8);
-            if self.live[u] == 0 {
+            if self.live[u] == 0 && u < self.units.cap {
                 if emptied.1 > 0 && emptied.0 + emptied.1 == u {
                     emptied.1 += 1;
                 } else {
@@ -931,6 +964,13 @@ struct Task {
 }
 
 impl Task {
+    /// Work a fresh plan can rediscover at the current sampling angle.
+    /// Continuity probes and repairs are owed independently of the cut.
+    fn detail(&self) -> bool {
+        matches!(self.kind, Kind::Refine | Kind::RefineKids)
+            || (self.kind == Kind::Probe && self.cell > 0.)
+    }
+
     fn blocks(&self) -> usize {
         ((self.kids | self.probes).count_ones() as usize).max(1)
     }
@@ -1024,9 +1064,14 @@ fn empty_seen() -> SeenCells {
     (cells, Vec::with_capacity(64))
 }
 
+struct CameraDemand {
+    position: Option<[f64; 3]>,
+    gen_angle: f64,
+}
+
 struct Shared {
     nodes: RwLock<Vec<GpuNode>>,
-    camera: Mutex<Option<[f64; 3]>>,
+    camera: Mutex<CameraDemand>,
     /// How the camera is moving (see `set_camera`).
     motion: Mutex<Motion>,
     /// The last answer of `Streamer::submerged`.
@@ -1139,7 +1184,7 @@ impl Streamer {
         normals.resize(init.node_cap as usize, 0);
         let shared = Arc::new(Shared {
             nodes: RwLock::new(nodes),
-            camera: Mutex::new(None),
+            camera: Mutex::new(CameraDemand { position: None, gen_angle: init.gen_angle }),
             motion: Mutex::new(Motion::default()),
             submerged: AtomicBool::new(false),
             view: Mutex::new(None),
@@ -1185,6 +1230,7 @@ impl Streamer {
             hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             normal_hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             reserving: false,
+            stalled_at: None,
             pending: KeyMap::default(),
             pending_coarsen: Coarsening::default(),
             emptied: SlotMap::default(),
@@ -1204,7 +1250,7 @@ impl Streamer {
             was_behind: false,
             plan_all: false,
             checked_all: false,
-            shifted: false,
+            reconfigured: false,
             shift_refused: None,
             last_walk: std::time::Instant::now(),
             pack_tx: None,
@@ -1259,11 +1305,27 @@ impl Streamer {
             m.vel = vel;
         }
         let mut cam = self.shared.camera.lock().unwrap();
-        if *cam != Some(pos_m) {
-            *cam = Some(pos_m);
+        if cam.position != Some(pos_m) {
+            cam.position = Some(pos_m);
             changed = true;
         }
         if changed {
+            self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Update the generation footprint after a change in render height.
+    /// Use the same pixel angle and generation bias as [`StreamInit`].
+    /// Even a stationary camera will replan. Only the latest request is
+    /// retained. The worker needs a position from [`set_camera`](Self::set_camera).
+    /// Invalid or nonpositive angles are ignored.
+    pub fn set_generation_angle(&self, angle: f64) {
+        if !angle.is_finite() || angle <= 0. {
+            return;
+        }
+        let mut cam = self.shared.camera.lock().unwrap();
+        if cam.gen_angle != angle {
+            cam.gen_angle = angle;
             self.shared.cam_gen.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -2321,6 +2383,10 @@ struct Worker {
     hysteresis: f64,
     normal_hysteresis: f64,
     reserving: bool,
+    /// A whole subtree can exceed even a healthy edit reserve. When a
+    /// pass fails without advancing the tree, hold detail at this usage
+    /// until a coarsening, edit or shift frees space, or the cut changes.
+    stalled_at: Option<[usize; 2]>,
     /// What is being generated right now (see `run`): not handed out
     /// again until it has arrived.
     flying: KeyMap,
@@ -2420,11 +2486,10 @@ struct Worker {
     /// as a check on the incremental planning.
     plan_all: bool,
     checked_all: bool,
-    /// A window has moved since the last plan: the plan from scratch
-    /// that follows finds again what was dropped with the tree's old
-    /// coordinates, and none of that is the incremental planning's
-    /// miss (`StreamStats::replanned`).
-    shifted: bool,
+    /// A window or a sampling threshold changed. A full plan must find
+    /// work dropped with the old coordinates or thresholds. Such work
+    /// is excluded from `StreamStats::replanned`.
+    reconfigured: bool,
     /// When a window that follows the camera could last not be moved
     /// (no room for the top of its tree written again): not tried again
     /// at once.
@@ -2705,9 +2770,9 @@ impl Worker {
                 std::thread::sleep(nap);
                 continue;
             }
-            let (eye, cam_gen) = {
+            let (eye, angle, cam_gen) = {
                 let c = self.shared.camera.lock().unwrap();
-                (*c, self.shared.cam_gen.load(Ordering::Relaxed))
+                (c.position, c.gen_angle, self.shared.cam_gen.load(Ordering::Relaxed))
             };
             let Some(eye) = eye else {
                 std::thread::sleep(nap);
@@ -2737,7 +2802,10 @@ impl Worker {
             // being generated is waited for and taken in first - into the
             // tree as it was sent off for - and the window is moved
             // between that and the next.
-            if let Some((tree, by)) = self.shift_wanted(eye) {
+            // A batch's empty probes and new nodes also describe the
+            // angle it was built at. Land it under that same angle.
+            let shift = self.shift_wanted(eye);
+            if shift.is_some() || angle.to_bits() != self.gen_angle.to_bits() {
                 if let Some((rx, built_for, keys, id)) = landing.take() {
                     if let Ok(results) = rx.recv() {
                         self.land(results, cam, built_for, id);
@@ -2749,15 +2817,24 @@ impl Worker {
                 // (no batch is out that was made of the world as it was
                 // before a change to it)
                 self.edit_boxes.clear();
-                self.shift(tree, by, cam);
+                // A drag can have supplied a later size as we waited.
+                let latest = self.shared.camera.lock().unwrap().gen_angle;
+                if latest.to_bits() != self.gen_angle.to_bits() {
+                    self.change_angle(latest);
+                }
+                if let Some((tree, by)) = shift {
+                    self.shift(tree, by, cam);
+                }
                 self.shared.idle.store(false, Ordering::Relaxed);
                 continue;
             }
             let t0 = std::time::Instant::now();
             self.plan(cam, &pool);
-            if check_plans {
+            if check_plans && self.stalled_at.is_none() {
                 // (diagnostic) whatever a plan from scratch adds, the
-                // incremental plan missed
+                // incremental plan missed. A full pool can already know
+                // about a mixed leaf it cannot replace. Rechecking it
+                // every pass would keep the worker busy indefinitely.
                 self.plan_all = true;
                 self.plan(cam, &pool);
             }
@@ -3387,7 +3464,7 @@ impl Worker {
         drop(nodes);
         self.plan_all = true;
         self.checked_all = false;
-        self.shifted = true;
+        self.reconfigured = true;
         self.shift_refused = None;
 
         let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
@@ -3410,6 +3487,25 @@ impl Worker {
         true
     }
 
+    fn change_angle(&mut self, angle: f64) {
+        debug_assert!(self.flying.is_empty());
+        self.gen_angle = angle;
+        self.stalled_at = None;
+        // A full walk below replaces the entire old LOD plan. Keep
+        // edits, shifted slabs and probes joining an existing surface.
+        // Cached empty slots remain sound: uniform masks record actual
+        // cell sizes and each mixed cut stores both anchor and angle.
+        self.pending.retain(|_, task| !task.detail());
+        self.pending_coarsen = Coarsening::default();
+        self.shortlist.clear();
+        self.fresh.clear();
+        self.recheck.clear();
+        self.recheck_moved.clear();
+        self.plan_all = true;
+        self.checked_all = false;
+        self.reconfigured = true;
+    }
+
     fn low(&self, margin: usize) -> bool {
         self.node_alloc.low(margin) || self.mat_alloc.units.low(margin)
     }
@@ -3419,16 +3515,22 @@ impl Worker {
     // that proves insufficient, defer speculative splits. Actual edits,
     // window slabs, continuity probes and coarsening still go through.
     fn check_room(&mut self) {
+        if self.stalled_at.is_some_and(|[nodes, mats]| {
+            self.node_alloc.used < nodes || self.mat_alloc.units.used < mats
+        }) {
+            self.stalled_at = None;
+        }
         let was_tight = self.hysteresis != self.normal_hysteresis;
-        let tight = self.low(if was_tight { 8 } else { 4 });
+        let tight = self.stalled_at.is_some() || self.low(if was_tight { 8 } else { 4 });
         let hysteresis = if tight { 1.0 } else { self.normal_hysteresis };
-        let reserve = self.low(if self.reserving { 2 } else { 1 });
+        let reserve = self.stalled_at.is_some() || self.low(if self.reserving { 2 } else { 1 });
         // Recompute the boundaries on a threshold change. In particular
         // retry deferred work even when new room came from a stationary
         // edit, with no camera movement to trigger planning.
         if self.hysteresis != hysteresis || (self.reserving && !reserve) {
             self.hysteresis = hysteresis;
             self.plan_all = true;
+            self.reconfigured = true;
         }
         self.hold_for_edits(reserve);
     }
@@ -3442,7 +3544,7 @@ impl Worker {
 
     /// Take a generated batch into the tree, and queue what that changed
     /// for the GPU.
-    fn land(&mut self, results: Vec<(Task, Option<BNode>)>, cam: [f64; 3], built_for: [f64; 3], batch: u64) {
+    fn land(&mut self, mut results: Vec<(Task, Option<BNode>)>, cam: [f64; 3], built_for: [f64; 3], batch: u64) {
         let t3 = std::time::Instant::now();
         let ga = self.gen_angle;
         let us = |a: std::time::Instant, b: std::time::Instant| (b - a).as_micros() as u64;
@@ -3461,6 +3563,17 @@ impl Worker {
         let thresholds = lod_thresholds(ga, self.hysteresis);
         let mut writes = Vec::new();
         let shared = self.shared.clone();
+        let failures = shared.stats.out_of_space.load(Ordering::Relaxed);
+        // A full-start tree can occupy every node and material unit.
+        // First collapse any subtrees whose new record stands alone,
+        // freeing room for coarsenings that need a new material payload.
+        if self.low(1) {
+            results.sort_by_key(|(t, node)| {
+                t.kind != Kind::Coarsen || !matches!(node,
+                    Some(BNode::Homog { .. } | BNode::Shared { .. }
+                        | BNode::Leaf { inline: Some(_), .. } | BNode::Leaf { mask: 0, .. }))
+            });
+        }
         let mut results = results.into_iter().peekable();
         // (does anything taken in stand higher than all that was before?)
         let mut higher = false;
@@ -3480,7 +3593,7 @@ impl Worker {
             for (t, node) in results.by_ref().take(48) {
                 // A single batch can consume the entire margin between
                 // two planning passes. Stop at a whole subtree boundary.
-                if t.kind == Kind::Refine && self.low(1) {
+                if t.detail() && self.low(1) {
                     // A later coarsening in this same batch could free
                     // enough space to resume at the next planning pass.
                     self.hold_for_edits(true);
@@ -3760,6 +3873,14 @@ impl Worker {
             .stats
             .apply_us
             .fetch_add(us(t3, std::time::Instant::now()), Ordering::Relaxed);
+        // A full verification walk would otherwise regenerate the same
+        // oversized probe forever. Only stop speculative work after
+        // draining the backlog and making no progress on this pass.
+        if writes.is_empty() && self.pending.is_empty() && self.pending_coarsen.count == 0
+            && shared.stats.out_of_space.load(Ordering::Relaxed) != failures
+        {
+            self.stalled_at = Some([self.node_alloc.used, self.mat_alloc.units.used]);
+        }
         // (packed for the render thread elsewhere: see `run`)
         if !writes.is_empty() {
             self.shared.packing.fetch_add(1, Ordering::Relaxed);
@@ -3780,7 +3901,7 @@ impl Worker {
         st.mats_top.store(self.mat_alloc.top(), Ordering::Relaxed);
         st.nodes_used.store(self.node_alloc.used, Ordering::Relaxed);
         st.mats_used.store(self.mat_alloc.bytes, Ordering::Relaxed);
-        st.mats_occupied.store(self.mat_alloc.units.used * MAT_UNIT, Ordering::Relaxed);
+        st.mats_occupied.store(self.mat_alloc.occupied(), Ordering::Relaxed);
     }
 
     /// Find blocks whose LOD decision changed since the last plan.
@@ -4001,9 +4122,7 @@ impl Worker {
                 self.fresh.push(t.key);
             }
         }
-        // (the plan after a window has moved finds again what was
-        // dropped with the tree's old coordinates: `shift`)
-        let owed = std::mem::take(&mut self.shifted);
+        let owed = std::mem::take(&mut self.reconfigured);
         if all && !owed {
             // what a plan from scratch finds that was not already waiting,
             // the incremental planning had lost
@@ -4037,7 +4156,7 @@ impl Worker {
         let nodes: &[GpuNode] = &nodes;
         let reserve = self.reserving;
         let valid = |t: &mut Task| -> bool {
-            if reserve && (t.kind == Kind::Refine || (t.kind == Kind::RefineKids && t.probes == 0)) {
+            if reserve && t.detail() {
                 return false;
             }
             let tree = &trees[t.key.tree as usize];
@@ -4111,7 +4230,7 @@ impl Worker {
         let oos = self.shared.stats.out_of_space.load(Ordering::Relaxed);
         let starved = oos != self.seen_out_of_space;
         self.seen_out_of_space = oos;
-        if starved {
+        if starved && !reserve {
             // work was dropped for want of memory: nothing remembers it
             self.checked_all = false;
         }
@@ -4406,7 +4525,13 @@ impl Worker {
         let mut coarsen = self.pending_coarsen.first(batch_size.saturating_sub(load).max(coarsen_share));
         let ok = check(&mut coarsen);
         for (t, ok) in coarsen.into_iter().zip(ok) {
-            if self.flying.contains_key(&t.key) {
+            if let Some(in_flight) = self.flying.get(&t.key) {
+                // A verification walk can rediscover a collapse before
+                // it lands. Keeping the duplicate would prevent an
+                // exhausted pool from ever draining its pending queue.
+                if in_flight.kind == Kind::Coarsen {
+                    self.pending_coarsen.remove(t.key);
+                }
                 continue;
             }
             self.pending_coarsen.remove(t.key);
@@ -5210,6 +5335,34 @@ mod alloc_tests {
     }
 
     #[test]
+    fn tight_material_buffers_track_the_last_partial_unit_without_overallocating() {
+        for cap in [0u32, 4, 60, 64, 68, 124, 65_536 + 44] {
+            for used in cap.saturating_sub(3)..=cap {
+                let mut a = MatAlloc::new(used, cap);
+                assert_eq!(a.bytes, used as usize);
+                assert_eq!(a.occupied(), cap as usize);
+                assert_eq!(a.top(), cap as usize);
+                assert_eq!(a.alloc(1, 0), None);
+                // The last leaf can straddle the allocator's final unit.
+                let leaf = used.min(63);
+                a.free(used - leaf, leaf as usize);
+                a.free(0, (used - leaf) as usize);
+                assert_eq!((a.occupied(), a.bytes), (0, 0));
+                for _ in 0..cap / 64 {
+                    assert!(a.alloc(64, cap).is_some());
+                }
+                let tail = (cap % 64) as usize;
+                assert_eq!(a.alloc(tail + 1, cap), None);
+                if tail > 0 {
+                    assert_eq!(a.alloc(tail, cap), Some(cap - tail as u32));
+                    assert_eq!(a.alloc(1, cap), None);
+                }
+                assert_eq!((a.occupied(), a.bytes), (cap as usize, cap as usize));
+            }
+        }
+    }
+
+    #[test]
     fn materials_come_back_a_leaf_at_a_time() {
         let cap = 64 * 4_000u32;
         // (the build ends part of the way into a unit)
@@ -5416,9 +5569,13 @@ mod shift_tests {
     }
 
     fn fresh(content: &Arc<dyn VoxelSource + Send + Sync>, cam: [f64; 3], corner: [i64; 3]) -> World {
+        fresh_at(content, cam, corner, ANGLE)
+    }
+
+    fn fresh_at(content: &Arc<dyn VoxelSource + Send + Sync>, cam: [f64; 3], corner: [i64; 3], angle: f64) -> World {
         build_world(
             &Windowed::new(content.clone(), corner),
-            &BuildParams { depth: DEPTH, anchor_vox: anchor(cam, corner), gen_angle: ANGLE, prefabs: None },
+            &BuildParams { depth: DEPTH, anchor_vox: anchor(cam, corner), gen_angle: angle, prefabs: None },
             &registry(),
         )
     }
@@ -5550,10 +5707,21 @@ mod shift_tests {
         }
 
         fn with_room(content: Arc<dyn VoxelSource + Send + Sync>, cam: [f64; 3], extra: Option<u32>) -> Self {
+            Self::with_limits(content, cam, extra, None)
+        }
+
+        fn with_limits(
+            content: Arc<dyn VoxelSource + Send + Sync>,
+            cam: [f64; 3],
+            extra: Option<u32>,
+            extra_mats: Option<u32>,
+        ) -> Self {
             let world = fresh(&content, cam, [0; 3]);
             let built = world.nodes.len() as u32;
             let node_cap = built + extra.unwrap_or(built * 7 + 4096);
-            let mat_cap = world.material_count as u32 * 8 + (1 << 16);
+            let mat_cap = extra_mats.map_or(world.material_count as u32 * 8 + (1 << 16), |n| {
+                world.materials_packed.len() as u32 * 4 + n
+            });
             let drawn = Drawn::of(&world, node_cap, mat_cap);
             let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
             let streamer = Streamer::new(StreamInit {
@@ -5641,6 +5809,10 @@ mod shift_tests {
         ///
         /// Gives back the tree by its places.
         fn check(&mut self, exactly: bool) -> Vec<Placed> {
+            self.check_at(exactly, ANGLE)
+        }
+
+        fn check_at(&mut self, exactly: bool, angle: f64) -> Vec<Placed> {
             let corner = self.corner();
             assert_eq!(self.drawn.corners, vec![corner], "the corner the packets said");
             let Layout { placed, records, bytes } = laid_out(&self.drawn, 0, ROOT);
@@ -5655,7 +5827,7 @@ mod shift_tests {
                     }
                 }
             });
-            let world = fresh(&self.content, self.cam, corner);
+            let world = fresh_at(&self.content, self.cam, corner, angle);
             let src = Windowed::new(self.content.clone(), corner);
             let reg = registry();
             let mut padding = |origin: [i64; 3], size: i64| empty_when_refined(&src, &reg, origin, size, 4);
@@ -5681,6 +5853,215 @@ mod shift_tests {
     /// Over the middle of the first window, some way above the ground.
     fn start() -> [f64; 3] {
         [2090.0 / UNITS, 2300.0 / UNITS, 2010.0 / UNITS]
+    }
+
+    #[test]
+    fn generation_angle_tracks_a_stationary_resize_and_returns_to_the_original_cut() {
+        let mut rig = Rig::new(Arc::new(Hills), start());
+        let original = rig.check(true);
+        for angle in [ANGLE, 0., -1., f64::NAN, f64::INFINITY] {
+            rig.streamer.set_generation_angle(angle);
+            assert!(rig.streamer.settled());
+        }
+        let finer = ANGLE * 900. / 1388.;
+        rig.streamer.set_generation_angle(finer);
+        assert!(!rig.streamer.settled());
+        rig.settle();
+        assert!(rig.check_at(false, finer).len() > original.len());
+        rig.streamer.set_generation_angle(finer);
+        assert!(rig.streamer.settled());
+        rig.streamer.set_generation_angle(ANGLE);
+        rig.settle();
+        rig.check(false);
+        let stats = rig.streamer.stats();
+        assert!(stats.refined.load(Ordering::Relaxed) > 0);
+        assert!(stats.coarsened.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn generation_angle_coalesces_while_edits_and_window_moves_remain_owed() {
+        let edits = Arc::new(Edited::new(Arc::new(Hills)));
+        let mut rig = Rig::new(edits.clone(), start());
+        rig.streamer.pause(true);
+        let p = [2130, 2400, 1980];
+        edits.edit(|layer| layer.set(p, STONE));
+        let (lo, hi) = Edited::reach(p, p);
+        rig.streamer.rebuild_world(lo, hi);
+        rig.streamer.shift(0, [1, 0, 0]);
+        for height in 900..=1200 {
+            rig.streamer.set_generation_angle(ANGLE * 900. / height as f64);
+        }
+        assert!(!rig.streamer.settled());
+        rig.streamer.pause(false);
+        rig.settle();
+        assert_eq!(rig.corner(), [CELL, 0, 0]);
+        rig.check_at(false, ANGLE * 900. / 1200.);
+        assert!(rig.streamer.stats().rebuilt.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn generation_angle_accepts_edits_while_an_old_batch_is_in_flight() {
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::time::Duration;
+
+        struct Delayed {
+            armed: AtomicBool,
+            reached: Sender<()>,
+            resume: Mutex<Receiver<()>>,
+        }
+        impl VoxelSource for Delayed {
+            fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+                Hills.classify(o, s)
+            }
+            fn sample_block(&self, o: [i64; 3], c: i64, m: &mut [u8; 64], n: &mut [f32; 3]) -> u64 {
+                if self.armed.swap(false, Ordering::Relaxed) {
+                    self.reached.send(()).unwrap();
+                    self.resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                Hills.sample_block(o, c, m, n)
+            }
+        }
+        let (reached, started) = channel();
+        let (release, resume) = channel();
+        let source = Arc::new(Delayed { armed: AtomicBool::new(false), reached, resume: Mutex::new(resume) });
+        let edits = Arc::new(Edited::new(source.clone()));
+        let mut rig = Rig::new(edits.clone(), start());
+        source.armed.store(true, Ordering::Relaxed);
+        rig.streamer.set_generation_angle(ANGLE * 0.7);
+        started.recv_timeout(Duration::from_secs(5)).unwrap();
+        rig.streamer.set_generation_angle(ANGLE);
+        let p = [2130, 2400, 1980];
+        edits.edit(|layer| layer.set(p, STONE));
+        let (lo, hi) = Edited::reach(p, p);
+        rig.streamer.rebuild_world(lo, hi);
+        release.send(()).unwrap();
+        rig.settle();
+        rig.check(false);
+        assert!(rig.streamer.stats().rebuilt.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn shrinking_a_full_tree_releases_materials_and_resumes_refinement() {
+        let mut rig = Rig::with_limits(Arc::new(Hills), start(), Some(0), Some(0));
+        let initial = rig.check(true);
+        let coarse = ANGLE * 1440. / 743.;
+        rig.streamer.set_generation_angle(coarse);
+        rig.settle();
+        let smaller = rig.check_at(false, coarse);
+        assert!(smaller.len() < initial.len());
+        assert!(!rig.streamer.stats().constrained.load(Ordering::Relaxed));
+        let intermediate = ANGLE * 1440. / 935.;
+        rig.streamer.set_generation_angle(intermediate);
+        rig.settle();
+        let larger = rig.check_at(false, intermediate);
+        assert!(larger.len() > smaller.len());
+        assert!(rig.streamer.stats().refined.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn a_mixed_leaf_keeps_its_old_links_until_the_replacement_fits() {
+        // The only coarsening in this tree needs a material allocation.
+        // Nothing else can collapse first to free space.
+        struct Patch;
+        impl VoxelSource for Patch {
+            fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+                let target = [2560, 2304, 1984];
+                if (0..3).all(|i| o[i] < target[i] + 64 && o[i] + s > target[i]) {
+                    RegionClass::Mixed
+                } else {
+                    RegionClass::Empty
+                }
+            }
+            fn sample_block(&self, _: [i64; 3], _: i64, mats: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                for pair in mats.chunks_exact_mut(2) {
+                    pair.copy_from_slice(&[STONE, WATER]);
+                }
+                u64::MAX >> 1
+            }
+        }
+        for extra in [0, MAT_UNIT as u32] {
+            let mut rig = Rig::with_limits(Arc::new(Patch), start(), Some(0), Some(extra));
+            let initial = rig.check(true);
+            let coarse = ANGLE * 4.;
+            rig.streamer.set_generation_angle(coarse);
+            let started = std::time::Instant::now();
+            while !rig.streamer.settled() {
+                rig.frame();
+                assert!(rig.streamer.stats().out_of_space.load(Ordering::Relaxed) <= 2);
+                assert!(started.elapsed().as_secs() < 5);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if extra == 0 {
+                let stats = rig.streamer.stats();
+                assert!((1..=2).contains(&stats.out_of_space.load(Ordering::Relaxed)));
+                assert_eq!(stats.coarsened.load(Ordering::Relaxed), 0);
+                assert_eq!(laid_out(&rig.drawn, 0, ROOT).placed, initial);
+            } else {
+                assert!(rig.check_at(false, coarse).len() < initial.len());
+            }
+        }
+    }
+
+    #[test]
+    fn generation_angle_holds_at_memory_capacity_and_recovers_after_a_shrink() {
+        for extra in [0, 1, 64, 128, 32 << 10] {
+            let mut rig = Rig::with_room(Arc::new(Hills), start(), Some(extra));
+            rig.streamer.set_generation_angle(ANGLE * 0.5);
+            rig.settle();
+            let stats = rig.streamer.stats();
+            assert!(stats.constrained.load(Ordering::Relaxed));
+            assert_eq!(stats.out_of_space.load(Ordering::Relaxed), 0);
+            let passes = stats.passes.load(Ordering::Relaxed);
+            rig.streamer.set_generation_angle(ANGLE * 0.5);
+            rig.settle();
+            assert_eq!(rig.streamer.stats().passes.load(Ordering::Relaxed), passes);
+            rig.streamer.set_generation_angle(ANGLE);
+            rig.settle();
+            rig.check(false);
+            if extra > 64 {
+                assert!(!rig.streamer.stats().constrained.load(Ordering::Relaxed));
+            }
+        }
+    }
+
+    #[test]
+    fn generation_angle_does_not_retry_an_oversized_probe_forever() {
+        // Only the fine cut sees this 64-cube. It must be inserted as
+        // one subtree beside its solid sibling, far larger than our pool.
+        struct Hidden;
+        impl VoxelSource for Hidden {
+            fn classify(&self, o: [i64; 3], s: i64) -> RegionClass {
+                if o == [2624, 2304, 1984] && s == 64 {
+                    RegionClass::Solid(STONE)
+                } else if self.kept_empty(o, s) {
+                    RegionClass::Mixed
+                } else {
+                    RegionClass::Empty
+                }
+            }
+            fn keeps_from(&self) -> i64 { 4 }
+            fn kept_empty(&self, o: [i64; 3], s: i64) -> bool {
+                let target = [2560, 2304, 1984];
+                (0..3).all(|i| o[i] < target[i] + 64 && o[i] + s > target[i])
+            }
+            fn sample_block(&self, _: [i64; 3], c: i64, mats: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                mats.fill(STONE);
+                if c == 1 { 0x5555_5555_5555_5555 } else { 0 }
+            }
+        }
+        let mut rig = Rig::with_room(Arc::new(Hidden), start(), Some(128));
+        rig.streamer.set_generation_angle(ANGLE * 0.5);
+        let t = std::time::Instant::now();
+        while !rig.streamer.settled() {
+            rig.frame();
+            assert!(t.elapsed().as_secs() < 5);
+            assert!(rig.streamer.stats().out_of_space.load(Ordering::Relaxed) < 4);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(rig.streamer.stats().constrained.load(Ordering::Relaxed));
+        rig.streamer.set_generation_angle(ANGLE);
+        rig.settle();
+        assert!(!rig.streamer.stats().constrained.load(Ordering::Relaxed));
     }
 
     /// A shift writes the top of a tree from its children's records,
