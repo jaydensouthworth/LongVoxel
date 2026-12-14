@@ -207,6 +207,28 @@ fn new_near_detail_displaces_a_coarse_silhouette_in_a_few_visits() -> Result<()>
             refined: Some(voxel_engine::place::VoxelBox { lo: [0; 3], hi: [255; 3] }),
             ..Packet::default()
         };
+        // The far lip of the cube cuts through the middle of a row of
+        // pixels. Check a complete set of jitter phases twice, first at
+        // rest and then with a refinement *box* crossing the same rays.
+        // A box can bound thousands of changes, leaving the surface in
+        // most of its pixels untouched. Neither case should make that
+        // silhouette flash. Measure individual pixels, not a frame mean.
+        let mut worst = [0; 2];
+        for (case, peak) in worst.iter_mut().enumerate() {
+            if case == 1 {
+                view.inner.take_window(std::slice::from_ref(&packet));
+            }
+            for _ in 0..32 {
+                view.render(&gpu, &frame)?;
+                let pixels = view.read_pixels(&gpu)?;
+                for y in HEIGHT / 2 + 12..HEIGHT / 2 + 20 {
+                    for x in WIDTH / 4..3 * WIDTH / 4 {
+                        let offset = (y * WIDTH + x) * 4;
+                        *peak = (*peak).max(before[offset].abs_diff(pixels[offset]));
+                    }
+                }
+            }
+        }
         packet.regions[0].push((0, 0, 16));
         view.render_streamed(&gpu, &mut buffers, &[packet], &frame)?;
         for _ in 1..20 {
@@ -217,11 +239,12 @@ fn new_near_detail_displaces_a_coarse_silhouette_in_a_few_visits() -> Result<()>
         frame.quarter = false;
         view.inner.discard_camera_history();
         view.render(&gpu, &frame)?;
-        Ok((before, after, view.read_pixels(&gpu)?))
+        Ok((before, after, view.read_pixels(&gpu)?, worst))
     })();
     view.destroy(&mut gpu);
     buffers.destroy(&mut gpu);
-    let (before, after, expected) = result?;
+    let (before, after, expected, worst) = result?;
+    assert!(worst.iter().all(|&v| v <= 2), "stationary edge changed by {worst:?}");
     let mut count = 0;
     let mut error = 0;
     for ((a, b), e) in before.iter().zip(&after).zip(&expected) {

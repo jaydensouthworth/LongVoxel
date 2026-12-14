@@ -24,12 +24,12 @@
 #endif
 
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "atmo.glsl"
 #include "svo.glsl"
 #include "body_common.glsl"
 
 // this frame's depths, along the ray, in voxels (resolve.comp)
-layout(binding = 5, r32f) uniform readonly image2D tOut;
 
 // this frame's picture, as it will be shown (resolve.comp)
 layout(binding = 0, rgba16f) uniform readonly image2D frameColor;
@@ -72,7 +72,7 @@ layout(depth_less) out float gl_FragDepth;
 // A body's shadow on what the frame shows in this pixel.
 void shadow(BodyInst b, uint m, ivec3 dims, vec2 at, vec3 rd) {
     ivec2 ip = ivec2(at * pc.params.zw);
-    float scene = imageLoad(tOut, ip).r;
+    float scene = sceneDepth(ip);
     if (scene > 1e29) discard;
     // the middle of the empty cell the surface is seen from: one answer
     // for all the pixels of a voxel's face
@@ -133,7 +133,7 @@ void main() {
     ivec3 cell;
     uint mat;
     ivec2 ip = ivec2(at * pc.params.zw);
-    float scene = imageLoad(tOut, ip).r;
+    float scene = sceneDepth(ip);
     // Behind what the frame shows in this pixel, a body is hidden -
     // unless what the frame shows is water. That can only be where
     // liquid stands by the body (the simulation says so: BodyInst.more.z)

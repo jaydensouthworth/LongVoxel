@@ -200,6 +200,9 @@ pub struct Live {
     // (the streamer first: it is the first to go)
     streamer: Streamer,
     options: Options,
+    /// Last requested pixel angle and, during a resize drag, when to
+    /// replan. Each newly installed streamer starts with a fresh request.
+    generation_request: Option<(f64, Option<std::time::Instant>)>,
     /// (the cells the renderer's rays met too coarse, on their way to
     /// the streamer)
     seen: Vec<[u32; 2]>,
@@ -267,6 +270,7 @@ impl Live {
             walking: None,
             streamer,
             options,
+            generation_request: None,
             seen: Vec::new(),
             seen_turn: 0,
             sim: None,
@@ -351,6 +355,24 @@ impl Live {
     }
 
     pub fn options(&self) -> Options { self.options }
+
+    pub fn fit_detail(&mut self, angle: f64, now: std::time::Instant) {
+        if !self.options.streaming { return; }
+        // Apply a newly opened window or scene immediately. Repeated
+        // compositor configures resize the image immediately too, but
+        // should not each trigger a speculative pass over both trees.
+        match self.generation_request {
+            Some((previous, _)) if previous != angle => {
+                self.generation_request = Some((angle, Some(now + std::time::Duration::from_millis(64))));
+                return;
+            }
+            Some((_, None)) => return,
+            Some((_, Some(deadline))) if now < deadline => return,
+            _ => {}
+        }
+        self.streamer.set_generation_angle(angle);
+        self.generation_request = Some((angle, None));
+    }
 
     /// Is there a simulation?
     pub fn simulated(&self) -> bool {

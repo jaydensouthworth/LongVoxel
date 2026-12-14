@@ -95,15 +95,11 @@ void main() {
             for (int y = max(gid.y - 1, 0); y <= min(gid.y + 1, int(tilesAcross.y) - 1); y++) {
                 for (int x = max(gid.x - 1, 0); x <= min(gid.x + 1, int(tilesAcross.x) - 1); x++) {
                     uint met = tilePass[TILE_MET + uint(y) * tilesAcross.x + uint(x)];
-                    if (met != 0u && now - met <= 16u) pass = 1u;
+                    if (met != 0u && ((now - met) & 0xffffffu) <= 16u) pass = 1u;
                 }
             }
         }
-        // (and does the plain pass's copy of the list still hold rays
-        // for this tile, which the scheduler must then empty? Only when
-        // the tile has just become the sway pass's.)
-        tilePass[tile] = pass | (pass == 1u && tilePass[TILE_HELD + tile] == 0u ? 2u : 0u);
-        tilePass[TILE_HELD + tile] = pass;
+        tilePass[tile] = pass;
         atomicAdd(tileCount[pass], 1u);
         return;
     }

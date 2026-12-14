@@ -367,7 +367,16 @@ impl Gpu {
                 requirements,
                 location: MemoryLocation::GpuOnly,
                 linear: false,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                // A large render attachment can pin a whole allocator
+                // block across several resize events. Let the driver
+                // return it as soon as this image is replaced.
+                allocation_scheme: if image_type == vk::ImageType::TYPE_2D
+                    && requirements.size >= 8 << 20
+                {
+                    AllocationScheme::DedicatedImage(image)
+                } else {
+                    AllocationScheme::GpuAllocatorManaged
+                },
             }) {
                 Ok(allocation) => allocation,
                 Err(error) => {

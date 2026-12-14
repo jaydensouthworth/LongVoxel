@@ -221,6 +221,19 @@ impl Layer {
     }
 
     pub(super) fn resize(&mut self, gpu: &mut Gpu, extent: vk::Extent2D) -> Result<()> {
+        // During growth the new colour target can also serve the old
+        // viewport. Release the old colour before allocating 4x depth.
+        if extent.width >= self.color.width && extent.height >= self.color.height {
+            let color = COLOUR.allocate(gpu, extent)?;
+            gpu.destroy_image(std::mem::replace(&mut self.color, color));
+            let depth = DEPTH.allocate(gpu, extent);
+            if depth.is_err() {
+                self.update(&gpu.device);
+            }
+            gpu.destroy_image(std::mem::replace(&mut self.depth, depth?));
+            self.update(&gpu.device);
+            return Ok(());
+        }
         let (color, depth) = Self::images(gpu, extent)?;
         let old_color = std::mem::replace(&mut self.color, color);
         let old_depth = std::mem::replace(&mut self.depth, depth);

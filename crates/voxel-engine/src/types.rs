@@ -31,9 +31,8 @@ pub struct FrameParams {
     /// xy = beam workgroup dimensions (0 disables the empty-radius query),
     /// z = frame index mod 16, w = trace mode (0 all through 4 sixteenth).
     pub misc2: [f32; 4],
-    /// far tree: x = root index (f32 bit-cast of u32), y = unused (where
-    /// the detailed tree stands in it is `far_at`), z = far/near voxel
-    /// scale, w = enabled
+    /// x = far root index (f32 bit-cast of u32), y = frames with the
+    /// same camera and sample rate, z = far/near voxel scale, w = enabled
     pub misc3: [f32; 4],
     /// xyz = direction to the sun, w = angular radius
     pub sun: [f32; 4],
@@ -127,7 +126,7 @@ pub struct FrameParams {
     /// query flags (bits 0,1 for body shadows and spatial lists) and age of
     /// a diffuse-only change in cache ticks plus one (bits 8..14).
     pub local_lights: [u32; 4],
-    /// Origin and stride of the recovery rays in the geometry buffer.
+    /// Geometry buffer origin and stride (xyz), first recovery ray (w).
     pub hole_rect: [u32; 4],
     /// Bounds in metres of recently changed lights, relative to the
     /// drawing origin. w components are lighting-cache tick counts.

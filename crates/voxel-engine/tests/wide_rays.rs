@@ -3,6 +3,7 @@ use anyhow::Result;
 use glam::DVec3;
 use voxel_engine::{
     atmosphere::Environment,
+    effects::{Effects, Wind},
     gpu::Gpu,
     gpu_world::GpuWorld,
     headless::HeadlessRenderer,
@@ -90,7 +91,7 @@ fn sparse_startup_with_more_holes_than_half_the_image() -> Result<()> {
 fn with_red_ground(
     w: u32,
     h: u32,
-    exercise: impl FnOnce(&Gpu, &mut HeadlessRenderer, FrameSetup) -> Result<()>,
+    exercise: impl FnOnce(&mut Gpu, &mut HeadlessRenderer, FrameSetup) -> Result<()>,
 ) -> Result<()> {
     let mut materials = MaterialRegistry::new();
     materials.set(1, "red", Material::hard([0.9, 0.03, 0.01], 0., 0.));
@@ -102,7 +103,7 @@ fn with_world(
     h: u32,
     source: &dyn VoxelSource,
     materials: &MaterialRegistry,
-    exercise: impl FnOnce(&Gpu, &mut HeadlessRenderer, FrameSetup) -> Result<()>,
+    exercise: impl FnOnce(&mut Gpu, &mut HeadlessRenderer, FrameSetup) -> Result<()>,
 ) -> Result<()> {
     let world = build_world(
         source,
@@ -151,11 +152,83 @@ fn with_world(
             clearance_vox: 0.,
             time_s: 0.,
         };
-        exercise(&gpu, &mut view, frame)
+        exercise(&mut gpu, &mut view, frame)
     })();
     view.destroy(&mut gpu);
     buffers.destroy(&mut gpu);
     result
+}
+
+#[test]
+#[ignore = "requires Vulkan with room for a 3840x1024 frame"]
+fn native_resize_preserves_world_and_bindings_across_dispatch_sizes() -> Result<()> {
+    // Keep the headless wrapper's own readback and overlay images at the
+    // largest size. Each render waits for completion before the next resize.
+    with_red_ground(3840, 1024, |gpu, view, mut frame| {
+        let sets = [0, 1].map(|i| view.inner.frame_set(i));
+        let layout = view.inner.set_layout();
+        let corners = view.inner.corners();
+        view.render(gpu, &frame)?;
+        frame.checkerboard = true;
+        frame.quarter = true;
+        frame.eighth = true;
+        frame.sixteenth = true;
+        frame.temporal_start = true;
+        for (w, h, replaced) in [
+            (513, 289, true),    // Give back the large backing images.
+            (517, 291, true),    // Grow into the next allocation.
+            (518, 291, false),   // Use its spare pixels.
+            (3839, 1023, true),  // 120 x 32 tiles, first split dispatch.
+            (3807, 1023, false), // 119 x 32 tiles, compact dispatch.
+            (3840, 1024, false),
+        ] {
+            let parity = view.inner.next_parity();
+            let before = view.inner.output().raw;
+            assert_eq!(view.inner.resize(gpu, w, h)?, replaced);
+            assert_eq!(view.inner.output().raw != before, replaced);
+            assert_eq!((view.inner.width, view.inner.height), (w, h));
+            assert_eq!(view.inner.next_parity(), parity);
+            assert_eq!(view.inner.corners(), corners);
+            assert_eq!(view.inner.set_layout(), layout);
+            assert_eq!([0, 1].map(|i| view.inner.frame_set(i)), sets);
+            // A changed rectangle must seed every pixel on its first
+            // frame. A stable one must resume sparse sampling.
+            view.render(gpu, &frame)?;
+            assert_eq!(view.inner.last_trace_mode(), Some(0));
+            assert!(!view.inner.resize(gpu, w, h)?);
+            let valid = view.inner.output().raw;
+            for (bad_w, bad_h) in [(0, h), (w, u32::MAX)] {
+                assert!(view.inner.resize(gpu, bad_w, bad_h).is_err());
+                assert_eq!((view.inner.width, view.inner.height), (w, h));
+                assert_eq!(view.inner.output().raw, valid);
+            }
+            view.render(gpu, &frame)?;
+            assert_eq!(view.inner.last_trace_mode(), Some(4));
+            let rgba = view.read_pixels(gpu)?;
+            let depth = view.read_world_depth(gpu)?;
+            assert_eq!(depth.len(), (w * h) as usize);
+            assert_eq!(rgba.len(), depth.len() * 4);
+            for (x, y) in [
+                (0, 0),
+                (w / 2, h / 2),
+                (w - 1, 0),
+                (0, h - 1),
+                (w - 1, h - 1),
+            ] {
+                let i = (y * w + x) as usize;
+                let c = &rgba[i * 4..i * 4 + 3];
+                anyhow::ensure!(
+                    c[0] > 120
+                        && c[0] > c[1].saturating_add(50)
+                        && c[0] > c[2].saturating_add(50)
+                        && (0.9..2.1).contains(&depth[i]),
+                    "{w}x{h} lost terrain at ({x},{y}), color {c:?}, depth {}",
+                    depth[i]
+                );
+            }
+        }
+        Ok(())
+    })
 }
 
 #[test]
@@ -225,6 +298,84 @@ fn moving_viewport_matches_a_dedicated_target_including_the_last_row_and_column(
             "maximum channel error {error} on sample {index}"
         );
     }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Vulkan"]
+fn reflection_and_wind_leave_recovery_rays_intact_in_a_smaller_viewport() -> Result<()> {
+    // Mirror requests grow from both ends of a buffer shared with the
+    // pattern rays. The high end depends on the allocation, not the view.
+    // A full mirror beside wind-driven grass exercises both trace pipelines
+    // while the sparse start needs almost a whole image of recovery rays.
+    struct Shore;
+    impl VoxelSource for Shore {
+        fn classify(&self, o: [i64; 3], size: i64) -> RegionClass {
+            if o[0] >= 128 {
+                RegionClass::Solid(2)
+            } else if o[0] + size <= 128 {
+                RegionClass::Solid(1)
+            } else {
+                RegionClass::Mixed
+            }
+        }
+        fn sample_block(&self, o: [i64; 3], _: i64, m: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+            m.fill(if o[0] < 128 { 1 } else { 2 });
+            u64::MAX
+        }
+    }
+    let mut materials = MaterialRegistry::new();
+    materials.set(1, "pool", Material::clear([0.02, 0.09, 0.4], [5.; 3], 0.8));
+    materials.set(
+        2,
+        "grass",
+        Material::foliage([0.06, 0.75, 0.02], 0., 0.).swaying(),
+    );
+    let render = |cw, ch| -> Result<Vec<f32>> {
+        let mut depths = Vec::new();
+        with_world(cw, ch, &Shore, &materials, |gpu, view, mut frame| {
+            view.set_effects(
+                gpu,
+                Effects {
+                    wind: Some(Wind {
+                        direction: [1., 0.],
+                        strength: 0.75,
+                        gust_m: 2.,
+                        speed_m_s: 1.,
+                        reach_m: 6.,
+                    }),
+                    ..Effects::default()
+                },
+            )?;
+            view.inner.fit_viewport(259, 147);
+            frame.debug = 0.;
+            frame.checkerboard = true;
+            frame.quarter = true;
+            frame.eighth = true;
+            frame.sixteenth = true;
+            for i in 0..10 {
+                frame.time_s = 0.02 * i as f64;
+                frame.camera.pos.x += 0.006;
+                view.render(gpu, &frame)?;
+                let depth = view.read_world_depth(gpu)?;
+                anyhow::ensure!(
+                    depth.iter().all(|d| (0.9..1.6).contains(d)),
+                    "lost a surface at frame {i} with allocation {cw}x{ch}"
+                );
+                depths.extend(depth);
+            }
+            Ok(())
+        })?;
+        Ok(depths)
+    };
+    let dedicated = render(259, 147)?;
+    let cropped = render(777, 441)?;
+    let changed = dedicated
+        .iter()
+        .zip(&cropped)
+        .filter(|(a, b)| a != b)
+        .count();
+    anyhow::ensure!(changed == 0, "{changed} depth differences");
     Ok(())
 }
 

@@ -1,12 +1,11 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "body_depth.glsl"
 
 // Read-only editor layer. Preview geometry never gets into simulation,
 // radiance history, the terrain acceleration structure or object picking.
-layout(binding = 5, r32f) uniform readonly image2D tOut;
-layout(binding = 17, r32f) uniform readonly image2D tNear;
 layout(set = 1, binding = 6) uniform sampler2D bodyDepths;
 layout(set = 2, binding = 0, std430) readonly buffer Stamp {
     uint data[];
@@ -48,10 +47,7 @@ void main() {
 
     ivec2 dims = ivec2(pc.params.zw);
     ivec2 ip = clamp(ivec2(at * dims), ivec2(0), dims - 1);
-    float held = imageLoad(tNear, ip).r;
-    bool rest = (floatBitsToUint(held) & NEAR_AGE_MASK) < NEAR_HOLD_REST / 2u
-        && pc.pos.xyz == pc.prevPos.xyz && pc.forward.xyz == pc.prevForward.xyz && pc.up == pc.prevUp;
-    float scene = (rest ? nearDepth(held) : imageLoad(tOut, ip).r) * VOXEL_M;
+    float scene = sceneDepth(ip) * VOXEL_M;
     if (obj.bodies != 0u) {
         float z = texelFetch(bodyDepths, ivec2(gl_FragCoord.xy), 0).r;
         if (z > 0.0) scene = min(scene, bodyForward(z) / max(0.0001, dot(world, pc.forward.xyz)));

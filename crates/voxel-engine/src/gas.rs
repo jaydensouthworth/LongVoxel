@@ -301,50 +301,9 @@ impl GasRenderer {
             )
         };
         let staging = [stage(gpu)?, stage(gpu)?];
-        let size = (frame.0.div_ceil(LAYER_DIV).max(1), frame.1.div_ceil(LAYER_DIV).max(1));
-        // (written by a pass, read by draws - and cleared once, below)
-        let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
-        let half = vk::Format::R16G16B16A16_SFLOAT;
+        let size = Self::layer_size(frame);
         let lumps = gpu.create_volume_rgba8("gas-lumps", [LUMPS as u32; 3], &lumps())?;
-        let layer = [
-            gpu.create_storage_image("gas-light", size.0, size.1, half, usage)?,
-            gpu.create_storage_image("gas-front", size.0, size.1, half, usage)?,
-            // (where the gas lies is kept as sums over it, of depths and
-            // of their squares: sixteen bits lose what the one is less
-            // the other)
-            gpu.create_storage_image("gas-depth", size.0, size.1, vk::Format::R32G32B32A32_SFLOAT, usage)?,
-        ];
-        // (they are read by whatever is drawn over a frame, gas in it or
-        // not: in the layout they are kept in from the first)
-        let raws = [layer[0].raw, layer[1].raw, layer[2].raw];
-        gpu.one_shot(|d, cb| unsafe {
-            let barriers = raws.map(|raw| {
-                vk::ImageMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
-                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .old_layout(vk::ImageLayout::UNDEFINED)
-                    .new_layout(vk::ImageLayout::GENERAL)
-                    .image(raw)
-                    .subresource_range(crate::renderer::COLOR_SUBRANGE)
-            });
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
-            for raw in raws {
-                d.cmd_clear_color_image(
-                    cb,
-                    raw,
-                    vk::ImageLayout::GENERAL,
-                    &vk::ClearColorValue { float32: [0.0; 4] },
-                    &[crate::renderer::COLOR_SUBRANGE],
-                );
-            }
-            let ready = vk::MemoryBarrier2::default()
-                .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
-                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER)
-                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
-            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&ready)));
-        })?;
+        let layer = Self::create_layers(gpu, size)?;
         unsafe {
             let d = &gpu.device;
             let sampler = |filter| {
@@ -398,29 +357,12 @@ impl GasRenderer {
             let set =
                 d.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(pool).set_layouts(&[set_layout]))?
                     [0];
-            let read = layer.each_ref().map(|i| {
-                [vk::DescriptorImageInfo::default().sampler(smooth).image_view(i.view).image_layout(vk::ImageLayout::GENERAL)]
-            });
-            let write = layer
-                .each_ref()
-                .map(|i| [vk::DescriptorImageInfo::default().image_view(i.view).image_layout(vk::ImageLayout::GENERAL)]);
+            Self::bind_layers(gpu, &layer, smooth, set);
             let depth = [vk::DescriptorImageInfo::default()
                 .sampler(nearest)
                 .image_view(body_depth)
                 .image_layout(vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL)];
             let mut writes: Vec<vk::WriteDescriptorSet> = Vec::new();
-            for b in 0..3 {
-                writes.push(
-                    vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b as u32).descriptor_type(sampled).image_info(&read[b]),
-                );
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(set)
-                        .dst_binding(3 + b as u32)
-                        .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                        .image_info(&write[b]),
-                );
-            }
             writes.push(vk::WriteDescriptorSet::default().dst_set(set).dst_binding(6).descriptor_type(sampled).image_info(&depth));
             let field = [vk::DescriptorImageInfo::default()
                 .sampler(around)
@@ -472,6 +414,106 @@ impl GasRenderer {
                 over,
             })
         }
+    }
+
+    fn layer_size(frame: (u32, u32)) -> (u32, u32) {
+        (frame.0.div_ceil(LAYER_DIV).max(1), frame.1.div_ceil(LAYER_DIV).max(1))
+    }
+
+    fn create_layers(gpu: &mut Gpu, size: (u32, u32)) -> Result<[Image; 3]> {
+        let usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST;
+        let half = vk::Format::R16G16B16A16_SFLOAT;
+        let mut images = Vec::with_capacity(3);
+        // The depth moments need full precision to recover the variance.
+        for (name, format) in [
+            ("gas-light", half),
+            ("gas-front", half),
+            ("gas-depth", vk::Format::R32G32B32A32_SFLOAT),
+        ] {
+            match gpu.create_storage_image(name, size.0, size.1, format, usage) {
+                Ok(image) => images.push(image),
+                Err(error) => {
+                    for image in images { gpu.destroy_image(image); }
+                    return Err(error);
+                }
+            }
+        }
+        let layer: [Image; 3] = images.try_into().unwrap_or_else(|_| unreachable!());
+        // (they are read by whatever is drawn over a frame, gas in it or
+        // not: in the layout they are kept in from the first)
+        let raws = [layer[0].raw, layer[1].raw, layer[2].raw];
+        if let Err(error) = gpu.one_shot(|d, cb| unsafe {
+            let barriers = raws.map(|raw| {
+                vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(raw)
+                    .subresource_range(crate::renderer::COLOR_SUBRANGE)
+            });
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().image_memory_barriers(&barriers));
+            for raw in raws {
+                d.cmd_clear_color_image(
+                    cb,
+                    raw,
+                    vk::ImageLayout::GENERAL,
+                    &vk::ClearColorValue { float32: [0.0; 4] },
+                    &[crate::renderer::COLOR_SUBRANGE],
+                );
+            }
+            let ready = vk::MemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::CLEAR)
+                .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER | vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE);
+            d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(std::slice::from_ref(&ready)));
+        }) {
+            for image in layer { gpu.destroy_image(image); }
+            return Err(error);
+        }
+        Ok(layer)
+    }
+
+    fn bind_layers(gpu: &Gpu, layer: &[Image; 3], smooth: vk::Sampler, set: vk::DescriptorSet) {
+        let read = layer.each_ref().map(|i| {
+            [vk::DescriptorImageInfo::default().sampler(smooth).image_view(i.view).image_layout(vk::ImageLayout::GENERAL)]
+        });
+        let write = layer
+            .each_ref()
+            .map(|i| [vk::DescriptorImageInfo::default().image_view(i.view).image_layout(vk::ImageLayout::GENERAL)]);
+        let sampled = vk::DescriptorType::COMBINED_IMAGE_SAMPLER;
+        let mut writes = Vec::with_capacity(6);
+        for b in 0..3 {
+            writes.push(
+                vk::WriteDescriptorSet::default().dst_set(set).dst_binding(b as u32).descriptor_type(sampled).image_info(&read[b]),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(3 + b as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&write[b]),
+            );
+        }
+        unsafe { gpu.device.update_descriptor_sets(&writes, &[]); }
+    }
+
+    /// Resize the screen-space scattering buffers while the GPU is idle.
+    /// Keep uploads, the world-space fog volume, simulation time and descriptor
+    /// set identity intact, including the set shared with particle drawing.
+    pub fn resize_frame(&mut self, gpu: &mut Gpu, frame: (u32, u32)) -> Result<()> {
+        let size = Self::layer_size(frame);
+        if size != self.size {
+            let layer = Self::create_layers(gpu, size)?;
+            Self::bind_layers(gpu, &layer, self.smooth, self.set);
+            self.size = size;
+            for image in std::mem::replace(&mut self.layer, layer) {
+                gpu.destroy_image(image);
+            }
+        }
+        Ok(())
     }
 
     /// Update the depth sampled behind the gas after a swapchain resize, with the device idle.

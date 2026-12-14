@@ -182,18 +182,17 @@ void main() {
     rayIndex = gl_GlobalInvocationID.x;
     if (SPLIT_RAYS) rayIndex += gl_WorkGroupID.y * gl_NumWorkGroups.x * 64u;
 #ifdef SWAY_PASS
-    // (this pass's rays are in the list's second copy: those of the tiles
-    // that are its to trace, and the rays traced out of turn that are)
-    if (rayBase == 0u && (tilePass[rayIndex >> 10] & 1u) == 0u) return;
-    RayEntry entry = rays[swayBase() + rayBase + rayIndex];
+    if (rayBase == 0u && tilePass[rayIndex >> 10] == 0u) return;
+    RayEntry entry = rays[rayBase + rayIndex];
+    if (entry.pix < SWAY_RAY || entry.pix == 0xFFFFFFFFu) return;
 #else
     if (pp.list == 2u) {
         if (rayIndex < HOLES_WITH) rayBase = holeBase();
         else rayIndex -= HOLES_WITH;
     }
     RayEntry entry = rays[rayBase + rayIndex];
+    if (entry.pix >= SWAY_RAY) return;
 #endif
-    if (entry.pix == 0xFFFFFFFFu) return;
     uvec2 pix = rayPixel(entry.pix);
     uvec2 res = uvec2(pc.params.zw);
     // share of the image traced per frame
@@ -646,7 +645,7 @@ void main() {
             }
         }
         float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
-        if (v.y >= LC_RELIGHT) want = 300.;
+        if (lcRefreshDue(v.y, slot)) want = 300.;
         // (One hit in 1024 takes its texel as wanting a sample however
         // many it has: a texel is lit once and kept, and what has since
         // changed between it and the sun - a tree felled, a pit dug -
@@ -661,7 +660,7 @@ void main() {
             lightWord = v.x;
             settled = GBUF_LIGHT_INLINE;
         }
-        if (float(cnt) < want) {
+        if (float(cnt) < want && (want == 300. || lcEditDue(v.y, slot, litAt, s, tree != 0u))) {
             // aim for a few samples per texel per frame however many
             // pixels it covers
             float cover = max((s / litF) * (s / litF) * traceShare, 1.0);

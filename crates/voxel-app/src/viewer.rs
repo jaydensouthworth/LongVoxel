@@ -58,10 +58,17 @@ pub struct ViewerConfig {
     /// come down).
     pub prefabs: Option<std::sync::Arc<voxel_engine::world::PrefabTable>>,
     pub generation_angle: f64,
+    /// Reference height for generation_angle. Keep this independent
+    /// of swapchain changes, including during asynchronous scene builds.
+    pub generation_height: u32,
     pub follow: bool,
     pub exact_stream: bool,
+    /// Initial window request. After surface negotiation these are the
+    /// full, undocked trace dimensions used for scene changes as well.
     pub width: u32,
     pub height: u32,
+    /// Largest display accounted for by the device memory budget.
+    pub frame_reserve: [u32; 2],
     pub lod_bias: f32,
     pub debug: f32,
     pub beam: bool,
@@ -129,6 +136,31 @@ struct SurfaceImages {
     /// minimum.) If not, each frame is presented as soon as it is
     /// submitted.
     two_held: bool,
+}
+
+impl ViewerConfig {
+    fn trace_for_world(&self, gpu: &mut Gpu, world: &GpuWorld) -> Result<TraceRenderer> {
+        // A tiled window can jump straight to fullscreen. Reserve the
+        // monitor extent in one allocation while opening the scene, before
+        // the old and new targets would have to coexist. Only the active
+        // rectangle is traced. Rotating a display need not reserve a square.
+        let active = [self.width, self.height];
+        let [w, h] = self.frame_reserve;
+        let room = || gpu.memory_available().is_some_and(|free| {
+            crate::world_budget::Budget::new(free, w, h)
+                .with_actors(self.client.as_ref().and_then(|c| c.actors.as_ref()))
+                .fits_frame() && TraceRenderer::frame_storage(gpu, w, h).is_ok()
+        });
+        let [w, h] = if w >= self.width && h >= self.height && active != [w, h] && room() {
+            self.display.frame_size([w, h])
+        } else {
+            active
+        };
+        let mut renderer = TraceRenderer::for_world(gpu, w, h, world)?;
+        renderer.fit_viewport(self.width, self.height);
+        log::info!("trace image capacity {w}x{h}");
+        Ok(renderer)
+    }
 }
 
 impl Drop for SurfaceImages {
@@ -293,6 +325,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         bench_present: None,
         bench_skip: None,
         needs_recreate: false,
+        grow_at: None,
         unapplied: Vec::new(),
         shift_turn: 0,
         pending_present: None,
@@ -337,7 +370,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         tour_on,
         tour_shown: None,
     };
-    let result = event_loop.run_app(&mut app);
+    let result = crate::world_budget::run_viewer(event_loop, &mut app);
     result?;
     if app.error.is_none() {
         if let Some(client) = &mut app.cfg.client { client.game.finish()?; }
@@ -444,6 +477,9 @@ struct App {
     bench_present: Option<Instant>,
     bench_skip: Option<usize>,
     needs_recreate: bool,
+    /// Bound the wait for a compositor's related size and scale events.
+    /// Resizes within the current trace capacity proceed immediately.
+    grow_at: Option<Instant>,
     /// The streamer's packets taken for a frame that was then not drawn
     /// (its swapchain image could not be had): the next frame's to
     /// apply, ahead of its own. Dropped, their bytes were never in the
@@ -709,7 +745,10 @@ impl App {
                 }
             }
             log::info!("swapchain {}x{} {:?} {:?} x{}", extent.width, extent.height, format.format, present_mode, surface.images.len());
-            if let Some(old) = &mut self.swap {
+            // The compositor has the last word on the physical extent, including
+            // the very first configure and any change in fractional scaling.
+            let [w, h] = self.cfg.display.frame_size([extent.width, extent.height]);
+            let opening = if let Some(old) = &mut self.swap {
                 if old.surface.format != format.format {
                     if let Some(detail) = old.detail.take() { detail.destroy(gpu); }
                     if let Some(grid) = old.grid.take() { grid.destroy(gpu); }
@@ -718,13 +757,40 @@ impl App {
                     old.gas.set_surface_format(gpu, format.format)?;
                     old.particles.set_surface_format(gpu, format.format)?;
                 }
-                if old.surface.extent != extent {
+                // The old swapchain has been retired. Release its images
+                // before allocating new tracing and multisampled attachments.
+                let resized = old.surface.extent != extent;
+                old.surface = surface;
+                if resized {
                     old.bodies.resize_depth(gpu, extent)?;
                     old.gas.set_body_depth(gpu, old.bodies.depth_view());
                 }
-                old.surface = surface;
+                None
+            } else {
+                Some(surface)
+            };
+            if self.renderer.is_none() {
+                (self.cfg.width, self.cfg.height) = (w, h);
+                self.create_renderer().context("create renderer")?;
+            } else if (self.cfg.width, self.cfg.height) != (w, h) {
+                let renderer = self.renderer.as_mut().unwrap();
+                let capacity = renderer.output();
+                if w <= capacity.width && h <= capacity.height {
+                    renderer.fit_viewport(w, h);
+                } else {
+                    renderer.resize(gpu, w, h)
+                        .with_context(|| format!("resize trace images to {w}x{h}"))?;
+                }
+                (self.cfg.width, self.cfg.height) = (w, h);
+            }
+            let gpu = self.gpu.as_mut().unwrap();
+            log::info!("world {w}x{h} per frame, {} display",
+                if [w, h] == [extent.width, extent.height] { "native" } else { "scaled" });
+            if let Some(old) = &mut self.swap {
+                old.gas.resize_frame(gpu, (w, h))?;
                 return Ok(true);
             }
+            let surface = opening.context("initial swapchain")?;
             let renderer = self.renderer.as_ref().context("renderer before swapchain")?;
             let layers = documents::Layers::new(
                 gpu, renderer, format.format, extent, self.cfg.prefabs.as_deref(), self.live.as_ref(),
@@ -743,9 +809,7 @@ impl App {
 
     fn create_renderer(&mut self) -> Result<()> {
         let gpu = self.gpu.as_mut().unwrap();
-        self.renderer = Some(TraceRenderer::for_world(
-            gpu, self.cfg.width, self.cfg.height, self.world.as_ref().unwrap(),
-        )?);
+        self.renderer = Some(self.cfg.trace_for_world(gpu, self.world.as_ref().unwrap())?);
         let renderer = self.renderer.as_mut().unwrap();
         renderer.bind_world(
             gpu,
@@ -775,8 +839,8 @@ impl App {
         for frame in &mut self.frames {
             frame.timings = None;
         }
-        // The internal render resolution is independent of the window.
-        // Keep its temporal history, lighting and streamed world coordinates.
+        // A size change cuts screen history. A swapchain-only change at
+        // identical dimensions leaves the entire renderer intact.
         let ready = self.create_swapchain()?;
         self.needs_recreate = !ready;
         Ok(ready)
@@ -1322,6 +1386,13 @@ impl App {
         // (`Live::frame`: the simulation goes by the clock, on its own
         // thread).
         let live = self.live.as_mut().unwrap();
+        // Geometry follows the pixel footprint of the undocked scene.
+        // Moving an editor splitter doesn't change the world budget.
+        let mut angle = self.cfg.generation_angle;
+        if self.cfg.height != self.cfg.generation_height {
+            angle *= f64::from(self.cfg.generation_height) / f64::from(self.cfg.height);
+        }
+        live.fit_detail(angle, now);
         let boxes = self.scene.take_placement_boxes();
         if !boxes.is_empty() {
             self.editor.invalidate_handles();
@@ -1536,10 +1607,8 @@ impl App {
                     g.submitted(mode as usize);
                 }
             }
-            // The frame keeps its shape. A window of another shape (a
-            // compositor that tiles gives a window what room it has: a
-            // tall column, say) shows it as large as it fits, in the
-            // middle, with black beside it - not stretched to the window.
+            // A native frame uses the full window. A fixed canvas keeps
+            // its aspect, and docked previews use their own rectangle.
             let shown_at = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
             let swap_img = swap.surface.images[img_idx as usize];
             let mut shown = swap.background(d, cb, renderer, parity, img_idx as usize, shown_at, sharpness);
@@ -2274,7 +2343,6 @@ impl App {
                     &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED), None)?;
             }
         }
-        self.create_renderer().context("create renderer")?;
         self.needs_recreate = !self.create_swapchain().context("create swapchain")?;
         if !self.needs_recreate {
             if self.cfg.edit { self.set_editor(true)?; }
@@ -2350,6 +2418,23 @@ impl App {
                 self.editor.cancel_drag();
                 if self.swap.is_some() {
                     self.needs_recreate = true;
+                    // A fractional scale change can configure the old
+                    // logical size at the new scale, then send the new
+                    // width and height separately. A transient surface
+                    // can even exceed both monitor sizes. Only wait for
+                    // configurations needing new targets. Never restart
+                    // the timer during a continuous drag.
+                    if let (Some(window), Some(trace)) = (&self.window, &self.renderer) {
+                        let size = window.inner_size();
+                        let [w, h] = self.cfg.display.frame_size([size.width, size.height]);
+                        let cap = trace.output();
+                        if w > cap.width || h > cap.height {
+                            self.grow_at.get_or_insert_with(||
+                                Instant::now() + std::time::Duration::from_millis(28));
+                        } else {
+                            self.grow_at = None;
+                        }
+                    }
                 }
             }
             WindowEvent::ModifiersChanged(mods) => self.modifiers = mods.state(),
@@ -2729,6 +2814,10 @@ impl App {
             }
             WindowEvent::RedrawRequested => {
                 if self.swap.is_some() || self.needs_recreate {
+                    if self.grow_at.is_some_and(|at| Instant::now() < at) {
+                        return;
+                    }
+                    self.grow_at = None;
                     if let Err(e) = self.draw() {
                         self.error = Some(e.context("drawing window"));
                         el.exit();
@@ -2945,17 +3034,29 @@ impl ApplicationHandler for App {
                 if g.len() > 100 {
                     let m = g.len() as f64;
                     let mean = |f: fn(&PassTimes) -> f64| g.iter().map(f).sum::<f64>() / m;
-                    let mut totals: Vec<f64> = g.iter().map(|t| t.total()).collect();
-                    totals.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                    let mut ranked: Vec<_> = g.iter().collect();
+                    ranked.sort_unstable_by(|a, b| a.total().total_cmp(&b.total()));
                     log::info!(
                         "BENCH gpu ms: before the passes {:.2} | pyramid {:.2} beam {:.2} schedule {:.2} trace {:.2} light {:.2} shade {:.2} resolve {:.2} effects {:.2} | total avg {:.2}, p99 {:.2}, max {:.2} | then its copy to the screen's image {:.2}",
                         mean(|t| t.setup),
                         mean(|t| t.pyramid), mean(|t| t.beam), mean(|t| t.schedule), mean(|t| t.trace), mean(|t| t.light),
                         mean(|t| t.shade), mean(|t| t.resolve), mean(|t| t.effects),
-                        totals.iter().sum::<f64>() / m,
-                        totals[(m * 0.99) as usize],
-                        totals[totals.len() - 1],
+                        mean(|t| t.total()),
+                        ranked[(m * 0.99) as usize].total(),
+                        ranked[ranked.len() - 1].total(),
                         mean(|t| t.copy),
+                    );
+                    // Average *the same* slow frames for every pass. The
+                    // sum of independent per-pass percentiles is misleading.
+                    let tail = &ranked[g.len() - g.len().div_ceil(100)..];
+                    let slow = |f: fn(&PassTimes) -> f64| {
+                        tail.iter().map(|t| f(t)).sum::<f64>() / tail.len() as f64
+                    };
+                    log::info!(
+                        "BENCH GPU slowest 1% ms | trace {:.2} light {:.2} shade {:.2} resolve {:.2} | bodies {:.2} gas {:.2} other effects {:.2} | passes {:.2}",
+                        slow(|t| t.trace), slow(|t| t.light), slow(|t| t.shade), slow(|t| t.resolve),
+                        slow(|t| t.effects_parts[1]), slow(|t| t.effects_parts[0] + t.effects_parts[2]),
+                        slow(|t| t.effects - t.effects_parts.iter().sum::<f64>()), slow(|t| t.total()),
                     );
                 }
             }
@@ -2977,6 +3078,8 @@ impl ApplicationHandler for App {
                 } else {
                     el.set_control_flow(ControlFlow::Wait);
                 }
+            } else if let Some(at) = self.grow_at.filter(|&at| Instant::now() < at) {
+                el.set_control_flow(ControlFlow::WaitUntil(at));
             } else {
                 el.set_control_flow(ControlFlow::Poll);
                 w.request_redraw();

@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "atmo.glsl"
 #include "svo.glsl"
 #include "body_depth.glsl"
@@ -9,14 +10,13 @@
 #define MESH_RECEIVER
 #include "mesh_sun.glsl"
 
-layout(binding = 5, r32f) uniform readonly image2D tOut;
 layout(binding = 0, rgba16f) uniform readonly image2D frameColor;
 layout(location = 0) out vec4 outColor;
 
 void main() {
     vec2 at = (gl_FragCoord.xy - pp.origin) / pp.target;
     ivec2 pixel = ivec2(at * pc.params.zw);
-    float d = imageLoad(tOut, pixel).r;
+    float d = sceneDepth(pixel);
     if (d > 1e29) discard;
     vec3 rd = cameraRay((at * 2.0 - 1.0) * vec2(1, -1));
     vec3 relative = rd * (d * VOXEL_M);

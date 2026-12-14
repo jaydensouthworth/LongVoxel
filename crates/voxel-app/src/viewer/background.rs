@@ -1,6 +1,6 @@
 //! Display the resolved frame without writing another frame of history.
-//! At native size an optional detail pass replaces the blit. Scaled
-//! views keep their aspect-correct layout and bilinear sampling.
+//! The same display pass handles a native or scaled viewport. At zero
+//! sharpness the transfer path remains available for a plain blit.
 use super::*;
 
 type Target = (vk::ImageLayout, vk::PipelineStageFlags2, vk::AccessFlags2);
@@ -16,10 +16,7 @@ impl SwapCtx {
         sharpness: f32,
     ) -> Target {
         let swap_img = self.surface.images[idx];
-        let native = shown_at.extent == self.surface.extent
-            && shown_at.extent.width == renderer.width
-            && shown_at.extent.height == renderer.height;
-        if let Some(pass) = self.detail.as_ref().filter(|_| native && sharpness > 0.) {
+        if let Some(pass) = self.detail.as_ref().filter(|_| sharpness > 0.) {
             let target = (
                 vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL,
                 vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT,
@@ -39,12 +36,14 @@ impl SwapCtx {
                     &vk::DependencyInfo::default().image_memory_barriers(&barriers),
                 );
             }
-            pass.record(
+            pass.record_scaled(
                 d,
                 cb,
                 renderer.frame_set(parity),
                 self.surface.views[idx],
+                vk::Rect2D { offset: vk::Offset2D::default(), extent: self.surface.extent },
                 shown_at,
+                vk::Extent2D { width: renderer.width, height: renderer.height },
                 sharpness,
             );
             return target;

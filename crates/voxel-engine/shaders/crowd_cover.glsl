@@ -7,7 +7,7 @@ vec3 unpackSky(uint bits) {
 }
 vec3 skyAt(float height, uint instance) {
     if (!hasPaint()) return vec3(0.,1.,0.);
-    uint bits = sunlight[sunlight.length()/2 + instance];
+    uint bits = sunlight[units.length() + instance];
     vec3 q = mix(unpackSky(bits),unpackSky(bits>>16u),clamp(0.5+height*0.71,0.,1.));
     return (q-vec3(15.,0.,15.))*vec3(1./48.,1./16.,1./48.);
 }

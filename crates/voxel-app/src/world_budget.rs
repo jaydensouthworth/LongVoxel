@@ -3,6 +3,17 @@ use anyhow::{ensure, Result};
 use voxel_engine::{place::VoxelBox, renderer::EMISSION_CACHE_BYTES, world::World};
 use voxel_scene::{Built, OpenOptions, Scene};
 
+mod display;
+pub(crate) use display::{run_viewer, DisplayPlan};
+
+const TRANSIENT: u64 = 320 << 20;
+const GROWTH: f64 = 1.2;
+const LEAF_BYTES: u64 = 20;
+
+fn tile_pixels(width: u32, height: u32) -> u64 {
+    (u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))).saturating_mul(1024)
+}
+
 #[derive(Clone, Copy)]
 pub struct Budget {
     free: u64,
@@ -21,18 +32,18 @@ impl Budget {
         // Light cache (256 MiB), requests and claims (26 MiB), sheet atlas (32 MiB),
         // queues, cloud baking (10 MiB) and body/particle buffers are
         // present even at low resolution.
-        // The 144 bytes per tile-rounded pixel include 86 image bytes, 32 ray
-        // bytes, 12 mirror bytes, the depth pyramid, body depth and presentation.
+        // Allow 176 bytes per tile-rounded pixel, including 86 image bytes,
+        // 16 shared ray/mirror bytes, the depth pyramid, body depth,
+        // presentation buffers, alignment and room to extend a live frame.
         // 1440p on the 8 GiB Vulkan device needed ~1.45 GB beyond
         // geometry before the first local light. Allow for swap images,
         // the UI, streaming uploads and transient allocator blocks here.
         // These are already resident during a scene replacement.
-        let pixels =
-            (u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32))).saturating_mul(1024);
+        let pixels = tile_pixels(width, height);
         Self {
             free,
             pixels,
-            renderer: (Self::replacement(free).renderer + ((384 + 12 + 320) << 20))
+            renderer: (Self::replacement(free).renderer + ((384 + 12) << 20) + TRANSIENT)
                 .saturating_add(pixels.saturating_mul(176)),
         }
     }
@@ -50,6 +61,12 @@ impl Budget {
 
     fn available(self) -> u64 {
         self.free.saturating_sub(self.renderer)
+    }
+
+    /// The world and first swapchain are already resident. Don't deny
+    /// a small window just because another monitor is too large to reserve.
+    pub(crate) fn fits_frame(self) -> bool {
+        self.renderer.saturating_sub(TRANSIENT) <= self.free
     }
 
     fn check(self, shape: [u64; 2]) -> Result<()> {
@@ -73,6 +90,34 @@ fn resident(world: &World) -> [u64; 2] {
 
 fn bytes([nodes, materials]: [u64; 2]) -> u64 {
     nodes * 16 + (nodes * 2).next_multiple_of(4) + materials
+}
+
+/// Budget for a finer streaming cut using the same surface-area estimate
+/// as a quick-start build. Keep the original cache key, resident tree,
+/// and generation angle until the viewer knows its size.
+pub(crate) fn room_at_height(
+    world: &World,
+    room: [f64; 2],
+    built: u32,
+    target: u32,
+) -> [f64; 2] {
+    projected(resident(world), room, built, target)
+}
+
+fn projected(initial: [u64; 2], room: [f64; 2], built: u32, target: u32) -> [f64; 2] {
+    if target <= built {
+        return room;
+    }
+    let scale = (f64::from(target) / f64::from(built.max(1))).powf(1.85);
+    // Preserve the terrain's provision for dense leaves in unexplored
+    // regions. Where the build already covers the estimated nodes, its
+    // actual material density helps avoid starving the node pool. At most
+    // spend the extra growth margin: growth() still requests at least the
+    // full scaled material estimate, even for a sparse initial sample.
+    let unseen = (room[0] - initial[0] as f64).max(0.);
+    let materials = initial[1] as f64 + unseen * LEAF_BYTES as f64;
+    let scaled = (materials.min(room[1]) * scale).max(room[1]);
+    [room[0] * scale, scaled.max(room[1] * scale / GROWTH)]
 }
 
 /// Use both native and far procedural roots at the original reach. Changing
@@ -166,7 +211,16 @@ pub fn capacities(
     adaptive: bool,
     max_storage_range: u32,
 ) -> Result<[u32; 2]> {
-    let initial = resident(world);
+    fit(resident(world), room, budget, adaptive, max_storage_range)
+}
+
+fn fit(
+    initial: [u64; 2],
+    room: [f64; 2],
+    budget: Option<Budget>,
+    adaptive: bool,
+    max_storage_range: u32,
+) -> Result<[u32; 2]> {
     const LIMIT: u64 = u32::MAX as u64 - 63;
     ensure!(
         initial[0] <= LIMIT && initial[1] <= LIMIT,
@@ -179,9 +233,21 @@ pub fn capacities(
     );
     let mut caps = growth(initial, room, range);
     if let Some(budget) = budget {
-        if !adaptive && bytes(initial) > budget.available() {
-            log::warn!("requested geometry is {:.2} GB; the driver reports {:.2} GB free with {:.2} GB reserved for rendering; attempting the full initial allocation without extra streaming capacity", gb(bytes(initial)), gb(budget.free), gb(budget.renderer));
-            return Ok(initial.map(|n| n as u32));
+        if !adaptive {
+            // An explicit full start may already consume the entire
+            // geometry budget. Borrow at most two blocks of the renderer
+            // allowance so one mixed replacement can land before retiring
+            // its old payload, including alignment. Respect the physical
+            // heap and individual storage limits even in this case.
+            let progress = [caps[0].min(initial[0] + 128), caps[1].min(initial[1] + 8192)];
+            if bytes(progress) > budget.available() && bytes(progress) <= budget.free {
+                log::warn!("requested geometry is {:.2} GB; the driver reports {:.2} GB free with {:.2} GB reserved for rendering; attempting the full initial allocation with minimal streaming capacity", gb(bytes(initial)), gb(budget.free), gb(budget.renderer));
+                return Ok(progress.map(|n| n as u32));
+            }
+            if bytes(initial) > budget.available() {
+                log::warn!("requested geometry alone needs {:.2} GB; only {:.2} GB free", gb(bytes(initial)), gb(budget.free));
+                return Ok(initial.map(|n| n as u32));
+            }
         }
         budget.check(initial)?;
         let request = bytes(caps);
@@ -206,10 +272,10 @@ pub fn capacities(
 }
 
 fn growth(initial: [u64; 2], room: [f64; 2], range: u64) -> [u64; 2] {
-    let nodes = ((room[0] * 1.2) as u64)
+    let nodes = ((room[0] * GROWTH) as u64)
         .saturating_add(2 << 20)
         .clamp(initial[0], range / 16);
-    let usual = ((room[1] * 1.2) as u64).saturating_add(32 << 20);
+    let usual = ((room[1] * GROWTH) as u64).saturating_add(32 << 20);
     // A high build anchor contains mostly inner nodes. Descending into
     // a forest adds dense leaves (about 18 material bytes per new node
     // on Switchback), even when the resident average is below ten.
@@ -218,7 +284,7 @@ fn growth(initial: [u64; 2], room: [f64; 2], range: u64) -> [u64; 2] {
     let full_nodes = (room[0] as u64).max(initial[0]);
     let leaves = (room[1] as u64)
         .max(initial[1])
-        .saturating_add(nodes.saturating_sub(full_nodes) * 20)
+        .saturating_add(nodes.saturating_sub(full_nodes) * LEAF_BYTES)
         .saturating_add(8 << 20);
     let materials = usual
         .max(leaves)
@@ -286,6 +352,14 @@ mod tests {
                 .map(u64::from),
             initial
         );
+        for available in [bytes(initial) - 1, bytes(initial), bytes(initial) + 1] {
+            let reserved = 192 << 20;
+            let tight = Budget { free: reserved + available, renderer: reserved, pixels: 0 };
+            assert_eq!(
+                capacities(&world, room, Some(tight), false, u32::MAX).unwrap().map(u64::from),
+                [initial[0] + 128, initial[1] + 8192]
+            );
+        }
         assert_eq!(
             capacities(&world, room, Some(budget(u64::MAX)), true, u32::MAX).unwrap(),
             wanted

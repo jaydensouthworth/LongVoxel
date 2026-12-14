@@ -8,7 +8,7 @@
 //!  6 colour history         7 depth history     8 G-buffer (rgba32ui)
 //!  9 material table        10 lighting cache   11 shaded colour of each
 //! 12 frame uniforms        13 lighting requests    pattern ray (rgba16f)
-//! 14 shaded colour of the rays traced out of turn (rgba16f)
+//! 14 out-of-turn samples and the fixed-view sample sum (rgba16f)
 //! 15 min-depth pyramid of the previous frame   16 scheduled ray list
 //! 17 sticky near depth out   18 sticky near depth history
 //! 24 when each pixel was last traced, and what it mirrors (r16f)
@@ -19,6 +19,7 @@
 mod cloud;
 mod pipelines;
 mod refine;
+mod resize;
 use crate::atmosphere::{sky_terms, Environment};
 use crate::corner;
 use crate::gpu::{Buffer, Gpu, Image};
@@ -71,79 +72,8 @@ const HOLE_CAP: u32 = 1 << 18;
 /// (HOLES_WITH in frame.glsl).
 const HOLES_WITH: u32 = 16384;
 
-/// Maximum traced grid, including full-rate frames during a camera cut.
-/// Each tile holds 1024 rays. Keep in sync with the constants in frame.glsl.
-#[derive(Clone, Copy, Debug)]
-struct RayLayout {
-    tiles: u32,
-    /// Capacity of each tile metadata array, also specialization ID 8.
-    /// Reuse the same pipelines across viewport resizes within a class.
-    tile_stride: u32,
-    bytes: u64,
-    split: bool,
-    storage: recovery::Storage,
-}
-
 mod recovery;
 
-impl RayLayout {
-    fn new(width: u32, height: u32, max_dimension: u32, max_storage: u32) -> Result<Self> {
-        // Each coordinate in a MirrorRay has 14 bits. Bounds here also
-        // keep every product below u32::MAX in shader address arithmetic.
-        let limit = max_dimension.min(1 << 14);
-        anyhow::ensure!((1..=limit).contains(&width) && (1..=limit).contains(&height),
-            "render size {width}x{height} exceeds the supported range of 1..={limit} per axis");
-        let tiles = width.div_ceil(32) * height.div_ceil(32);
-        let entries = tiles * 1024 + HOLE_CAP;
-        let bytes = u64::from(entries) * 16 * 2;
-        anyhow::ensure!(bytes <= u64::from(max_storage),
-            "ray list for {width}x{height} needs {bytes} bytes, storage buffer limit is {max_storage}");
-        let storage = recovery::Storage::new(width, height);
-        anyhow::ensure!(storage.width <= max_dimension && storage.height <= max_dimension,
-            "geometry buffer for {width}x{height} exceeds image dimension limit {max_dimension}");
-        // The shader selects split dispatches using this stride. Keep the
-        // boundary exact. Only the three u32 tile tables have spare space.
-        // The much larger ray queue and the offset of holes stay exact.
-        const SINGLE: u32 = (65535 - HOLE_CAP / 64) / 16;
-        let split = entries / 64 > 65535;
-        let tile_stride = if split { tiles.next_power_of_two() } else { SINGLE };
-        Ok(Self {tiles, tile_stride, bytes, split, storage})
-    }
-}
-
-#[test]
-fn ray_layout_covers_full_rate_4k_and_odd_ultrawide_frames() {
-    let layout = |w,h| RayLayout::new(w, h, 16384, u32::MAX).unwrap();
-    assert!(!layout(2560,1440).split);
-    let regular = layout(2560,1440).tile_stride;
-    assert_eq!(layout(513,289).tile_stride, regular);
-    assert_eq!(layout(1920,1080).tile_stride, regular);
-    assert_eq!(layout(3840,2160).tile_stride, layout(3839,2159).tile_stride);
-    assert_eq!(layout(3840,2160).tile_stride, 8192);
-    assert_eq!(layout(3841,2161).tile_stride, 16384);
-    assert!(!layout(3232,1216).split);
-    assert!(layout(3840,1024).split);
-    assert_eq!(regular, 3839);
-    let wide = layout(4225,1025);
-    assert_eq!(wide.tiles, 133 * 33);
-    assert!(wide.split);
-    assert_eq!(layout(3840,2160).tiles, 120 * 68);
-    assert_eq!(layout(7680,4320).tiles, 240 * 135);
-    for (width,height) in [(1,1),(2560,1440),(3840,2160),(5120,1440),(7680,4320),(16384,4096)] {
-        let rays = layout(width,height);
-        assert!(rays.tiles <= rays.tile_stride);
-        assert_eq!(rays.split, rays.tile_stride * 16 + HOLE_CAP / 64 > 65535);
-        assert_eq!(rays.bytes, (u64::from(rays.tiles)*1024 + u64::from(HOLE_CAP))*32);
-        assert!(RayLayout::new(width,height,16384, rays.bytes as u32 - 1).is_err());
-        assert!(RayLayout::new(width,height,16384, rays.bytes as u32).is_ok());
-        let groups = (width * height + HOLE_CAP).div_ceil(64);
-        assert!(groups.div_ceil(if rays.split { 64 } else { 1 }) <= 65535);
-        assert!(rays.split || rays.tiles*16 + HOLES_WITH/64 <= 65535);
-    }
-    assert!(RayLayout::new(0,10,16384,u32::MAX).is_err());
-    assert!(RayLayout::new(4097,1,4096,u32::MAX).is_err());
-    assert!(RayLayout::new(1,16385,32768,u32::MAX).is_err());
-}
 /// The same with one pixel of every 2x2 traced per frame (a 32-frame
 /// cycle; NEAR_HOLD is 40 there).
 const REST_WARMUP_QUARTER: u32 = 34;
@@ -153,6 +83,7 @@ const DRY_WARMUP: u32 = 20;
 const REST_WARMUP_EIGHTH: u32 = 66;
 /// ... and with one pixel of one 2x2 in four (a 128-frame cycle).
 const REST_WARMUP_SIXTEENTH: u32 = 130;
+const EDIT_FRAMES: u32 = 96;
 
 pub const COLOR_SUBRANGE: vk::ImageSubresourceRange = vk::ImageSubresourceRange {
     aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -404,31 +335,9 @@ pub struct TraceRenderer {
     pub width: u32,
     pub height: u32,
     projection_aspect: f32,
-    rays: RayLayout,
+    targets: resize::Targets,
     /// Workgroups needed for the optional per-frame empty-radius query.
     pub beam_grid: (u32, u32),
-    color: [Image; 2],
-    t_img: [Image; 2],
-    t_near: [Image; 2],
-    /// Colours of the pattern's rays, laid out as the G-buffer is.
-    ray_color: Image,
-    /// Depths of the pattern's rays, laid out the same way.
-    ray_t: Image,
-    /// Colours of the rays traced out of turn, at their pixels.
-    shaded: Image,
-    /// Per pixel: the frame it was last traced in, and its mirror code.
-    stamp: Image,
-    gbuf: Image,
-    /// What a pixel of water mirrors, as the ray sent up off its surface
-    /// found it (mirror.comp): the G-buffer's like, for the image.
-    gbuf_mirror: Image,
-    /// How far the ray up off each pixel's water has been walked without
-    /// meeting anything, where its walk ran out of turns before it was
-    /// done (metres from the surface; 0: it is done). See mirror.glsl.
-    mirror_far: Image,
-    /// The rays that met a mirroring surface, listed each frame for the
-    /// pass that sends a ray up off it for each (mirror.glsl).
-    mirror_buf: Buffer,
     sheet_top: Image,
     sheet_map: Image,
     sheets: crate::types::SheetParams,
@@ -462,12 +371,9 @@ pub struct TraceRenderer {
     // Each in-flight slot accumulates its own writes until it can be reused.
     local_pending: [crate::local_light::LightWrites; 2],
     req_buf: Buffer,
-    pyr_buf: Buffer,
-    ray_buf: Buffer,
     holes: [Buffer; 2],
     hole_args: Buffer,
     tile_lists: Buffer,
-    t_hold: Image,
     dset_layout: vk::DescriptorSetLayout,
     dpool: vk::DescriptorPool,
     history_sampler: vk::Sampler,
@@ -534,6 +440,9 @@ pub struct TraceRenderer {
     /// from the water)
     mirror_hints: bool,
     rest_frames: u32,
+    /// Consecutive frames on exactly the same rays at the same trace
+    /// rate. Streaming restarts depth refinement, not the sample pattern.
+    fixed_frames: u32,
     /// Frames since the camera was last inside transparent matter.
     dry_frames: u32,
     /// Frames recorded with the eye reported under water, and frames
@@ -612,55 +521,11 @@ impl TraceRenderer {
     }
 
     pub(crate) fn with_material_pairs(gpu: &mut Gpu, width: u32, height: u32, material_pairs: bool) -> Result<Self> {
-        let rays = RayLayout::new(width, height, gpu.props.limits.max_image_dimension2_d,
-            gpu.props.limits.max_storage_buffer_range)?;
+        let targets = resize::Targets::new(gpu, width, height)?;
+        let tile_stride = targets.tile_stride();
         log::debug!("terrain pipelines: two-material leaves {material_pairs}");
         unsafe {
-            // (sampled: the resolve pass reads its history through a filter)
-            let color_usage = vk::ImageUsageFlags::STORAGE
-                | vk::ImageUsageFlags::SAMPLED
-                | vk::ImageUsageFlags::TRANSFER_SRC
-                | vk::ImageUsageFlags::TRANSFER_DST;
-            let hdr = vk::Format::R16G16B16A16_SFLOAT;
-            let color = [
-                gpu.create_storage_image("color-a", width, height, hdr, color_usage)?,
-                gpu.create_storage_image("color-b", width, height, hdr, color_usage)?,
-            ];
             let t_usage = vk::ImageUsageFlags::STORAGE | vk::ImageUsageFlags::TRANSFER_DST;
-            let resolved_depth = t_usage | vk::ImageUsageFlags::TRANSFER_SRC;
-            let t_img = [
-                gpu.create_storage_image("t-a", width, height, vk::Format::R32_SFLOAT, resolved_depth)?,
-                gpu.create_storage_image("t-b", width, height, vk::Format::R32_SFLOAT, resolved_depth)?,
-            ];
-            let t_near = [
-                gpu.create_storage_image("near-a", width, height, vk::Format::R32_SFLOAT, t_usage)?,
-                gpu.create_storage_image("near-b", width, height, vk::Format::R32_SFLOAT, t_usage)?,
-            ];
-            let shaded = gpu.create_storage_image("shaded", width, height, hdr, t_usage)?;
-            let ray_color = gpu.create_storage_image("ray-colour", width, height, hdr, t_usage)?;
-            let ray_t =
-                gpu.create_storage_image("ray-depth", width, height, vk::Format::R32_SFLOAT, t_usage)?;
-            let stamp =
-                gpu.create_storage_image("stamp", width, height, vk::Format::R16_SFLOAT, t_usage)?;
-            // held near depths carried into this frame (depth bits | age)
-            let t_hold =
-                gpu.create_storage_image("near-hold", width, height, vk::Format::R32_UINT, t_usage)?;
-            let gbuf = gpu.create_storage_image(
-                "gbuffer",
-                rays.storage.width,
-                rays.storage.height,
-                vk::Format::R32G32B32A32_UINT,
-                t_usage,
-            )?;
-            let gbuf_mirror = gpu.create_storage_image(
-                "gbuffer-mirror",
-                width,
-                height,
-                vk::Format::R32G32_UINT,
-                t_usage,
-            )?;
-            let mirror_far =
-                gpu.create_storage_image("mirror-search", width, height, vk::Format::R32_SFLOAT, t_usage)?;
             // (liquid lying in sheets: its surface and its depth over each
             // cell of the tiles shown - sheet.rs)
             let sheet_top = gpu.create_storage_image(
@@ -705,38 +570,6 @@ impl TraceRenderer {
                 "light-requests",
                 REQ_HEADER + REQ_BITS + REQ_CAPACITY as u64 * REQ_STRIDE,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
-                MemoryLocation::GpuOnly,
-            )?;
-            // (12 bytes for every ray a frame can trace - a pixel each, and
-            // the holes - after a head of 32: the dispatches of the pass
-            // over the two lists they are kept in)
-            let mirror_buf = gpu.create_buffer(
-                "mirror-rays",
-                32 + (width as u64 * height as u64 + HOLE_CAP as u64) * 12,
-                storage | vk::BufferUsageFlags::TRANSFER_DST | vk::BufferUsageFlags::INDIRECT_BUFFER,
-                MemoryLocation::GpuOnly,
-            )?;
-
-            let pyr_texels: u64 = (1..=PYR_LEVELS)
-                .map(|l| {
-                    let b = 1u32 << l;
-                    (width.div_ceil(b) as u64) * (height.div_ceil(b) as u64)
-                })
-                .sum();
-            let pyr_buf = gpu.create_buffer(
-                "depth-pyramid",
-                pyr_texels * 2 * 4,
-                storage,
-                MemoryLocation::GpuOnly,
-            )?;
-
-            // one 16-byte entry per traced pixel, in 1024-ray tiles, then
-            // the rays of pixels traced out of turn (holes)
-            let ray_buf = gpu.create_buffer(
-                "ray-list",
-                // (twice over: the second copy is the sway pass's)
-                rays.bytes,
-                storage,
                 MemoryLocation::GpuOnly,
             )?;
             // hole queues (one filled by this frame's resolve, the other
@@ -795,7 +628,7 @@ impl TraceRenderer {
             // pass and most recent encounter with swaying content.
             let tile_lists = gpu.create_buffer(
                 "trace-tiles",
-                16 + 3 * u64::from(rays.tile_stride) * 4,
+                16 + 2 * u64::from(tile_stride) * 4,
                 storage | vk::BufferUsageFlags::TRANSFER_DST,
                 MemoryLocation::GpuOnly,
             )?;
@@ -917,7 +750,7 @@ impl TraceRenderer {
             )?;
             let dsets = [sets[0], sets[1]];
 
-            // per parity: 0/5 = this frame's colour/depth, 6/7 = the other
+            targets.bind(gpu, dsets, history_sampler);
             for (s, set) in dsets.iter().enumerate() {
                 let img = |view: vk::ImageView| {
                     [vk::DescriptorImageInfo::default()
@@ -925,22 +758,8 @@ impl TraceRenderer {
                         .image_layout(vk::ImageLayout::GENERAL)]
                 };
                 let images = [
-                    (0u32, img(color[s].view)),
-                    (5, img(t_img[s].view)),
-                    (6, img(color[1 - s].view)),
-                    (7, img(t_img[1 - s].view)),
-                    (8, img(gbuf.view)),
-                    (34, img(gbuf_mirror.view)),
-                    (36, img(mirror_far.view)),
-                    (37, img(sheet_top.view)),
+                    (37u32, img(sheet_top.view)),
                     (38, img(sheet_map.view)),
-                    (11, img(ray_color.view)),
-                    (27, img(ray_t.view)),
-                    (14, img(shaded.view)),
-                    (24, img(stamp.view)),
-                    (17, img(t_near[s].view)),
-                    (18, img(t_near[1 - s].view)),
-                    (22, img(t_hold.view)),
                 ];
                 let buf = |b: &Buffer| {
                     [vk::DescriptorBufferInfo::default()
@@ -954,15 +773,12 @@ impl TraceRenderer {
                     (41, buf(&cloud_work)),
                     (39, [vk::DescriptorBufferInfo::default().buffer(local_buffer.raw).offset(s as u64 * UBO_SLOT).range(UBO_SLOT)]),
                     (13, buf(&req_buf)),
-                    (15, buf(&pyr_buf)),
-                    (16, buf(&ray_buf)),
                     (19, buf(&holes[1 - s])),
                     (20, buf(&holes[s])),
                     (21, buf(&hole_args)),
                     (32, buf(&tile_lists)),
                     (23, buf(&stats_buf)),
                     (33, buf(&seen_buf)),
-                    (35, buf(&mirror_buf)),
                 ];
                 let ubo = [vk::DescriptorBufferInfo::default()
                     .buffer(frame_ubo.raw)
@@ -993,17 +809,6 @@ impl TraceRenderer {
                         .dst_binding(12)
                         .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                         .buffer_info(&ubo),
-                );
-                let history = [vk::DescriptorImageInfo::default()
-                    .sampler(history_sampler)
-                    .image_view(color[1 - s].view)
-                    .image_layout(vk::ImageLayout::GENERAL)];
-                writes.push(
-                    vk::WriteDescriptorSet::default()
-                        .dst_set(*set)
-                        .dst_binding(28)
-                        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                        .image_info(&history),
                 );
                 let clouds = [vk::DescriptorImageInfo::default()
                     .sampler(volume_sampler)
@@ -1045,7 +850,7 @@ impl TraceRenderer {
                 None,
             )?;
 
-            let pipelines = pipelines::Pipelines::new(gpu, pipeline_layout, material_pairs, rays.tile_stride)?;
+            let pipelines = pipelines::Pipelines::new(gpu, pipeline_layout, material_pairs, tile_stride)?;
 
             let mut query_pools = [vk::QueryPool::null(); 2];
             for qp in &mut query_pools {
@@ -1060,19 +865,8 @@ impl TraceRenderer {
             Ok(Self {
                 width,
                 height,
-                rays,
+                targets,
                 beam_grid,
-                color,
-                t_img,
-                t_near,
-                ray_color,
-                ray_t,
-                shaded,
-                stamp,
-                gbuf,
-                gbuf_mirror,
-                mirror_far,
-                mirror_buf,
                 sheet_top,
                 sheet_map,
                 sheets: Default::default(),
@@ -1098,12 +892,9 @@ impl TraceRenderer {
                 local_uploaded: [None; 2],
                 local_pending: Default::default(),
                 req_buf,
-                pyr_buf,
-                ray_buf,
                 holes,
                 hole_args,
                 tile_lists,
-                t_hold,
                 dset_layout,
                 dpool,
                 history_sampler,
@@ -1139,6 +930,7 @@ impl TraceRenderer {
                 prev_mode: (u32::MAX, 0),
                 mirror_hints: std::env::var_os("LV_NO_MIRROR_HINT").is_none(),
                 rest_frames: 0,
+                fixed_frames: 0,
                 dry_frames: DRY_WARMUP,
                 wet_frames: 0,
                 unstarted_frames: 0,
@@ -1470,11 +1262,11 @@ impl TraceRenderer {
     }
 
     pub(crate) fn world_depth(&self) -> &Image {
-        &self.t_img[self.last_parity]
+        self.targets.depth(self.last_parity)
     }
 
     pub fn output(&self) -> &Image {
-        &self.color[self.last_parity]
+        self.targets.color(self.last_parity)
     }
 
     /// Tell the renderer that the world it traces has just been edited
@@ -1486,12 +1278,13 @@ impl TraceRenderer {
     }
 
     /// Fit tracing and resolve to the visible pixels without replacing
-    /// allocations or pipelines. The construction size is an upper bound.
+    /// allocations or pipelines. The current backing size is an upper bound.
+    /// Use [`resize`](Self::resize) when the window itself changes size.
     /// A cut seeds the whole new rectangle, even on equal-aspect resizes.
     /// Calling every frame at a stable size retains temporal history.
     pub fn fit_viewport(&mut self, width: u32, height: u32) {
-        let w = width.clamp(1, self.color[0].width);
-        let h = height.clamp(1, self.color[0].height);
+        let w = width.clamp(1, self.output().width);
+        let h = height.clamp(1, self.output().height);
         if self.width != w || self.height != h {
             self.width = w;
             self.height = h;
@@ -1535,7 +1328,6 @@ impl TraceRenderer {
     /// (`Streamer::rebuild`): wherever the detailed tree's window stands.
     pub fn note_changed_box(&mut self, lo: [i64; 3], hi: [i64; 3]) {
         self.blockers.record(self.frame_index, lo, hi, &self.local_tree, self.indirect_materials != 0);
-        const FRAMES: u32 = 96;
         let hi = hi.map(|v| v + 1);
         let meets = |b: &([i64; 3], [i64; 3], u32)| (0..3).all(|a| b.0[a] <= hi[a] + 16 && b.1[a] + 16 >= lo[a]);
         // (with one it touches, or - four being all there is room for -
@@ -1544,9 +1336,9 @@ impl TraceRenderer {
         match at {
             Some(i) => {
                 let b = &mut self.hot[i];
-                *b = ([0, 1, 2].map(|a| b.0[a].min(lo[a])), [0, 1, 2].map(|a| b.1[a].max(hi[a])), FRAMES);
+                *b = ([0, 1, 2].map(|a| b.0[a].min(lo[a])), [0, 1, 2].map(|a| b.1[a].max(hi[a])), EDIT_FRAMES);
             }
-            None => self.hot.push((lo, hi, FRAMES)),
+            None => self.hot.push((lo, hi, EDIT_FRAMES)),
         }
     }
 
@@ -1851,7 +1643,9 @@ impl TraceRenderer {
             ],
             misc: [
                 // A new view has no screen history on its first frame.
-                if self.frame_index == 0 || self.last.is_none() { 0.0 } else { ((self.frame_index - 1) % 0xFFFF + 1) as f32 },
+                // Zero signals a cut. Wrap on a multiple of every sampling
+                // cycle so all pixels still visit all eight offsets.
+                if self.frame_index == 0 || self.last.is_none() { 0.0 } else { ((self.frame_index - 1) % 0x1000000 + 1) as f32 },
                 self.world.root_size_vox,
                 setup.lod_bias,
                 setup.debug,
@@ -1862,9 +1656,13 @@ impl TraceRenderer {
                 (self.frame_index & 15) as f32,
                 self.trace_mode(setup) as f32,
             ],
-            misc3: self.world.far,
+            misc3: {
+                let mut far = self.world.far;
+                far[1] = self.fixed_frames as f32;
+                far
+            },
             local_lights: [self.local_tree.len() as u32, self.local_generation, self.indirect_materials, 0],
-            hole_rect: self.rays.storage.rect(self.trace_mode(setup)),
+            hole_rect: self.targets.hole_rect(self.trace_mode(setup)),
             lamp_sectors: self.lamp_motion.sectors(),
             lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
             refined: refine::params(&self.refined, near_vox, setup.camera.pos),
@@ -2017,7 +1815,9 @@ impl TraceRenderer {
             hot_hi: std::array::from_fn(|i| {
                 self.hot.get(i).map_or([0.0; 4], |b| {
                     let c = [0, 1, 2].map(|a| (b.1[a] - near_vox[a]) as f32);
-                    [c[0], c[1], c[2], 0.0]
+                    // Drop pre-edit visibility on each pixel's first visit.
+                    let fresh = EDIT_FRAMES - b.2 < 1 << self.trace_mode(setup);
+                    [c[0], c[1], c[2], if fresh { 1.0 } else { 0.0 }]
                 })
             }),
             gas_n: self.gases.n,
@@ -2095,7 +1895,13 @@ impl TraceRenderer {
         if self.last.is_some_and(|last| last.told == setup.camera.pos && last.eye != eye) {
             self.rest_frames = 0;
         }
-        let moved = self.last.is_some_and(|_| !same_view(&prev_pose, &pose)) || self.world_dirty;
+        let same = same_view(&prev_pose, &pose);
+        let moved = (self.last.is_some() && !same) || self.world_dirty;
+        self.fixed_frames = if self.last.is_some() && same && self.prev_mode.0 == self.trace_mode(setup) {
+            self.fixed_frames.saturating_add(1)
+        } else {
+            0
+        };
         self.dry_frames = if setup.eye_submerged { 0 } else { self.dry_frames.saturating_add(1) };
         let ts = self.temporal_start_active(setup);
         self.wet_frames += setup.eye_submerged as u64;
@@ -2181,67 +1987,21 @@ impl TraceRenderer {
                     bytemuck::cast_slice(&[ray_base, list]),
                 );
             };
-            // frame.glsl packs the two queues immediately after the active
-            // tiles. Only metadata, scratch images and dispatch specialization
-            // retain their allocation sizes.
+            // Keep recovery rays above the shared pattern/mirror storage
+            // even when only part of the backing image is being drawn.
             let tiles = self.width.div_ceil(32) * self.height.div_ceil(32);
-            debug_assert!(tiles <= self.rays.tiles);
-            let hole_base = tiles * 1024;
+            debug_assert!(tiles <= self.targets.tile_stride());
+            let hole_base = fp.hole_rect[3];
+            debug_assert!(hole_base >= tiles * 1024);
 
+            if self.targets.initialize(d, cb) {
+                // The preceding frame's queue belongs to other images.
+                // This frame clears its own queue below.
+                d.cmd_fill_buffer(cb, self.holes[1 - parity].raw, 0, 16, 0);
+            }
             if !self.initialized {
-                // everything lives in GENERAL from here on; history and the
-                // lighting cache start out zeroed
-                let all = [
-                    &self.color[0],
-                    &self.color[1],
-                    &self.t_img[0],
-                    &self.t_img[1],
-                    &self.t_near[0],
-                    &self.t_near[1],
-                    &self.shaded,
-                    &self.ray_color,
-                    &self.ray_t,
-                    &self.stamp,
-                    &self.gbuf,
-                    &self.gbuf_mirror,
-                    &self.mirror_far,
-                    &self.t_hold,
-                ];
-                let barriers: Vec<vk::ImageMemoryBarrier2> = all
-                    .iter()
-                    .map(|img| {
-                        vk::ImageMemoryBarrier2::default()
-                            .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
-                            .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                            .dst_access_mask(
-                                vk::AccessFlags2::SHADER_STORAGE_WRITE
-                                    | vk::AccessFlags2::SHADER_STORAGE_READ
-                                    | vk::AccessFlags2::TRANSFER_WRITE,
-                            )
-                            .old_layout(vk::ImageLayout::UNDEFINED)
-                            .new_layout(vk::ImageLayout::GENERAL)
-                            .image(img.raw)
-                            .subresource_range(COLOR_SUBRANGE)
-                    })
-                    .collect();
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().image_memory_barriers(&barriers),
-                );
-                let zero = vk::ClearColorValue { float32: [0.0; 4] };
-                for img in &all {
-                    d.cmd_clear_color_image(
-                        cb,
-                        img.raw,
-                        vk::ImageLayout::GENERAL,
-                        &zero,
-                        &[COLOR_SUBRANGE],
-                    );
-                }
                 d.cmd_fill_buffer(cb, self.lc_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.req_buf.raw, 0, REQ_HEADER + REQ_BITS, 0);
-                // This frame clears its own hole queue below.
-                d.cmd_fill_buffer(cb, self.holes[1 - parity].raw, 0, 16, 0);
                 d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.hole_args.raw, 0, vk::WHOLE_SIZE, 0);
                 self.initialized = true;
@@ -2250,15 +2010,13 @@ impl TraceRenderer {
             d.cmd_fill_buffer(cb, self.holes[parity].raw, 0, 16, 0);
             // (no tile is either walk's yet - and without last frame's
             // depths to go by, all of them will be the plain walk's)
-            // (and then what is recorded of the plain pass's copy of the
-            // list is forgotten too: it is about to be filled in whole)
             d.cmd_fill_buffer(cb, self.tile_lists.raw, 0, if ts { 16 } else { vk::WHOLE_SIZE }, 0);
             // ... and nothing is held yet
-            let carry_hold = fp.misc[0] > 0.0 && fp.light2[1] < 0.5;
+            let carry_hold = fp.misc[0] > 0.0 && fp.light2[1] < 0.5 && fp.misc3[1] == 0.0;
             if carry_hold {
                 d.cmd_clear_color_image(
                     cb,
-                    self.t_hold.raw,
+                    self.targets.hold().raw,
                     vk::ImageLayout::GENERAL,
                     &vk::ClearColorValue { uint32: [u32::MAX; 4] },
                     &[COLOR_SUBRANGE],
@@ -2267,9 +2025,9 @@ impl TraceRenderer {
             // (the request queue is emptied where it has been served: what
             // the mirrored rays ask for, after that, is next frame's)
             // the lists of mirrored rays: two dispatches of no groups
-            let mirror_rows = if self.rays.split { 64 } else { 1 };
+            let mirror_rows = self.targets.mirror_rows();
             let empty_dispatches = [0u32, mirror_rows, 1, 0, 0, mirror_rows, 1, 0];
-            d.cmd_update_buffer(cb, self.mirror_buf.raw, 0, bytemuck::cast_slice(&empty_dispatches));
+            d.cmd_update_buffer(cb, self.targets.mirror_buffer().raw, 0, bytemuck::cast_slice(&empty_dispatches));
             transfer_to_compute();
 
             d.cmd_bind_descriptor_sets(
@@ -2400,7 +2158,7 @@ impl TraceRenderer {
             // dispatch as its tiles, ahead of them - frame.glsl,
             // HOLES_WITH - and what holes there are past those after.)
             d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, trace_pipeline);
-            if self.rays.split {
+            if resize::split_dispatch(tiles) {
                 // Row boundaries line up with the tiled grid. Holes occupy
                 // their own compact range and can always use one row.
                 list_params(0, 0);
@@ -2451,9 +2209,9 @@ impl TraceRenderer {
                 // what they meet.
                 d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipelines.mirror);
                 list_params(0, 0);
-                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 0);
+                d.cmd_dispatch_indirect(cb, self.targets.mirror_buffer().raw, 0);
                 list_params(0, 1);
-                d.cmd_dispatch_indirect(cb, self.mirror_buf.raw, 16);
+                d.cmd_dispatch_indirect(cb, self.targets.mirror_buffer().raw, 16);
                 compute_to_compute();
             }
             // what the rays met too coarse: this frame's copy, and the
@@ -2691,29 +2449,8 @@ impl TraceRenderer {
             gpu.device
                 .destroy_descriptor_set_layout(self.dset_layout, None);
         }
-        let [c0, c1] = self.color;
-        let [t0, t1] = self.t_img;
-        let [n0, n1] = self.t_near;
-        for img in [
-            c0,
-            c1,
-            t0,
-            t1,
-            n0,
-            n1,
-            self.cloud_volume,
-            self.gas_volume,
-            self.shaded,
-            self.ray_color,
-            self.ray_t,
-            self.stamp,
-            self.gbuf,
-            self.gbuf_mirror,
-            self.mirror_far,
-            self.sheet_top,
-            self.sheet_map,
-            self.t_hold,
-        ] {
+        self.targets.destroy(gpu);
+        for img in [self.cloud_volume, self.gas_volume, self.sheet_top, self.sheet_map] {
             gpu.destroy_image(img);
         }
         for buf in [
@@ -2723,9 +2460,6 @@ impl TraceRenderer {
             self.lc_buf,
             self.local_buffer,
             self.req_buf,
-            self.mirror_buf,
-            self.pyr_buf,
-            self.ray_buf,
             self.hole_args,
             self.tile_lists,
             self.stats_buf,

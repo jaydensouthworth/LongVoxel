@@ -170,6 +170,18 @@ uint lcRefreshBounce(uint y) {
     return (y & 0x81FFFFFFu) | LC_RELIGHT | (sunCurrent ? LC_BOUNCE_ONLY : 0u);
 }
 
+// Blockers::params folds small receivers into 16 m sectors. Wider
+// texels can straddle sectors, so they use the latest change anywhere.
+uint lcBlockerAge(vec3 point, float width, bool farTree) {
+    float scale = farTree ? pc.misc3.z : 1.;
+    if (width * scale > 64.) return uint(pc.nearRoot.w);
+    vec2 p = farTree ? (point.xz - pc.farAt.xz) * scale : point.xz;
+    uvec2 cell = (uvec2(ivec2(floor(p))) + uvec2(pc.corner[0].xz)) >> 8u;
+    uint i = ((cell.y & 31u) << 5) | (cell.x & 31u);
+    uint word = pc.blockerAges[i >> 4u][(i >> 2u) & 3u];
+    return (word >> (8u * (i & 3u))) & 255u;
+}
+
 uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
     uvec2 v = lcValue(slot);
     uint stamp = lcStamp(slot);
@@ -219,15 +231,9 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
         uint since = uint(pc.nearRoot.w);
         uint visited = lcAge(v.y, slot) + 1u;
         if (visited >= since) {
-            float scale = farTree ? pc.misc3.z : 1.;
-            if (width * scale <= 64.) {
-                vec2 p = farTree ? (point.xz - pc.farAt.xz) * scale : point.xz;
-                uvec2 cell = (uvec2(ivec2(floor(p))) + uvec2(pc.corner[0].xz)) >> 8u;
-                uint i = ((cell.y & 31u) << 5) | (cell.x & 31u);
-                uint word = pc.blockerAges[i >> 4u][(i >> 2u) & 3u];
-                since = (word >> (8u * (i & 3u))) & 255u;
-            }
-            if (since != 0u && visited >= since) y = (stamp << 8) | LC_SEEDED;
+            since = lcBlockerAge(point, width, farTree);
+            if (since != 0u && visited >= since)
+                y = (stamp << 8) | LC_SEEDED | (y & LC_LAMP);
         }
     }
     // A different invocation can publish a new fingerprint while this
@@ -239,6 +245,45 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
     }
     v.y = y;
     return v;
+}
+
+// Spread a small change of sun direction over several frames. lcTouch
+// keeps the pending sample count until light.comp actually updates it.
+// Cold surfaces and regular verification keep their normal request rate.
+bool lcRefreshDue(uint state, uint slot) {
+    if (state < LC_RELIGHT) return false;
+    if ((state & (LC_LAMP | LC_BOUNCE_ONLY)) != 0u) return true;
+    // Thirteen is coprime to every checkerboard and jitter cycle. Even
+    // a face visible in only one phase will be eligible once in 13 visits.
+    return pcgHash(slot) % 13u == uint(pc.light.x) % 13u;
+}
+
+// An edit can invalidate many sectors at once, most of which still
+// have a good estimate. Share each slot's turn across all passes, with
+// an odd period so checkerboard and jitter phases all get a chance.
+// Keep new surfaces and lamp updates on their ordinary request path.
+bool lcEditDue(uint state, uint slot, vec3 point, float width, bool farTree) {
+    if (pc.nearRoot.w == 0 || pc.nearRoot.w > 96 ||
+        (state & (LC_SEEDED | LC_LAMP | LC_SUN_COUNT)) != LC_SEEDED) return true;
+    uint h = pcgHash(slot);
+    if (h % 7u == uint(pc.light.x) % 7u) return true;
+    uint since = lcBlockerAge(point, width, farTree);
+    // Restore normal odds to sparse receivers gradually before the
+    // last visible age tick. Do not release a whole sector at once.
+    if (since == 0u || since > 32u + (h >> 26u)) return true;
+    if ((state & 255u) < 3u && pc.hotLo[0].w > .5) {
+        // First samples at the edit, its contacts, and the shadow it
+        // casts have priority over the rest of the marked sector.
+        vec3 at = farTree ? (point - pc.farAt.xyz) * pc.misc3.z : point;
+        if (throughChange(at, pc.sun.xyz, 1.e29)) return true;
+        float pad = 1. / VOXEL_M + width * (farTree ? pc.misc3.z : 1.);
+        for (int i = 0; i < 4; ++i) {
+            if (pc.hotLo[i].w < .5) break;
+            if (all(greaterThanEqual(at, pc.hotLo[i].xyz - pad)) &&
+                all(lessThanEqual(at, pc.hotHi[i].xyz + pad))) return true;
+        }
+    }
+    return false;
 }
 
 // How many samples a coarse texel - a pixel-sized cell of what is far

@@ -17,7 +17,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
     vec4 misc2;       // xy = beam workgroup dimensions (0 = off), z = frame index mod 16, w = trace mode (see traceMode)
-    vec4 misc3;       // far tree: x = root index (bits), y = unused (see farAt), z = far/near scale, w = enabled
+    vec4 misc3;       // x = far root index (bits), y = frames at fixed view and rate, z = far/near scale, w = enabled
     vec4 sun;         // xyz = direction to the sun, w = angular radius (rad)
     vec4 sunColor;    // rgb = sun irradiance at the surface, w = exposure
     vec4 atmo;        // x = relative Rayleigh density at the eye, y = haze scale height (m), z = haze extinction at the eye (1/m), w = experiment knob
@@ -35,7 +35,7 @@ layout(std140, binding = 12) uniform Frame {
     vec4 wind2;       // x = how far from the eye sway is worked out (voxels), y = radians of a gust's wave per voxel along the wind, z = how many wind zones, w = the swell's phase at that corner (radians)
     vec4 windZone[2]; // where the wind blows harder: xy = centre (m from the corner: x, z), z = radius (m), w = how much harder (in multiples, added)
     vec4 hotLo[4];    // boxes of the world just changed: xyz = corner (voxels), w = 1 if in use
-    vec4 hotHi[4];    // ... and the opposite corner
+    vec4 hotHi[4];    // opposite corner, w=1 during the first visit
     vec4 gasN;        // the gases (see weather.glsl): x = how many grids of them (four - cells of a metre, three, nine, twenty-seven - or none), y = how far this frame is from their state of a step ago to their last (0..1)
     vec4 gasLo[8];    // of grid g (the first four; the rest of each of these are unused): xyz = its low corner from the eye (m), w = a cell's edge (m)
     vec4 gasColour[8];// unused (a cell's colour is in the image with it)
@@ -56,7 +56,7 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 chopK;      // ... and to the moving hashes
     vec4 phase;       // x = blade tremble (turns), y,z = swash at the corner (radians), w = ticks since gradual sun change plus one, or zero
     uvec4 localLights; // BVH node count, cache generation, indirect terms, flags (body bit 0, bins bit 1, bounce age >> 8)
-    uvec4 holeRect;    // xy = origin in the G-buffer, z = recovery row stride
+    uvec4 holeRect;    // xy = G-buffer origin, z = stride, w = first recovery ray
     vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
     uvec4 lampSectors[8]; // 32x32 sectors, 8m each
     vec4 backdrop;    // xyz = clear colour, w = star brightness or -1 for atmosphere
@@ -95,7 +95,9 @@ ivec3 worldCell(ivec3 q, uint tree, uint level) {
 
 // Does the ray from `ro` (voxels) along `dir`, as far as `tMost`, pass
 // through a box of the world that has just been changed?
-bool throughChange(vec3 ro, vec3 dir, float tMost) {
+bool throughChange(vec3 ro, vec3 dir, float tMost, out bool fresh) {
+    bool changed = false;
+    fresh = false;
     for (int i = 0; i < 4; i++) {
         if (pc.hotLo[i].w < 0.5) break;
         vec3 inv = 1.0 / (dir + vec3(equal(dir, vec3(0.0))) * 1e-9);
@@ -103,9 +105,18 @@ bool throughChange(vec3 ro, vec3 dir, float tMost) {
         vec3 lo = min(a, b), hi = max(a, b);
         float t0 = max(max(lo.x, lo.y), max(lo.z, 0.0));
         float t1 = min(min(hi.x, hi.y), hi.z);
-        if (t0 <= min(t1, tMost)) return true;
+        if (t0 <= min(t1, tMost)) {
+            changed = true;
+            fresh = pc.hotHi[i].w > .5;
+            if (fresh) break;
+        }
     }
-    return false;
+    return changed;
+}
+
+bool throughChange(vec3 ro, vec3 dir, float tMost) {
+    bool fresh;
+    return throughChange(ro, dir, tMost, fresh);
 }
 
 // Projecting a current ray into history must use the old lens for
@@ -307,18 +318,20 @@ float mirrorDepth(float alpha) {
 // Pixels history could not supply are queued and traced the next frame,
 // whatever the pattern says. Their rays live after the tile list.
 const uint HOLE_CAP = 1u << 18;
-// Capacity of each tile metadata array (RayLayout::tile_stride). Small
-// viewports share a pipeline up to the single-dispatch limit. The ray
-// list and the first hole still use the actual full-rate tile count.
+// Capacity of each tile metadata array (renderer/resize.rs). A device
+// shares one stride across viewport sizes.
 layout(constant_id = 8) const uint FRAME_TILES = 3839u;
-const uint TILE_HELD = FRAME_TILES;
-const uint TILE_MET = FRAME_TILES * 2u;
+const uint TILE_MET = FRAME_TILES;
 // Every Vulkan device supports at least 65535 workgroups per axis.
 // A large image can require more than that even for the mirror list.
 const bool SPLIT_RAYS = FRAME_TILES * 16u + HOLE_CAP / 64u > 65535u;
 
+// A pixel coordinate uses at most 14 bits per axis. The top bit routes
+// both pattern and recovery rays through the appropriate trace pass.
+// The all-ones sentinel still marks padding, including partial tiles.
+const uint SWAY_RAY = 1u << 31;
 uvec2 rayPixel(uint packed) {
-    return uvec2(packed & 0xFFFFu, packed >> 16);
+    return uvec2(packed & 0xFFFFu, (packed & ~SWAY_RAY) >> 16);
 }
 
 // The first of them are walked in the same dispatch as the pattern's
@@ -332,13 +345,7 @@ uvec2 rayPixel(uint packed) {
 // keep a walk of their own.
 const uint HOLES_WITH = 16384u;
 uint holeBase() {
-    uvec2 res = uvec2(pc.params.zw);
-    return ((res.x + 31u) / 32u) * ((res.y + 31u) / 32u) * 1024u;
-}
-// The ray list is kept twice over: the second copy, from here, is the
-// sway pass's (see raystart.glsl), laid out as the first.
-uint swayBase() {
-    return holeBase() + HOLE_CAP;
+    return pc.holeRect.w;
 }
 
 // Is this pixel traced this frame by the pattern?
@@ -460,7 +467,7 @@ const uint NEAR_AGE_MASK = 63u;
 // rays around it start early: a few misses are enough.
 const uint NEAR_HOLD_REST = 16u;
 const uint NEAR_HOLD_MOVING = 6u;
-#define NEAR_HOLD (pc.light2.y > 0.5 ? NEAR_HOLD_REST : NEAR_HOLD_MOVING)
+#define NEAR_HOLD (pc.light2.y > 0.5 || pc.misc3.y > 0. ? NEAR_HOLD_REST : NEAR_HOLD_MOVING)
 // The age of what is not held at all (a guess, or nothing).
 const uint NEAR_EXPIRED = NEAR_AGE_MASK;
 

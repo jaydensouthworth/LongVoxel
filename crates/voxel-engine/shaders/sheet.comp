@@ -278,7 +278,6 @@ void main() {
     if (pp.list != 0u) {
         uint i = gl_WorkGroupID.x * (gl_WorkGroupSize.x * gl_WorkGroupSize.y) + gl_LocalInvocationIndex;
         uint e = rays[pp.rayBase + i].pix;
-        if (e == 0xFFFFFFFFu) e = rays[swayBase() + pp.rayBase + i].pix;
         if (e == 0xFFFFFFFFu) return;
         pix = rayPixel(e);
         gAt = gbufHole(i);
@@ -758,14 +757,14 @@ void main() {
                 }
             }
             float want = lcCoarseWant();
-            if (v.y >= LC_RELIGHT) want = 300.;
+            if (lcRefreshDue(v.y, slot)) want = 300.;
             if (((pix.x * 7u + pix.y * 13u + uint(pc.misc.x)) & 1023u) == 0u) want = 300.0;
             if (float(cnt) >= want) {
                 if (lcInline(slot)) {
                     light = v.x;
                     settled = GBUF_LIGHT_INLINE;
                 }
-            } else {
+            } else if ((want == 300. || lcEditDue(v.y, slot, litAt, s, false))) {
                 float cover = max((s / litF) * (s / litF) * exp2(-float(traceMode())), 1.0);
                 uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x5EE7u);
                 bool blank = cnt == 0u && !seeded;

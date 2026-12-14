@@ -1,12 +1,11 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "body_depth.glsl"
 
 // Resolved terrain (ray length in voxels) and reverse-Z character depth.
 // Neither the world history nor the body's depth receives the guides.
-layout(binding = 5, r32f) uniform readonly image2D tOut;
-layout(binding = 17, r32f) uniform readonly image2D tNear;
 layout(set = 1, binding = 6) uniform sampler2D bodyDepths;
 layout(push_constant) uniform Pass {
     vec2 size;
@@ -51,10 +50,8 @@ void main() {
     // can meet the same floor several metres sooner at grazing angles.
     // Compare normal distances within one jitter footprint. As in the
     // gas compositor, prefer the pixel's own recent rays at rest.
-    float held = imageLoad(tNear, ip).r;
-    bool rest = (floatBitsToUint(held) & NEAR_AGE_MASK) < NEAR_HOLD_REST / 2u && pc.pos.xyz == pc.prevPos.xyz
-        && pc.forward.xyz == pc.prevForward.xyz && pc.up == pc.prevUp;
-    float scene = (rest ? nearDepth(held) : imageLoad(tOut, ip).r) * VOXEL_M;
+    bool rest;
+    float scene = sceneDepth(ip, rest) * VOXEL_M;
     float bias = 0.0005 + scene * pixelAngle * (rest ? 1.15 : 3.25);
     if ((t - scene) * abs(d) > bias) discard;
     if (pp.bodies != 0u) {

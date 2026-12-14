@@ -1,6 +1,7 @@
 #version 460
 #extension GL_GOOGLE_include_directive : enable
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "atmo.glsl"
 #include "body_depth.glsl"
 #include "body_display.glsl"
@@ -8,7 +9,6 @@
 #ifdef NEAR_RECEIVE
 #include "crowd_near.glsl"
 #endif
-layout(binding=5, r32f) uniform readonly image2D tOut;
 layout(binding=0, rgba16f) uniform readonly image2D frameColor;
 layout(location=0) in vec3 relative;
 layout(location=1) in vec2 uv;
@@ -42,7 +42,7 @@ void main() {
 #endif
     vec2 at = (gl_FragCoord.xy - cp.origin)/cp.target;
     ivec2 pixel = ivec2(at * pc.params.zw);
-    float terrainM = imageLoad(tOut,pixel).r * VOXEL_M;
+    float terrainM = sceneDepth(pixel) * VOXEL_M;
     // A receiver under overlapping projections has exactly one depth.
     // Reconstruct its ray identically for every caster. Interpolating
     // the world position along each quad made ties flicker at the ULP.

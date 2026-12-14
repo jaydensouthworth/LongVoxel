@@ -8,6 +8,7 @@
 #extension GL_EXT_ray_query : require
 #endif
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "atmo.glsl"
 #include "svo.glsl"
 #include "body_common.glsl"
@@ -26,7 +27,6 @@
 // Every fragment it rejects is farther behind that same terrain.
 layout(early_fragment_tests) in;
 #endif
-layout(binding = 5, r32f) uniform readonly image2D tOut;
 layout(constant_id = 2) const bool meshPointLights = true;
 layout(location = 0) in vec3 relative;
 layout(location = 1) in vec3 colour;
@@ -38,7 +38,7 @@ void main() {
     vec3 n = normalize(cross(dFdx(relative), dFdy(relative)));
     vec2 at = (gl_FragCoord.xy - pp.origin) / pp.target;
     float distanceM = length(relative);
-    if (distanceM > imageLoad(tOut, ivec2(at * pc.params.zw)).r * VOXEL_M) discard;
+    if (distanceM > sceneDepth(ivec2(at * pc.params.zw)) * VOXEL_M) discard;
     if (dot(n, relative) > 0.0) n = -n;
     float direct = max(0.0, dot(n, pc.sun.xyz)) * visibility.x;
     if (direct > 0.0) {

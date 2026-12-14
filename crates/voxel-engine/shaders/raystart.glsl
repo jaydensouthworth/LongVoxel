@@ -8,7 +8,7 @@ layout(std430, binding = 3) readonly buffer Beam { float emptyRadius; };
 layout(std430, binding = 15) readonly buffer DepthPyr { float pyr[]; };
 
 struct RayEntry {
-    uint pix;     // x | y << 16, or 0xFFFFFFFF for an empty slot
+    uint pix;     // x | y << 16 | optional SWAY_RAY, or 0xFFFFFFFF for padding
     float tStart; // near-voxel units
     float tGap0;  // known-empty stretch to skip: from here ...
     float tGap1;  // ... to here (tGap0 >= 1e30: none)
@@ -22,17 +22,9 @@ layout(std430, binding = 16) writeonly buffer RayList { RayEntry rays[]; };
 // them out: `tilePass` says for each tile which pass traces it (0: the
 // plain walk; 1: the sway walk), `tileCount` how many each has.
 //
-// The plain pass is told nothing of this. A ray that is the sway pass's
-// is written into the second copy of the list (swayBase()), and the
-// plain pass finds an empty entry where it would have been - as it
-// always has at the list's ragged edges. (Asking, in the plain pass,
-// whose each tile is - one read and one test a ray, before its walk -
-// cost that pass 5%: 1.63 ms against 1.55.)
-// (tilePass also says, by its second bit, that the plain pass's copy
-// still holds rays for a tile that is now the sway pass's: the scheduler
-// empties them. Once: after that they stay empty until the tile is the
-// plain pass's again. Emptying them every frame cost the scheduler as
-// much again as writing the rays.)
+// Testing SWAY_RAY in the plain walk also rejects padding, without a
+// second tile lookup. The less frequent sway walk skips plain tiles
+// before fetching their rays. Recovery rays can belong to either walk.
 layout(std430, binding = 32) buffer Tiles {
     uint tileCount[4];
     uint tilePass[];

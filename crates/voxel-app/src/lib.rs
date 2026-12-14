@@ -50,6 +50,7 @@ struct Args {
     walk_step_m: f64,
     width: u32,
     height: u32,
+    fixed_resolution: bool,
     out: std::path::PathBuf,
     depth_out: Option<std::path::PathBuf>,
     frames: u32,
@@ -258,6 +259,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
         walk_step_m: voxel_sim::character::Character::DEFAULT_STEP_M,
         width: 2560,
         height: 1440,
+        fixed_resolution: false,
         out: "out.png".into(),
         depth_out: None,
         frames: 48,
@@ -360,6 +362,7 @@ fn parse_args(mut it: impl Iterator<Item = String>) -> Args {
             "--walk-step-m" => a.walk_step_m = val().parse().expect("--walk-step-m requires a height in metres"),
             "--width" => a.width = val().parse().unwrap(),
             "--height" => a.height = val().parse().unwrap(),
+            "--fixed-resolution" => a.fixed_resolution = true,
             "--out" => a.out = val().into(),
             "--depth-out" => a.depth_out = Some(val().into()),
             "--audio-out" => a.audio_out = Some(val().into()),
@@ -3276,6 +3279,7 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
             if std::env::args_os().len() == 1 { args.view = true; }
         }
     }
+    anyhow::ensure!(args.width > 0 && args.height > 0, "--width and --height must be positive");
     anyhow::ensure!(args.walk_step_m.is_finite() && args.walk_step_m >= 0., "--walk-step-m must be a finite, nonnegative height in metres");
     if args.sheet_bench {
         return sheet_bench();
@@ -3587,17 +3591,19 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
         || std::env::var_os("LV_REGION").is_some()
         || (args.sheet_truth.is_some() && std::env::var_os("LV_TOPS_CHECK").is_some());
     let start_gpu = || -> Result<_> {
-        let event_loop = args.view.then(winit::event_loop::EventLoop::new).transpose()?;
-        Ok((event_loop, Gpu::new(args.view)?))
+        let mut event_loop = args.view.then(winit::event_loop::EventLoop::new).transpose()?;
+        let plan = world_budget::DisplayPlan::new(
+            event_loop.as_mut().filter(|_| !args.fixed_resolution), [args.width, args.height],
+        )?;
+        Ok((event_loop, Gpu::new(args.view)?, plan))
     };
     let adapt = may_quick && cached_start && args.view && args.bench_secs <= 0.0 && !cpu_only;
     let early_gpu = adapt.then(start_gpu).transpose()?;
-    let budget = |gpu: &Gpu| gpu.memory_available().map(|free| {
-        world_budget::Budget::new(free, args.width, args.height)
-            .with_actors(client.as_ref().and_then(|c| c.actors.as_ref()))
+    let budget = |gpu: &Gpu, plan: world_budget::DisplayPlan| gpu.memory_available().map(|free| {
+        plan.budget(free).with_actors(client.as_ref().and_then(|c| c.actors.as_ref()))
     });
-    let (built, placements) = if let Some((_, gpu)) = &early_gpu {
-        world_budget::streamed(&scene, &open, || budget(gpu))?
+    let (built, placements) = if let Some((_, gpu, plan)) = &early_gpu {
+        world_budget::streamed(&scene, &open, || budget(gpu, *plan))?
     } else if cached_start {
         scene.build_streamed_voxels(&open)?
     } else {
@@ -3690,8 +3696,11 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
     let animations = scene.animations()?;
     let meshes = scene.meshes()?;
     let formations = animation::Formations::new(scene.crowd()?);
-    let (event_loop, mut gpu) = match early_gpu { Some(device) => device, None => start_gpu()? };
-    let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget(&gpu), adapt, gpu.props.limits.max_storage_buffer_range)
+    let (event_loop, mut gpu, plan) = match early_gpu { Some(device) => device, None => start_gpu()? };
+    let budget = budget(&gpu, plan);
+    // Speculative growth for a larger window needs a known heap ceiling.
+    let room = plan.room(&world, room, !args.no_stream && budget.is_some());
+    let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget, adapt, gpu.props.limits.max_storage_buffer_range)
         .context("initial world allocation at the requested render resolution and quality")?;
     if !deferred.is_empty() {
         log::info!(
@@ -3794,6 +3803,8 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
                 no_far: args.no_far,
                 prefabs: near_prefabs.clone(),
                 generation_angle: gen_angle,
+                generation_height: args.height,
+                frame_reserve: plan.frame(),
                 follow: scene.follows() && !args.no_follow,
                 exact_stream: args.exact_stream,
                 tour: if args.tour { tour } else { Vec::new() },

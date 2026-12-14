@@ -128,6 +128,19 @@ impl Pass {
         area: vk::Rect2D,
         push: &T,
     ) {
+        self.draw_in(d, cb, sets, target, area, area, push);
+    }
+
+    fn draw_in<T: bytemuck::Pod>(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        sets: &[vk::DescriptorSet],
+        target: vk::ImageView,
+        area: vk::Rect2D,
+        surface: vk::Rect2D,
+        push: &T,
+    ) {
         let width = area.extent.width as f32;
         let height = area.extent.height as f32;
         let x = area.offset.x as f32;
@@ -151,14 +164,19 @@ impl Pass {
                 .image_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
                 .load_op(if self.mode == Mode::Over {
                     vk::AttachmentLoadOp::LOAD
+                } else if area != surface {
+                    vk::AttachmentLoadOp::CLEAR
                 } else {
                     vk::AttachmentLoadOp::DONT_CARE
+                })
+                .clear_value(vk::ClearValue {
+                    color: vk::ClearColorValue { float32: [0., 0., 0., 1.] },
                 })
                 .store_op(vk::AttachmentStoreOp::STORE)];
             d.cmd_begin_rendering(
                 cb,
                 &vk::RenderingInfo::default()
-                    .render_area(area)
+                    .render_area(surface)
                     .layer_count(1)
                     .color_attachments(&attachments),
             );
@@ -197,14 +215,16 @@ impl Pass {
     }
 }
 
-/// A single native-size display transform. Read the resolved frame once,
-/// before the overlaid geometry, without writing back to temporal history.
+/// Reconstruct and sharpen the resolved world before the overlaid geometry.
+/// The display transform never feeds back into temporal history.
 pub struct Detail(Pass);
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Zeroable, bytemuck::Pod)]
 struct Settings {
     origin: [i32; 2],
+    source: [u32; 2],
+    destination: [u32; 2],
     amount: f32,
 }
 
@@ -230,14 +250,34 @@ impl Detail {
         area: vk::Rect2D,
         amount: f32,
     ) {
-        self.0.draw(
+        self.record_scaled(d, cb, set, target, area, area, area.extent, amount);
+    }
+
+    /// Draw the active portion of the trace image into the display viewport.
+    /// Clear any bars between it and the full presentation surface. The
+    /// active trace can be smaller than its allocation after a dock resize.
+    pub fn record_scaled(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        set: vk::DescriptorSet,
+        target: vk::ImageView,
+        surface: vk::Rect2D,
+        area: vk::Rect2D,
+        source: vk::Extent2D,
+        amount: f32,
+    ) {
+        self.0.draw_in(
             d,
             cb,
             &[set],
             target,
             area,
+            surface,
             &Settings {
                 origin: [area.offset.x, area.offset.y],
+                source: [source.width, source.height],
+                destination: [area.extent.width, area.extent.height],
                 amount: amount.clamp(0., 1.),
             },
         );

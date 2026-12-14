@@ -54,17 +54,10 @@ void main() {
     uint traceW = traceMode() > 0 ? (res.x + 1u) / 2u : res.x;
     if (traceMode() >= 3) traceW = (traceW + 1u) / 2u;
     uint tile = tileCoord.y * ((traceW + 31u) / 32u) + tileCoord.x;
-    // which pass traces this tile: the sway pass's rays go into its
-    // copy of the list, and leave an empty entry in the plain pass's
-    uint pass = tilePass[tile];
     if (pix.x < res.x && pix.y < res.y) {
-        rayStart(pix, res, (pass & 1u) != 0u, e.tStart, e.tGap0, e.tGap1);
-        e.pix = pix.x | (pix.y << 16);
-    }
-    if ((pass & 1u) != 0u) {
-        rays[swayBase() + tile * 1024u + slot] = e;
-        if ((pass & 2u) == 0u) return;
-        e.pix = 0xFFFFFFFFu;
+        bool sway = tilePass[tile] != 0u;
+        rayStart(pix, res, sway, e.tStart, e.tGap0, e.tGap1);
+        e.pix = pix.x | (pix.y << 16) | (sway ? SWAY_RAY : 0u);
     }
     rays[tile * 1024u + slot] = e;
 }

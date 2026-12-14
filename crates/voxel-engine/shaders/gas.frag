@@ -30,6 +30,7 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "atmo.glsl"
 #define GAS_SET 1
 #include "weather.glsl"
@@ -40,13 +41,11 @@
 // This frame's depths, along the ray, in voxels (resolve.comp): what its
 // own ray met, for a pixel traced this frame; for another, a guess from
 // the frame's rays about it.
-layout(binding = 5, r32f) uniform readonly image2D tOut;
 // How far off the nearest thing is that each pixel's own rays have met,
 // with a count in its low bits (resolve.comp, "sticky near depth";
 // frame.glsl, nearDepth): once the eye has been at rest for a round of
 // the pattern the frame is traced in, every pixel's own, and the same
 // every frame.
-layout(binding = 17, r32f) uniform readonly image2D tNear;
 // this frame's picture, as it will be shown (resolve.comp)
 layout(binding = 0, rgba16f) uniform readonly image2D frameColor;
 // the depths of the bodies drawn over it (bodies.rs), a pixel of the
@@ -215,11 +214,9 @@ void main() {
     // different answer - with smoke that stood still, one pixel in 290
     // changed by more than 8/255 a frame, for one in 1,400 with no smoke
     // drawn and one in 2,900 as it is now.)
-    float held = imageLoad(tNear, ip).r;
-    bool rest = (floatBitsToUint(held) & NEAR_AGE_MASK) < NEAR_HOLD_REST / 2u && pc.pos.xyz == pc.prevPos.xyz
-        && pc.forward.xyz == pc.prevForward.xyz && pc.up == pc.prevUp;
+    bool rest;
     ivec2 last = ivec2(pc.params.zw) - 1;
-    float scene = (rest ? nearDepth(held) : imageLoad(tOut, ip).r) * VOXEL_M;
+    float scene = sceneDepth(ip, rest) * VOXEL_M;
     float nearest = scene, farthest = scene;
     ivec2 beside[4];
     vec4 around = vec4(scene);

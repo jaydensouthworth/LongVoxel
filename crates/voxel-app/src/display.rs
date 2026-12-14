@@ -7,9 +7,16 @@ use voxel_scene::Project;
 pub struct Display {
     pub settings: Graphics,
     pub preferences: Option<PathBuf>,
+    /// Interactive windows normally trace each physical pixel. A fixed
+    /// canvas is an explicit choice for scaling or repeatable captures.
+    fixed_resolution: Option<[u32; 2]>,
 }
 
 impl Display {
+    pub fn frame_size(&self, physical: [u32; 2]) -> [u32; 2] {
+        self.fixed_resolution.unwrap_or(physical)
+    }
+
     pub fn resolve(project: &Project, args: &crate::Args) -> Result<Self> {
         Self::resolve_at(project.graphics, preferences_path(&project.root), args)
     }
@@ -52,6 +59,7 @@ impl Display {
         Ok(Self {
             settings,
             preferences,
+            fixed_resolution: args.fixed_resolution.then_some([args.width, args.height]),
         })
     }
 }
@@ -60,6 +68,22 @@ impl Display {
 mod tests {
     use super::*;
     use voxel_scene::graphics::Presentation;
+
+    #[test]
+    fn physical_pixels_follow_the_compositor_until_explicitly_fixed() {
+        let parse = |flags: &str| {
+            let args = crate::parse_args(flags.split_whitespace().map(str::to_owned));
+            Display::resolve_at(Graphics::default(), None, &args).unwrap()
+        };
+        let tiled = parse("--view --windowed --width 1600 --height 900");
+        let measured = parse("--view --fullscreen --bench 15");
+        let fixed = parse("--view --width 1600 --height 900 --fixed-resolution");
+        for size in [[2463, 1388], [923, 1388], [3840, 2160], [1280, 720]] {
+            assert_eq!(tiled.frame_size(size), size);
+            assert_eq!(measured.frame_size(size), size);
+            assert_eq!(fixed.frame_size(size), [1600, 900]);
+        }
+    }
 
     #[test]
     fn viewer_prefers_explicit_flags_and_timed_flights_use_the_project_baseline() {

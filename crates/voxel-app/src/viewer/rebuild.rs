@@ -426,7 +426,7 @@ impl App {
                 };
                 let [nodes, mats] = world_budget::capacities(
                     &result.world,
-                    result.room,
+                    world_budget::room_at_height(&result.world, result.room, self.cfg.generation_height, self.cfg.height),
                     budget,
                     true,
                     gpu.props.limits.max_storage_buffer_range,

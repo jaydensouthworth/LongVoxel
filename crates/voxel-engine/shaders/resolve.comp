@@ -82,7 +82,7 @@ layout(binding = 7, r32f) uniform readonly image2D tPrev;
 // this frame's colours: of the pattern's rays, laid out as the G-buffer
 // is; of the rays traced out of turn, at their pixels (shade.comp)
 layout(binding = 11, rgba16f) uniform readonly image2D rayColor;
-layout(binding = 14, rgba16f) uniform readonly image2D shaded;
+layout(binding = 14, rgba16f) uniform image2D shaded;
 layout(binding = 24, r16f) uniform readonly image2D stampImg;
 layout(binding = 17, r32f) uniform writeonly image2D tNearOut;
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
@@ -346,6 +346,48 @@ ivec2 within(ivec2 p, ivec2 hi, ivec2 period) {
     return p + period * (ivec2(lessThan(p, ivec2(0))) - ivec2(greaterThan(p, hi)));
 }
 
+// An exponential mean stays phase dependent even after it converges.
+// When the camera stops, give each position in the footprint one vote.
+// A hole and a pattern ray never own the same pixel (holes.comp). Between
+// pattern visits the hole image holds a partial sum. A real hole resets
+// it by overwriting the negative tag with nonnegative flags.
+vec3 stationary(ivec2 p, vec3 cur, vec4 history, vec3 preview, float interval, bool streamed) {
+    // Never read across a cut, a camera movement or a trace rate change.
+    vec4 acc = pc.misc3.y > interval ? imageLoad(shaded, p) : vec4(0.);
+    // A half represents every integer from -2048 to -1. Three bits of
+    // sample count and four bits each for the colour variation over the
+    // previous and current jitter cycles. No range known yet = 15.
+    uint tag = acc.a < 0. ? uint(-1. - acc.a) : 15u << 7;
+    uint n = tag & 7u;
+    uint spread = (tag >> 3) & 15u;
+    uint limit = tag >> 7;
+    const vec3 weights = vec3(.25, .625, .125);
+    // A stream packet can touch a whole valley. Respond immediately to
+    // a new surface, not the ordinary variation of a subpixel silhouette
+    // somewhere else in that box.
+    float error = dot(abs(cur - history.rgb), weights);
+    uint delta = min(14u, uint(error * 32.));
+    if (streamed && delta > limit + 1u) {
+        imageStore(shaded, p, vec4(cur, -float(2u + (15u << 7))));
+        return cur;
+    }
+    spread = max(spread, delta);
+    vec3 sum = n != 0u ? acc.rgb + cur : cur;
+    // A ray through a moving surface can invalidate just this pixel in
+    // the middle of a long hold. Keep previewing until a cycle completes.
+    bool first = limit == 15u;
+    if (n < 7u) {
+        tag = (limit << 7) | (spread << 3) | (n + 1u);
+        imageStore(shaded, p, vec4(sum, -1. - float(tag)));
+        return first || history.a < 8. ? preview : history.rgb;
+    }
+    imageStore(shaded, p, vec4(0., 0., 0., -1. - float(spread << 7)));
+    vec3 mean = sum * .125;
+    float change = dot(abs(mean - history.rgb), weights);
+    float response = mix(.36, 1., smoothstep(.02, .085, change));
+    return first ? mean : mix(history.rgb, mean, response);
+}
+
 void main() {
     uvec2 pix = gl_GlobalInvocationID.xy;
     if (traceMode() == 2) {
@@ -370,6 +412,8 @@ void main() {
     // or a few ago)
     float tImage = mirrorDepth(stamp);
     bool haveHistory = pc.misc.x > 0.5;
+    bool fixedView = pc.misc3.y > 0.;
+    bool discardHeld = false;
 
     ivec2 ip = ivec2(pix);
     ivec2 hi = ivec2(resu) - 1;
@@ -413,7 +457,8 @@ void main() {
                     motion = max(motion, length(sp - pixCenter));
                 }
             } else {
-                h = fetchHistory(dir, tEst, pixCenter, res, motion);
+                h = fixedView ? imageLoad(colorPrev, ip)
+                              : fetchHistory(dir, tEst, pixCenter, res, motion);
             }
         }
         // (what the sample says of itself beside its colour, as bits of a
@@ -429,7 +474,7 @@ void main() {
         // What this pixel looks through has just been changed - dug,
         // built on, water run off (renderer.rs, `note_changed_box`): its
         // history is of what was there, however still the camera stands.
-        if (pc.hotLo[0].w > 0.5 && throughChange(ro, dir, tEst + 256.0)) motion = max(motion, 1.0);
+        if (pc.hotLo[0].w > 0.5 && throughChange(ro, dir, tEst + 256.0, discardHeld)) motion = max(motion, 1.0);
         if (h.a >= 0.0) {
             // running mean while young; a floor keeps it responsive, raised
             // while the image is moving so resampled history cannot smear
@@ -480,6 +525,7 @@ void main() {
             // edge, so reprojection normally lets the two coexist. When
             // new detail replaces a coarse silhouette that can leave its
             // outline on screen for hundreds of frames at sparse rates.
+            bool streamed = false;
             if (pc.refined[0].w > 0.5 && tEst + 2.0 >= pc.refined[1].w && aMin < 0.52) {
                 vec3 inv = 1.0 / (dir + vec3(equal(dir, vec3(0.0))) * 1e-9);
                 vec3 v = (pc.refined[0].xyz - ro) * inv;
@@ -487,19 +533,35 @@ void main() {
                 vec3 lo = min(v, w), hi = max(v, w);
                 float first = max(max(lo.x, lo.y), max(lo.z, 0.0));
                 float last = min(min(hi.x, hi.y), min(hi.z, tEst + 2.0));
-                if (first <= last) aMin = 0.52;
+                streamed = first <= last;
+                if (streamed && !fixedView) aMin = 0.52;
             }
             float a = max(1.0 / (h.a + 1.0), aMin);
             col = unbiasedHalf(mix(h.rgb, cur, a), pix);
             count = min(h.a + 1.0, MAX_SAMPLES);
+            if (fixedView && pattern) {
+                if (ray.a == 0. && tImage == 0. && motion == 0. && pc.ambUp.w == 0.) {
+                    col = stationary(ip, cur, h, col, interval, streamed);
+                } else {
+                    imageStore(shaded,ip,vec4(0.));
+                }
+            }
         } else {
             col = cur;
+            if (fixedView && pattern) imageStore(shaded,ip,vec4(0.));
 #ifdef BODY_REFLECTIONS
             count = freshBody ? 0.0 : 1.0;
 #else
             count = 1.0;
 #endif
         }
+    } else if (fixedView && tImage == 0. && pc.sheetN.x <= .25) {
+        // Reprojecting a static pixel is the identity. Keep its own
+        // depth between visits, even at a narrow opening.
+        vec4 h = imageLoad(colorPrev,ip);
+        col = h.rgb;
+        count = h.a;
+        tEst = imageLoad(tPrev,ip).r;
     } else {
         // not traced this frame: its content is one of the surfaces its
         // traced neighbours see - try the nearest, then the farthest.
@@ -733,8 +795,8 @@ void main() {
     // their content now is.
     float held = 1e30;
     uint age = NEAR_EXPIRED;
-    if (haveHistory) {
-        if (pc.light2.y > 0.5) {
+    if (haveHistory && !discardHeld) {
+        if (fixedView || pc.light2.y > 0.5) {
             float stored = imageLoad(tNearPrev, ip).r;
             age = floatBitsToUint(stored) & NEAR_AGE_MASK;
             held = nearDepth(stored);

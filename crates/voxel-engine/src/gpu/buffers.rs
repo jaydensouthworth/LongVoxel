@@ -39,7 +39,16 @@ impl Buffers {
                 requirements,
                 location,
                 linear: true,
-                allocation_scheme: AllocationScheme::GpuAllocatorManaged,
+                // A single large device buffer can pin most of an
+                // allocator block after a frame resize. Keep small and
+                // host-visible transfers pooled.
+                allocation_scheme: if location == MemoryLocation::GpuOnly
+                    && requirements.size >= 8 << 20
+                {
+                    AllocationScheme::DedicatedBuffer(buffer)
+                } else {
+                    AllocationScheme::GpuAllocatorManaged
+                },
             }) {
                 Ok(allocation) => allocation,
                 Err(error) => {

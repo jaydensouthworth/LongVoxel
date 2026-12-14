@@ -1,16 +1,63 @@
 #version 460
-// Display only. One source pixel per output pixel. All channels have
-// already been tone mapped. Don't sharpen the foreground, the UI or
-// the next frame's history.
+// Display only. The resolved world is already tone mapped. Keep this
+// reconstruction out of the foreground, UI and the next frame's history.
 layout(binding = 0, rgba16f) uniform readonly image2D resolved;
-layout(push_constant) uniform Detail { ivec2 origin; float amount; };
+layout(push_constant) uniform Detail {
+    ivec2 origin;
+    ivec2 source;
+    ivec2 destination;
+    float amount;
+};
 layout(location=0) out vec4 outColor;
 
 vec3 tap(ivec2 p) {
-    return imageLoad(resolved,clamp(p,ivec2(0),imageSize(resolved)-1)).rgb;
+    return imageLoad(resolved,clamp(p,ivec2(0),source-1)).rgb;
+}
+
+// Keys' cubic. Increase the negative lobes for detail and integrate
+// over a wider footprint when reducing the image. The four central
+// samples bound the result, even at a sunlit edge against deep shade.
+vec4 kernel(float f, float scale) {
+    float k = -.5 - .46 * amount;
+    float g = 1. - f;
+    vec4 w = vec4(k*f*g*g, ((k+2.)*f-(k+3.))*f*f+1.,
+                  ((k+2.)*g-(k+3.))*g*g+1., k*f*f*g);
+    if (scale > 1.) {
+        vec4 x = abs(vec4(f+1.,f,g,g+1.));
+        vec4 area = clamp(.5*(min(scale,3.)+1.)-x, 0., 1.);
+        w = mix(w,area/dot(area,vec4(1.)), smoothstep(1.,2.15,scale));
+    }
+    return w;
+}
+
+vec3 resample(vec2 p) {
+    vec2 scale = vec2(source) / vec2(destination);
+    vec2 at = p * scale - .5;
+    ivec2 base = ivec2(floor(at));
+    vec2 f = fract(at);
+    vec4 wx = kernel(f.x,scale.x), wy = kernel(f.y,scale.y);
+    vec3 lo = vec3(1.), hi = vec3(0.);
+    vec3 result = vec3(0.);
+    for (int j=0; j<4; ++j) {
+        vec3 row = vec3(0.);
+        for (int i=0; i<4; ++i) {
+            vec3 c = tap(base+ivec2(i,j)-1);
+            if (i>0 && i<3 && j>0 && j<3) {
+                lo = min(lo,c);
+                hi = max(hi,c);
+            }
+            row += c*wx[i];
+        }
+        result += row*wy[j];
+    }
+    return clamp(result,lo,hi);
 }
 
 void main() {
+    if (source != destination) {
+        outColor = vec4(resample(gl_FragCoord.xy - vec2(origin)),1.);
+        return;
+    }
     ivec2 p = ivec2(gl_FragCoord.xy) - origin;
     vec4 centre = imageLoad(resolved,p);
     vec3 c = centre.rgb;

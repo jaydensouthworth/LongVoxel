@@ -771,6 +771,11 @@ impl BodyRenderer {
 
     /// Replace the window-sized depth attachment, with the device idle.
     pub fn resize_depth(&mut self, gpu: &mut Gpu, extent: vk::Extent2D) -> Result<()> {
+        // Every pass uses the active render area and integer texel fetches.
+        // Preserve the current allocation across tiling and maximize events.
+        if extent.width <= self.depth.width && extent.height <= self.depth.height {
+            return Ok(());
+        }
         let next = gpu.create_depth_image("body-depth", extent.width, extent.height)?;
         if let Some(layer) = self.crowd.as_mut().and_then(|c| c.layer.as_mut()) {
             if let Err(e) = layer.resize(gpu, extent) {

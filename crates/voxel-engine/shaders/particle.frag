@@ -5,13 +5,13 @@
 #extension GL_GOOGLE_include_directive : enable
 
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "particle_common.glsl"
 // (the gases' picture of the frame: gas.comp)
 #define GAS_LAYER_SET 2
 #include "gaslayer.glsl"
 
 // this frame's depths, along the ray, in voxels (resolve.comp)
-layout(binding = 5, r32f) uniform readonly image2D tOut;
 
 layout(push_constant) uniform Pass {
     uint draw;
@@ -32,7 +32,7 @@ layout(location = 0) out vec4 outColor;
 
 void main() {
     // (the frame may have been traced at another size than it is shown at)
-    float scene = imageLoad(tOut, ivec2((gl_FragCoord.xy - pp.origin) * pc.params.zw / pp.target)).r * VOXEL_M;
+    float scene = sceneDepth(ivec2((gl_FragCoord.xy - pp.origin) * pc.params.zw / pp.target)) * VOXEL_M;
     float glow = vGlow;
     float a;
     vec3 col = vColor.rgb;

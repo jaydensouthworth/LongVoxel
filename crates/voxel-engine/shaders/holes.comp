@@ -60,23 +60,16 @@ void main() {
         // places walked with the pattern's rays whether filled or not
         if (i < max((n + 127u) & ~127u, HOLES_WITH)) {
             rays[holeBase() + i] = e;
-            rays[swayBase() + holeBase() + i] = e;
         }
         return;
     }
     uint packed = holesIn[i];
     uvec2 pix = rayPixel(packed);
     uvec2 res = uvec2(pc.params.zw);
-    bool sway = false;
     if (pix.x < res.x && pix.y < res.y && !isTraced(pix)) {
-        sway = swayNear(vec2(pix));
+        bool sway = swayNear(vec2(pix));
         rayStart(pix, res, sway, e.tStart, e.tGap0, e.tGap1);
-        e.pix = packed;
+        e.pix = packed | (sway ? SWAY_RAY : 0u);
     }
-    // (in the list of the pass that is to trace it, and an empty entry
-    // in the other's)
-    RayEntry none = e;
-    none.pix = 0xFFFFFFFFu;
-    rays[holeBase() + i] = sway ? none : e;
-    rays[swayBase() + holeBase() + i] = sway ? e : none;
+    rays[holeBase() + i] = e;
 }

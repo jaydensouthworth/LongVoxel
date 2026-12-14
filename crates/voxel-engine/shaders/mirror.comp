@@ -111,11 +111,9 @@ void main() {
     uvec2 pix;
     ivec2 gAt;
     if ((e.ray & (1u << 31)) != 0u) {
-        // (one of the holes: its pixel is in the ray list - the sway
-        // pass's copy, if that pass traced it)
+        // One of the holes. Its pixel is in the ray list.
         uint k = e.ray & 0x0FFFFFFFu;
         uint p = rays[holeBase() + k].pix;
-        if (p == 0xFFFFFFFFu) p = rays[swayBase() + holeBase() + k].pix;
         pix = rayPixel(p);
         gAt = gbufHole(k);
     } else {
@@ -263,8 +261,8 @@ void main() {
         }
         if (cnt > 0u || seeded) light = v.x;
         float want = (perFace || volumetric) ? pc.light.z : lcCoarseWant();
-        if (v.y >= LC_RELIGHT) want = 300.;
-        if (float(cnt) < want) {
+        if (lcRefreshDue(v.y, slot)) want = 300.;
+        if (float(cnt) < want && (want == 300. || lcEditDue(v.y, slot, hp, s, tree != 0u))) {
             float cover = max((s / F) * (s / F) * exp2(-float(traceMode())), 1.0);
             uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x51EDu);
             bool blank = cnt == 0u && !seeded;

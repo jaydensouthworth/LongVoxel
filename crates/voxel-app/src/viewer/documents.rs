@@ -25,8 +25,17 @@ impl Layers {
         live: Option<&Live>,
         actors: Option<&crate::runtime::Actors>,
     ) -> Result<Self> {
+        // Actor depth and MSAA are indexed by physical fragment position.
+        // Keep the same headroom as the traced image, including when the
+        // first configure is a small tile on a much larger display.
+        let frame = renderer.output();
+        let body_extent = if frame.width >= extent.width && frame.height >= extent.height {
+            vk::Extent2D { width: frame.width, height: frame.height }
+        } else {
+            extent
+        };
         let mut bodies =
-            voxel_engine::bodies::BodyRenderer::new(gpu, renderer.set_layout(), format, extent)?;
+            voxel_engine::bodies::BodyRenderer::new(gpu, renderer.set_layout(), format, body_extent)?;
         let gas = (|| {
             if let Some(table) = prefabs {
                 bodies.set_prefabs(gpu, table)?;
@@ -344,8 +353,7 @@ impl App {
             renderer.set_environment(scene.env());
             renderer.bind_world(gpu, &world.nodes, &world.mats, &world.normals, info);
         } else {
-            let mut renderer =
-                TraceRenderer::for_world(gpu, self.cfg.width, self.cfg.height, world)?;
+            let mut renderer = self.cfg.trace_for_world(gpu, world)?;
 
             let layers = (|| {
                 renderer.bind_world(gpu, &world.nodes, &world.mats, &world.normals, info);

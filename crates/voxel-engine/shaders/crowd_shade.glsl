@@ -1,4 +1,5 @@
 #include "frame.glsl"
+#include "scene_depth.glsl"
 #include "atmo.glsl"
 #include "svo.glsl"
 #include "body_depth.glsl"
@@ -11,7 +12,6 @@
 #endif
 
 layout(constant_id=2) const bool crowdPointLights = true;
-layout(binding=5, r32f) uniform readonly image2D tOut;
 layout(location=0) out vec4 outColor;
 layout(location=6) in float visibility;
 
@@ -34,7 +34,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     vec3 plane = normal;
 #endif
     vec2 at = (gl_FragCoord.xy - cp.origin) / cp.target;
-    float terrainM = imageLoad(tOut, ivec2(at * pc.params.zw)).r * VOXEL_M;
+    float terrainM = sceneDepth(ivec2(at * pc.params.zw)) * VOXEL_M;
     float distanceM = length(relative);
 #ifdef RESOLVE_ATLAS
     if (distanceM > terrainM) return vec4(0.);
