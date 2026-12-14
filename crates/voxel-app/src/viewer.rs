@@ -397,10 +397,8 @@ struct App {
     report_scratch: Vec<f32>,
     /// When each of those frames began (seconds since the epoch).
     clocks: Vec<f64>,
-    /// Per frame, in step with `dts`: CPU milliseconds spent before the
-    /// fence (camera, stream drain), waiting on the fence (GPU backlog),
-    /// acquiring the swapchain image, recording world uploads, recording
-    /// the render passes, submitting and presenting; and upload bytes.
+    /// CPU phases and upload volume in draw order. Each interval ends
+    /// just after that draw acquires its swapchain image.
     phases: Vec<[f32; 11]>,
     draw_end: Instant,
     /// The last few frames' cameras and clearances (diagnostics).
@@ -1011,7 +1009,10 @@ impl App {
         renderer.fit_viewport(view_size[0], view_size[1]);
         let view_aspect = view_size[0] as f32 / view_size[1] as f32;
         if self.scripted_acts() { self.exit_requested = true; }
+        // Keep the wall clock beside the interval boundary. Client
+        // updates below can take a substantial part of the next frame.
         let now = Instant::now();
+        let frame_clock = timed.then(std::time::SystemTime::now);
         let dt = (now - self.last_frame).as_secs_f32();
         self.last_frame = now;
         // (between the last frame's end and this one's start: the event
@@ -1115,9 +1116,9 @@ impl App {
                     TraceRate::Eighth, TraceRate::Sixteenth][mode];
             }
             self.dts.push(dt);
-            if timed {
+            if let Some(clock) = frame_clock {
                 self.clocks.push(
-                    std::time::SystemTime::now()
+                    clock
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs_f64())
                         .unwrap_or(0.0),
@@ -2842,37 +2843,15 @@ impl ApplicationHandler for App {
                         }
                     ),
                 }
-                // CPU-side view: what the frame loop spent its time on,
-                // on average and in the slowest 1% of frames (dt is the
-                // time since the previous frame started, so a slow frame
-                // shows in the phases of the frame before it)
-                // (the last frame may have been left before its phases
-                // were noted)
-                // (Each frame's stages are noted with the interval that
-                // ended as it began, so that the two are of the same
-                // frames: lined up by position with the list of intervals
-                // they were two frames apart, and the slowest intervals
-                // were shown the stages of ordinary frames.)
-                let ph = &self.phases[self.phases.len().min(skip)..];
-                if ph.len() > 100 {
-                    let mut order: Vec<usize> = (1..ph.len()).collect();
-                    order.sort_by(|&a, &b| ph[b][9].total_cmp(&ph[a][9]));
-                    let worst = &order[..(order.len() / 100).max(1)];
-                    let mean_all = |k: usize| ph.iter().map(|p| p[k]).sum::<f32>() / ph.len() as f32;
-                    // (the event loop's turn before a frame, and the
-                    // interval itself, are that frame's; the stages that
-                    // filled the interval, the frame's before it)
-                    let mean_worst = |k: usize| {
-                        worst.iter().map(|&i| ph[if k == 8 || k == 9 { i } else { i - 1 }][k]).sum::<f32>() / worst.len() as f32
-                    };
-                    let line = |f: &dyn Fn(usize) -> f32| {
+                if let Some((all, slow)) = latency::phase_means(&self.phases, skip) {
+                    let line = |p: [f64; 11]| {
                         format!(
                             "interval {:.2} = between frames {:.2} pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} present (of the frame before) {:.2} submit {:.2} post-submit {:.2} ms; {:.2} MB uploaded",
-                            f(9), f(8), f(0), f(1), f(2), f(3), f(4), f(7), f(5), f(10), f(6)
+                            p[9], p[8], p[0], p[1], p[2], p[3], p[4], p[7], p[5], p[10], p[6]
                         )
                     };
-                    log::info!("BENCH cpu, all frames:  {}", line(&mean_all));
-                    log::info!("BENCH cpu, slowest 1%:  {}", line(&mean_worst));
+                    log::info!("BENCH cpu, all frames:  {}", line(all));
+                    log::info!("BENCH cpu, slowest 1%:  {}", line(slow));
                 }
                 if let Some(r) = &self.renderer {
                     log::info!(

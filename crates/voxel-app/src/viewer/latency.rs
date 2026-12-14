@@ -4,6 +4,10 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+fn p99_index(len: usize) -> usize {
+    len * 99 / 100
+}
+
 /// Mean, p99 and p99.9 of a nonempty span. Preserve the original frame
 /// order for diagnostics. Only the last 1% needs a second selection.
 pub(super) fn report(samples: &[f32], scratch: &mut Vec<f32>) -> (f32, f32, f32) {
@@ -11,7 +15,7 @@ pub(super) fn report(samples: &[f32], scratch: &mut Vec<f32>) -> (f32, f32, f32)
     let avg = (samples.iter().map(|&dt| f64::from(dt)).sum::<f64>() / n as f64) as f32;
     scratch.clear();
     scratch.extend_from_slice(samples);
-    let (i, j) = (n * 99 / 100, n * 999 / 1000);
+    let (i, j) = (p99_index(n), n * 999 / 1000);
     let (_, low, tail) = scratch.select_nth_unstable_by(i, f32::total_cmp);
     let slow = if i == j {
         *low
@@ -24,8 +28,37 @@ pub(super) fn report(samples: &[f32], scratch: &mut Vec<f32>) -> (f32, f32, f32)
 /// After `report` the upper percentile is partitioned, including the
 /// boundary element. Reuse that slice without a sort or allocation.
 pub(super) fn tail_mean(partitioned: &[f32]) -> f64 {
-    let tail = &partitioned[partitioned.len() * 99 / 100..];
+    let tail = &partitioned[p99_index(partitioned.len())..];
     tail.iter().map(|&x| f64::from(x)).sum::<f64>() / tail.len() as f64
+}
+
+/// Mean CPU phases for all complete measured intervals and the slowest
+/// one percent of them. Keep the raw rows in draw order for LV_DUMP_PHASES.
+pub(super) fn phase_means(rows: &[[f32; 11]], skip: usize) -> Option<([f64; 11], [f64; 11])> {
+    // The first measured interval can start in the final warmup draw.
+    // Only the very first recorded row lacks a predecessor.
+    let start = skip.max(1);
+    if rows.len().saturating_sub(start) < 100 {
+        return None;
+    }
+    let mut order: Vec<_> = (start..rows.len()).collect();
+    let tail = p99_index(order.len());
+    order.select_nth_unstable_by(tail, |&a, &b| rows[a][9].total_cmp(&rows[b][9]));
+    let mean = |frames: &[usize]| {
+        let mut sums = [0f64; 11];
+        for &i in frames {
+            // dt is sampled just after image acquisition. This interval
+            // ends with the event loop, fence and acquire of draw i.
+            // Preparation through post-submit, including upload bytes,
+            // belongs to the draw immediately before it.
+            for (k, sum) in sums.iter_mut().enumerate() {
+                let draw = if matches!(k, 1 | 2 | 8 | 9) { i } else { i - 1 };
+                *sum += f64::from(rows[draw][k]);
+            }
+        }
+        sums.map(|sum| sum / frames.len() as f64)
+    };
+    Some((mean(&order), mean(&order[tail..])))
 }
 
 pub(super) struct LatencySample {
@@ -93,5 +126,38 @@ fn running_and_final_reports_match_sorted_frames() {
         assert_eq!(p99, samples[n * 99 / 100]);
         assert_eq!(p999, samples[n * 999 / 1000]);
         assert_eq!(tail_mean(&scratch), tail_mean(&samples));
+    }
+}
+
+#[test]
+fn slow_acquire_is_charged_to_the_interval_it_ends() {
+    let mut rows = vec![[0.; 11]; 102];
+    // The first measured interval ends on draw 2. Make every field of
+    // its two contributing draws distinct, including the upload count.
+    rows[1] = [1., 102., 103., 4., 5., 6., 7., 8., 109., 110., 11.];
+    rows[2] = [201., 2., 3., 204., 205., 206., 207., 208., 9., 10., 211.];
+    rows[101][0] = 999.; // work after the last measured interval
+    let (all, slow) = phase_means(&rows, 2).unwrap();
+    assert_eq!(slow, [1., 2., 3., 4., 5., 6., 7., 8., 9., 10., 11.]);
+    assert_eq!(all[0], 202. / 100.);
+    assert_eq!(all[2], 3. / 100.);
+    assert_eq!(all[6], 214. / 100.);
+}
+
+#[test]
+fn cpu_tail_covers_the_same_intervals_as_the_frame_report() {
+    for n in [100, 101, 199, 200, 201, 956] {
+        let mut rows = vec![[0.; 11]; n + 1];
+        rows[0][9] = 1e6; // no preceding draw for this interval
+        for (i, row) in rows[1..].iter_mut().enumerate() {
+            row[9] = i as f32;
+        }
+        let (all, slow) = phase_means(&rows, 0).unwrap();
+        let dt: Vec<_> = rows[1..].iter().map(|p| p[9]).collect();
+        let mut scratch = Vec::new();
+        let (avg, ..) = report(&dt, &mut scratch);
+        assert_eq!(all[9], f64::from(avg));
+        assert_eq!(slow[9], tail_mean(&scratch));
+        assert!(phase_means(&rows, rows.len()).is_none());
     }
 }
