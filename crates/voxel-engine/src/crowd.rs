@@ -827,7 +827,9 @@ impl Collector<'_> {
                 | u32::from(dst) << 8
                 | (u32::from(unit.selected) << 16)
                 | (u32::from(palette) << 17),
-            gradient: pack_pair(gradient),
+            // Reserve the low bit of slope X to select the current-pose
+            // ground shadow. Both slopes retain sub-millimetre precision.
+            gradient: pack_pair(gradient) & !1,
         };
         Some((draw, z, radius))
     }
@@ -866,6 +868,7 @@ impl Collector<'_> {
                 .as_ref()
                 .is_some_and(|l| z - radius < l.error_m * 32. * self.detail * draw.scale)
             {
+                draw.gradient |= 1;
                 &mut batch.refined
             } else {
                 &mut batch.geometry

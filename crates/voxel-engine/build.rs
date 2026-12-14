@@ -68,6 +68,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("trace.comp", "trace_stats.comp.spv", "TRACE_STATS"),
         ("trace.comp", "trace_sway.comp.spv", "SWAY_PASS"),
         ("crowd.vert", "crowd_cast.vert.spv", "NEAR_CAST"),
+        ("crowd_ground.frag", "crowd_live_ground.frag.spv", "NEAR_RECEIVE"),
+        ("crowd_far.frag", "crowd_far_coverage.frag.spv", "MULTISAMPLE"),
         ("crowd.vert", "crowd_receive.vert.spv", "NEAR_RECEIVE"),
         ("crowd.frag", "crowd_receive.frag.spv", "NEAR_RECEIVE"),
         ("shade.comp", "shade_bodies.comp.spv", "BODY_REFLECTIONS"),

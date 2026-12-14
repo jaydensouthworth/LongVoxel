@@ -22,13 +22,13 @@ layout(set=1,binding=7) uniform sampler2D nearSun;
 
 // Bilinear weighting of comparisons keeps the penumbra continuous at
 // texel boundaries. Correct each depth for the slope of the receiver.
-float nearOcclusion(vec3 relative, vec3 normal) {
+float nearOcclusion(vec3 relative, vec3 normal, float beyond) {
     mat3 light = sunAxes();
     vec3 n = normal*light;
-    if (n.z < 0.001) return 1.;
+    if (n.z < 0.001) return beyond;
     vec3 p = nearProject(relative,light);
     float edge = max(abs(p.x),abs(p.y));
-    if (edge >= 1. || p.z<=0. || p.z>=1.) return 1.;
+    if (edge >= 1. || p.z<=0. || p.z>=1.) return beyond;
     vec2 uv = p.xy*0.5+0.5;
     // Address each gather at the intersection of its four texels.
     // Subtexel rounding in hardware can otherwise give us the next
@@ -52,6 +52,6 @@ float nearOcclusion(vec3 relative, vec3 normal) {
         total += dot(weight,vec4(1.));
     }
     float fade = (1.-smoothstep(0.76,1.,edge)) * (1.-smoothstep(6.,9.,length(relative)));
-    return 1.-fade * (shade/max(total,1e-4));
+    return mix(beyond,1.-shade/max(total,1e-4),fade);
 }
 #endif

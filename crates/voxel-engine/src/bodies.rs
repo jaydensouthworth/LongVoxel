@@ -209,7 +209,7 @@ impl LightingPipelines {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, CrowdCast, CrowdReceive, Distant, Footprint, Resolve }
+enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, CrowdCast, CrowdReceive, Distant, Footprint, LiveGround, Resolve }
 
 impl BodyRenderer {
     fn compute(gpu: &Compiler, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
@@ -256,6 +256,8 @@ impl BodyRenderer {
             Program::CrowdReceive => (shaders::CROWD_REFINED, shaders::CROWD_RECEIVE),
             Program::Crowd => (shaders::CROWD_VERT, shaders::CROWD_FRAG),
             Program::Resolve => (shaders::CROWD_RESOLVE_VERT, shaders::CROWD_RESOLVE_FRAG),
+            Program::LiveGround => (shaders::CROWD_GROUND_VERT, shaders::CROWD_LIVE_GROUND),
+            Program::Distant if samples == coverage::SAMPLES => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_COVERAGE),
             Program::Distant => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_FRAG),
             Program::Footprint => (shaders::CROWD_GROUND_VERT, shaders::CROWD_GROUND_FRAG),
             Program::Ground => (shaders::MESH_GROUND_VERT, shaders::MESH_GROUND_FRAG),
@@ -280,7 +282,7 @@ impl BodyRenderer {
             } else if matches!(program,Program::Crowd | Program::CrowdReceive | Program::CrowdCast) {
                 vertex_input = vertex_input.vertex_binding_descriptions(&crowd_binding).vertex_attribute_descriptions(&crowd_attributes);
             }
-            let topology = if matches!(program, Program::Distant | Program::Footprint) {
+            let topology = if matches!(program, Program::Distant | Program::Footprint | Program::LiveGround) {
                 vk::PrimitiveTopology::TRIANGLE_STRIP
             } else { vk::PrimitiveTopology::TRIANGLE_LIST };
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);

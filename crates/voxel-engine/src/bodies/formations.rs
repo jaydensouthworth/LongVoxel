@@ -17,7 +17,7 @@ struct Pipelines {
     distant: LightingPipelines,
     ground: vk::Pipeline,
     light: vk::Pipeline,
-    contact: Option<(vk::Pipeline, LightingPipelines)>,
+    contact: Option<(vk::Pipeline, LightingPipelines, vk::Pipeline)>,
     resolve: Option<vk::Pipeline>,
 }
 
@@ -120,7 +120,24 @@ impl Pipelines {
                 )?;
                 let receive = lit(Program::CrowdReceive)
                     .inspect_err(|_| unsafe { gpu.device.destroy_pipeline(cast, None) })?;
-                Ok((cast, receive))
+                let ground = BodyRenderer::surface(
+                    &gpu.compiler(),
+                    layout,
+                    format,
+                    depth,
+                    Program::LiveGround,
+                    None,
+                );
+                match ground {
+                    Ok(ground) => Ok((cast, receive, ground)),
+                    Err(e) => {
+                        receive.destroy(&gpu.device);
+                        unsafe {
+                            gpu.device.destroy_pipeline(cast, None);
+                        }
+                        Err(e)
+                    }
+                }
             })();
             match contact {
                 Ok(p) => out.contact = Some(p),
@@ -142,7 +159,8 @@ impl Pipelines {
             if let Some(resolve) = self.resolve {
                 d.destroy_pipeline(resolve, None);
             }
-            if let Some((cast, lit)) = self.contact {
+            if let Some((cast, lit, ground)) = self.contact {
+                d.destroy_pipeline(ground, None);
                 d.destroy_pipeline(cast, None);
                 lit.destroy(d);
             }
@@ -404,7 +422,7 @@ impl CrowdDraw {
                 contact = Some(SunMap::new(gpu, "crowd-contact", 1536)?);
             }
             for (source, set) in sources.iter().zip(sets) {
-                if let Some(map) = contact.as_ref().filter(|_| source.fine_start() != 0) {
+                if let Some(map) = contact.as_ref() {
                     let info = [vk::DescriptorImageInfo::default()
                         .sampler(map.sampler)
                         .image_view(map.image.view)
@@ -626,7 +644,7 @@ impl CrowdDraw {
         parity: usize,
         sun_up: bool,
     ) {
-        let (Some(map), Some((pipeline, _))) = (&self.contact, &self.pipelines.contact) else {
+        let (Some(map), Some((pipeline, _, _))) = (&self.contact, &self.pipelines.contact) else {
             return;
         };
         let mut active = false;
@@ -695,6 +713,18 @@ impl CrowdDraw {
     ) {
         let layout = bodies.layout;
         let lit = bodies.point_lights[parity];
+        let ground = if !multisampled
+            && bodies.sun_up[parity]
+            && self
+                .models
+                .iter()
+                .any(|m| m.ranges[parity].refined > 0 || !m.slices[parity][1].is_empty())
+        {
+            self.pipelines.contact.as_ref().map(|p| p.2)
+        } else {
+            None
+        }
+        .unwrap_or(self.pipelines.ground);
         unsafe {
             d.cmd_push_constants(cb, layout, STAGES, 0, bytemuck::bytes_of(&pass));
             d.cmd_push_constants(
@@ -733,7 +763,7 @@ impl CrowdDraw {
                     &[],
                 );
                 if !multisampled && bodies.sun_up[parity] && detail + distant > 0 {
-                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, self.pipelines.ground);
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, ground);
                     d.cmd_draw(cb, 4, detail + distant, 0, first);
                 }
                 if !multisampled && self.layer.is_some() {
@@ -751,7 +781,7 @@ impl CrowdDraw {
                     );
                     if refined != 0 || !slices[1].is_empty() {
                         let receive = match &self.pipelines.contact {
-                            Some((_, lit_pass)) => lit_pass.get(lit),
+                            Some((_, lit_pass, _)) => lit_pass.get(lit),
                             _ => ordinary,
                         };
                         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, receive);

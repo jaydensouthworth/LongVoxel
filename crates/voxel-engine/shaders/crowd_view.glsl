@@ -21,7 +21,7 @@ void main() {
     vec3 center = u.position + vec3(0,cp.centerY*u.scale,0);
 #ifdef CROWD_SHADOW
     vec3 toward = pc.sun.xyz;
-    vec2 slope = unpackSnorm2x16(u.gradient);
+    vec2 slope = unpackSnorm2x16(u.gradient & ~1u);
     vec3 normal = vec3(-slope.x, 1., -slope.y);
     floorPlane = vec4(normal, -dot(normal,u.position));
 #else
@@ -36,6 +36,15 @@ void main() {
     imageOffset = viewOf(u,toward,right);
     vec4 rect = viewRectangle(imageOffset);
     uv = vec2(gl_VertexIndex&1, gl_VertexIndex>>1);
+#ifdef CROWD_SHADOW
+    float vertexHeight = uv.y;
+    // Project a wider patch for the near map. The animated limbs and
+    // carried objects can reach beyond the silhouette in the atlas.
+    bool live = (u.gradient & 1u) != 0u;
+    if (live) imageOffset |= 0x80000000u;
+    vec2 extra = live ? vec2(0.38) : rect.zw*(1./32.);
+    uv += (uv-0.5)*extra/max(rect.zw,vec2(0.001));
+#endif
     vec2 plane = rect.xy + rect.zw * (uv * 2. - 1.);
     relative = center + (right * plane.x + up * plane.y)*u.scale;
 #ifdef CROWD_SHADOW
@@ -52,7 +61,8 @@ void main() {
     relative -= toward * (dot(normal,relative-u.position) / incidence);
 #else
     sky = skyAt((relative.y-center.y) / (cp.extent.y*u.scale),uint(gl_InstanceIndex));
+    float vertexHeight = uv.y;
 #endif
-    visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,uv.y)*cp.centerY*u.scale,0));
+    visibility = sunVisibility(u.position + vec3(0,mix(0.2,1.8,vertexHeight)*cp.centerY*u.scale,0));
     gl_Position = projectPoint(relative);
 }

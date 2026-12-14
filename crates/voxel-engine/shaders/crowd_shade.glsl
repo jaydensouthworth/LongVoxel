@@ -73,7 +73,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     float sunMask = visibility;
 #ifdef NEAR_RECEIVE
     if (visibility>0.) {
-        float contact = nearOcclusion(relative,plane);
+        float contact = nearOcclusion(relative,plane,1.);
         sunMask *= mix(contact,1.,wrap*0.20);
     }
 #endif

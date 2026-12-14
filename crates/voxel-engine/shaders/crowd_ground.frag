@@ -5,6 +5,9 @@
 #include "body_depth.glsl"
 #include "body_display.glsl"
 #include "crowd.glsl"
+#ifdef NEAR_RECEIVE
+#include "crowd_near.glsl"
+#endif
 layout(binding=5, r32f) uniform readonly image2D tOut;
 layout(binding=0, rgba16f) uniform readonly image2D frameColor;
 layout(location=0) in vec3 relative;
@@ -13,17 +16,46 @@ layout(location=2) flat in uint imageOffset;
 layout(location=3) flat in vec4 floorPlane;
 layout(location=6) in float visibility;
 layout(location=0) out vec4 outColor;
+float tap(ivec2 p) {
+    if (any(greaterThanEqual(uvec2(p),uvec2(32u)))) return 0.;
+    uint at = (imageOffset&0x7fffffffu) + 4u + uint(p.y*32+p.x);
+    return float(views[at]!=0u);
+}
+
+float silhouette() {
+    vec2 texel = uv*32.-0.5;
+    ivec2 p = ivec2(floor(texel));
+    vec2 w = fract(texel);
+    float a = mix(tap(p),tap(p+ivec2(1,0)),w.x);
+    float b = mix(tap(p+ivec2(0,1)),tap(p+ivec2(1,1)),w.x);
+    return mix(a,b,w.y);
+}
+
 void main() {
-    if (visibility <= 0. || texelOf(imageOffset,uv)==0u) discard;
+    if (visibility <= 0.) discard;
+    float shadow = silhouette();
+#ifdef NEAR_RECEIVE
+    bool live = (imageOffset&0x80000000u)!=0u;
+    if (!live && shadow==0.) discard;
+#else
+    if (shadow==0.) discard;
+#endif
     vec2 at = (gl_FragCoord.xy - cp.origin)/cp.target;
     ivec2 pixel = ivec2(at * pc.params.zw);
     float terrainM = imageLoad(tOut,pixel).r * VOXEL_M;
-    vec3 world = normalize(relative) * terrainM;
+    // A receiver under overlapping projections has exactly one depth.
+    // Reconstruct its ray identically for every caster. Interpolating
+    // the world position along each quad made ties flicker at the ULP.
+    vec3 world = cameraRay(vec2(at.x*2.-1., 1.-at.y*2.)) * terrainM;
     if (abs(dot(floorPlane,vec4(world,1.))) > 0.20) discard;
     vec3 normal = normalize(floorPlane.xyz);
+#ifdef NEAR_RECEIVE
+    if (live) shadow = 1.-nearOcclusion(world,normal,1.-shadow);
+    if (shadow<=0.) discard;
+#endif
     vec3 sky = skyAmbient(normal);
     vec3 sun = pc.sunColor.rgb * max(dot(normal,pc.sun.xyz),0.);
     vec3 lit = fromDisplay(imageLoad(frameColor,pixel).rgb);
-    outColor = vec4(toDisplay(lit * mix(vec3(1.),sky/max(sky+sun,vec3(1e-6)),visibility)),1.);
+    outColor = vec4(toDisplay(lit * mix(vec3(1.),sky/max(sky+sun,vec3(1e-6)),visibility*shadow)),1.);
     gl_FragDepth = bodyDepth(dot(world,pc.forward.xyz));
 }

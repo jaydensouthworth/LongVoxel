@@ -236,7 +236,11 @@ impl Collector<'_> {
             .is_some_and(|l| depth - radius < l.error_m * 32. * self.detail * scale);
         let figures = &mut self.frame.batches[silhouette].assembled;
         let instance = figures.len() as u32;
-        figures.push(draw);
+        // The silhouette receives light on behalf of the entire assembly.
+        // Project the same live shadow as its selected pieces.
+        let mut root = draw;
+        root.gradient |= u32::from(near);
+        figures.push(root);
         let batch = &mut self.frame.batches[library];
         let mut writer = Assembly {
             draws: &mut batch.pieces,
