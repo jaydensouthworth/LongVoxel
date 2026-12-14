@@ -256,6 +256,14 @@ impl Layers {
         cut
     }
 
+    /// Exclusive upper bound of the ground shading interval established
+    /// by [Self::build_relief]. Use this when a second surface hangs above
+    /// the ground and starts a different normal at the same location.
+    #[inline]
+    pub fn relief_end(&self) -> Option<i64> {
+        self.terrain.map(|(end, _)| end)
+    }
+
     /// Which of 64 consecutive vertical bands contain material in any
     /// column. Band i starts at `y + i * edge`. Exclude whole bands
     /// ending at or below the display cut, as in [Self::child_mask_y].
@@ -362,6 +370,7 @@ mod tests {
             (24, 24.0 + 0.09375 * x as f64 - 0.0625 * z as f64)
         };
         let cut = l.build_relief(0, 0, 1, 0, paint);
+        assert_eq!(l.relief_end(), Some(26));
         let mut normal = [0.; 3];
         let mut mats = [0; 64];
         let ground = l.sample(20, 1, &mut mats, &mut normal);
@@ -371,6 +380,7 @@ mod tests {
         let top = vec3(1., 1., 0.).normalize();
         assert!(top.abs_diff_eq(normal.into(), 1e-6));
         let old = l.build_shell(0, 0, 1, 0, |x, z, c| paint(x, z, c).0);
+        assert_eq!(l.relief_end(), None);
         assert_eq!(cut, old);
         assert_eq!(ground, l.sample(20, 1, &mut mats, &mut normal));
         assert!(top.abs_diff_eq(normal.into(), 1e-6));
