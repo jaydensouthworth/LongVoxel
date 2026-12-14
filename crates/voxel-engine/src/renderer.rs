@@ -374,6 +374,8 @@ pub struct TraceRenderer {
     local_buffer: Buffer,
     emission_cache: Option<Buffer>,
     local_tree: crate::local_light::LightTree,
+    light_bins: crate::local_light::Bins,
+    binned: [bool; 2],
     lamp_motion: crate::local_light::Motion,
     blockers: crate::local_light::Blockers,
     local_generation: u32,
@@ -1015,6 +1017,8 @@ impl TraceRenderer {
                 local_buffer,
                 emission_cache: None,
                 local_tree: Default::default(),
+                light_bins: Default::default(),
+                binned: [false; 2],
                 local_generation: 0,
                 lamp_motion: Default::default(),
                 blockers: Default::default(),
@@ -1213,7 +1217,8 @@ impl TraceRenderer {
             self.local_tree.apply(update);
             return Ok(());
         }
-        let bytes = node_count as u64 * size_of::<crate::local_light::GpuLightNode>() as u64;
+        let rows = node_count + crate::local_light::Bins::extra(node_count);
+        let bytes = rows as u64 * size_of::<crate::local_light::GpuLightNode>() as u64;
         let max_range = u64::from(gpu.props.limits.max_storage_buffer_range);
         anyhow::ensure!(bytes <= max_range, "local lights exceed the device's storage buffer range");
         if self.indirect_materials != 0 && node_count > 0 {
@@ -2026,7 +2031,10 @@ impl TraceRenderer {
             let slot = self.local_buffer.size as usize / 2;
             let dst = self.local_buffer.mapped_slice_mut().context("local light buffer not mapped")?;
             if self.local_uploaded[parity] != Some(origin) { self.local_pending[parity].mark_suffix(0); }
-            self.local_pending[parity].upload(&self.local_tree, origin.map(|x| x as f64 * f64::from(crate::VOXEL_SIZE_M)), &mut dst[parity * slot..(parity + 1) * slot]);
+            let metres = origin.map(|x| x as f64 * f64::from(crate::VOXEL_SIZE_M));
+            let dst = &mut dst[parity * slot..(parity + 1) * slot];
+            self.local_pending[parity].upload(&self.local_tree, metres, dst);
+            self.binned[parity] = self.light_bins.upload(&self.local_tree, metres, dst);
             self.local_uploaded[parity] = Some(origin);
         }
         // Five fresh samples leave less than 3% of a coarse silhouette.
@@ -2035,7 +2043,7 @@ impl TraceRenderer {
         let mut fp = self.frame_params(setup, ts, pose, prev_pose, origin);
         fp.local_lights[3] = u32::from(
             self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))
-        );
+        ) | (u32::from(self.has_point_lights() && self.binned[parity]) << 1);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo

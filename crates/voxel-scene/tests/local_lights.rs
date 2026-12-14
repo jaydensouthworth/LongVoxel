@@ -218,8 +218,39 @@ fn check_site(gpu: &mut Gpu, x: i64, z: i64, site: &str, cache: &Path) -> Result
     let relit = capture(&scene, "relit")?;
     scene.apply(switch(true))?;
     let off = capture(&scene, "off")?;
+    // Fill the wrapped cell with distant lights. The same warm light
+    // must survive both the short list (including its second word) and
+    // the complete tree when the list cannot represent all candidates.
+    let mut comparisons = Vec::new();
+    for n in [12, 28] {
+        let extra = (0..24)
+            .map(|i| voxel_engine::local_light::PointLight {
+                position: [(x - 128 + 5) as f64, 4., (z + if i < n { 2 } else { 32 }) as f64],
+                radius_m: 8.,
+                color: [0., 1., 0.],
+                intensity: 55.,
+            })
+            .collect::<Vec<_>>();
+        scene.set_generated_lights(&extra)?;
+        scene.apply(switch(false))?;
+        let visible = capture(&scene, &format!("neighbours-{n}"))?;
+        scene.set(rig, &pose(-4))?;
+        let hidden = capture(&scene, &format!("moved-{n}"))?;
+        comparisons.push((visible, hidden));
+        scene.apply(switch(true))?;
+        scene.set(rig, &pose(0))?;
+        scene.set_generated_lights(&[])?;
+        capture(&scene, &format!("clear-{n}"))?;
+    }
     renderer.destroy(gpu);
     world.destroy(gpu);
+    for (visible, hidden) in comparisons {
+        for (a, b) in [(lit, visible), (blocked, hidden)] {
+            for (x, y) in a.iter().flatten().zip(b.iter().flatten()) {
+                assert!((x - y).abs() < 5., "{site} light lists {a:?} vs {b:?}");
+            }
+        }
+    }
     // Mean encoded RGB over the same 49 neutral plaster pixels in every state.
     for (i, surface) in [(1, "floor"), (0, "wall")] {
         let warm = lit[i][0] - dark[i][0];

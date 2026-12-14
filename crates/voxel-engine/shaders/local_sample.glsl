@@ -14,8 +14,29 @@ vec3 sampleLocalLights(vec3 surface, vec3 n, vec3 faceNormal, float cell, bool f
     float voxelM = VOXEL_M * scale;
     vec3 point = (farTree ? surface - pc.farAt.xyz : surface) * voxelM;
     vec3 result = vec3(0);
-    for (uint i = 0u; i < pc.localLights.x;) {
-        LightNode node = lamps[i++];
+    // Same order and radius tests as the BVH. The list count is
+    // followed by fifteen 16-bit indices. A longer list or an
+    // unrepresentable coordinate falls back to the entire tree.
+    uint end = pc.localLights.x;
+    bool listed = (pc.localLights.w & 2u) != 0u && all(lessThan(abs(point), vec3(2.e7)));
+    uvec4 low, high;
+    if (listed) {
+        uvec3 q = uvec3(ivec3(floor(point * 0.25))) & uvec3(31, 7, 31);
+        uint tile = end + q.x + 32u * (q.y + 8u * q.z);
+        low = floatBitsToUint(lamps[tile].a);
+        high = floatBitsToUint(lamps[tile].b);
+        uint count = low.x & 65535u;
+        listed = count <= 15u;
+        if (listed) end = count;
+    }
+    for (uint i = 0u; i < end;) {
+        uint index = i++;
+        if (listed) {
+            uint lane = (i >> 1u) & 3u;
+            uint word = i < 8u ? low[lane] : high[lane];
+            index = (word >> ((i & 1u) * 16u)) & 65535u;
+        }
+        LightNode node = lamps[index];
         if (node.a.w == 0.0) {
             if (any(lessThan(point, node.a.xyz)) || any(greaterThan(point, node.b.xyz)))
                 i = floatBitsToUint(node.b.w);

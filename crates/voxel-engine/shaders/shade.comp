@@ -463,7 +463,7 @@ void main() {
             + skyAmbient(n) * skyVis + bounce;
         if (cached) {
 #ifdef BODY_REFLECTIONS
-            if (bodyPointLights && pc.localLights.w != 0u && !clear && any(greaterThan(incoming, vec3(0.)))) {
+            if (bodyPointLights && (pc.localLights.w & 1u) != 0u && !clear && any(greaterThan(incoming, vec3(0.)))) {
                 bool foliage = kind == 2u || (kind == 3u && (materials[g.g >> 24].flags & 1u) != 0u);
                 incoming = terrainBodyLighting(dir, t, n, foliage, g.a, g.b, incoming);
             }

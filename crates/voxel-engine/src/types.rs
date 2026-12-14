@@ -123,7 +123,8 @@ pub struct FrameParams {
     /// swash is bent by, at the detailed tree's corner (radians:
     /// particle.vert). w = ticks since a gradual sun change, plus one.
     pub phase: [f32; 4],
-    /// Local-light BVH node count, cache generation, emissive-material flag.
+    /// Local-light BVH node count, cache generation, indirect lighting flags,
+    /// and query flags (bit 0 for body shadows, bit 1 for spatial lists).
     pub local_lights: [u32; 4],
     /// Origin and stride of the recovery rays in the geometry buffer.
     pub hole_rect: [u32; 4],

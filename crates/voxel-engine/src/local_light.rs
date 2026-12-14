@@ -4,6 +4,8 @@
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
 
+mod bins;
+pub(crate) use bins::Bins;
 mod edit;
 mod motion;
 mod blockers;
