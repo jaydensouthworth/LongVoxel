@@ -27,6 +27,13 @@ impl Step {
     }
 
     #[inline]
+    fn yielding(&self) -> bool {
+        self.inverse_mass > 0.
+            && self.travel.x <= 0.
+            && (self.travel.x < 0. || self.travel.y.abs() > 0.045)
+    }
+
+    #[inline]
     fn shift(&mut self, v: Vec2) {
         let local = Vec2::new(self.forward.dot(v), self.forward.perp_dot(v));
         self.travel = (self.travel + local).clamp(self.low, self.high);
@@ -198,7 +205,14 @@ impl Traffic {
                 let b = &mut left[j as usize];
                 let mut d = a.world() - b.world();
                 let range = a.radius + b.radius;
-                if pass == 0 && d.length_squared() < (range + 0.24).powi(2) {
+                // A pedestrian deliberately backing around someone
+                // has already chosen a gap. Resolve collisions normally,
+                // but do not cancel a retreat with a passing suggestion.
+                if pass == 0
+                    && d.length_squared() < (range + 0.24).powi(2)
+                    && !a.yielding()
+                    && !b.yielding()
+                {
                     // A head-on pair has no lateral normal. Break the
                     // symmetry before contact, also at a stopped obstacle.
                     // On offset paths the two right edges can coincide.
@@ -500,6 +514,26 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn stepping_back_for_a_wider_pass_preserves_the_chosen_side() {
+        for sign in [-1., 1.] {
+            let mut walker = walk(0., 1.);
+            walker.travel = Vec2::new(-0.051, sign * 0.078);
+            let mut other = walk(0.704, -1.);
+            other.at.y = 0.16 * sign;
+            other.travel = Vec2::ZERO;
+            other.inverse_mass = 0.;
+            let mut pair = [walker, other];
+            Traffic::default().resolve(&mut pair, 4);
+            assert_eq!(pair[0].travel, walker.travel);
+            // A voluntary retreat must still stop at a solid obstacle.
+            other.at = -Vec2::X * (walker.radius + other.radius);
+            pair = [walker, other];
+            Traffic::default().resolve(&mut pair, 4);
+            assert!(pair[0].world().distance(other.at) > 0.639);
+        }
+    }
+
     #[test]
     fn decks_and_distant_groups_are_independent() {
         let mut pair = [walk(-0.21, 1.), walk(0.21, -1.), walk(-20000., 1.)];
