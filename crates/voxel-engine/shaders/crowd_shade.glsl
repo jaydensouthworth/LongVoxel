@@ -22,7 +22,7 @@ vec3 decodeNormal(uint encoded) {
     return normalize(n);
 }
 
-vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occlusion, float sky) {
+vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occlusion, vec3 opening) {
 #ifdef NEAR_RECEIVE
     // Evaluate derivatives on the full quad before a depth rejection.
     // The actual receiver plane can differ from its shading normal.
@@ -63,8 +63,12 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
                 finishEdge(grain,normal,m.albedo,m.roughness,wrap);
 #endif
         }
-        sky = 0.14 + 0.86 * sky;
     }
+    // Keep the key on the side facing the opening. The sky blocked
+    // by architecture is partly replaced by diffuse light returning
+    // from the ground, using the same ground term as moving bodies.
+    float sky = clamp(opening.y + dot(normal.xz,opening.xz)*1.11,0.,1.);
+    vec3 bounce = pc.ambDown.rgb * (0.52 * (1.-sky));
     float direct = max(0., dot(normal,pc.sun.xyz)+wrap)/(1.+wrap);
     float sunMask = visibility;
 #ifdef NEAR_RECEIVE
@@ -77,7 +81,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     vec3 local = vec3(0.);
     if (crowdPointLights && pc.localLights.x>0u)
         local = sampleLocalLights(p,normal,normal,1.,false,false);
-    vec3 energy = skyAmbient(normal) * sky + pc.sunColor.rgb * direct + local;
+    vec3 energy = skyAmbient(normal) * sky + bounce + pc.sunColor.rgb * direct + local;
     vec3 colour = energy * m.albedo;
     if (finish) colour += highlight(m,normal,-relative/distanceM,sunMask,sky,local);
     colour *= 1. - occlusion;

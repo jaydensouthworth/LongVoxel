@@ -7,7 +7,7 @@ layout(location=2) flat in uint imageOffset;
 layout(location=3) flat in uint style;
 layout(location=4) flat in vec2 heading;
 layout(location=5) flat in vec3 eye;
-layout(location=7) in float sky;
+layout(location=7) in vec3 sky;
 void main() {
     uint pixel = texelOf(imageOffset,uv);
     if (pixel==0u) discard;

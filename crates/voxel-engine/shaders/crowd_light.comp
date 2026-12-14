@@ -11,36 +11,48 @@
 layout(local_size_x=32) in;
 layout(std430,set=1,binding=3) writeonly buffer Lighting {uint sunlight[];};
 shared uint lit[32];
-shared uint visibleSky[32];
+shared ivec3 visibleSky[32];
 
 // Fixed world-space sky quadrature. A sub-32-pixel silhouette covers
 // fewer than four pixels per vertical sun layer. Its view shader already
 // tests the sun at both ends, so only the overhead probes are needed.
-uint openSky(vec3 center, uint id, uint levels, float height) {
-    float n = float(id % levels);
-    float angle = n * 2.39996323;
-    float y = sqrt((n+0.5)/float(levels));
-    float radius = sqrt(max(0.,1.-y*y));
+// Pair opposite azimuths so an unobstructed sky has exactly zero
+// horizontal moment. Include the low directions that light a vertical
+// face through an opening, even when the overhead rays hit the roof.
+ivec3 openSky(vec3 center, uint id, uint levels, float height) {
+    float ring = float((id % levels) >> 1u);
+    float angle = ring * 2.39996323;
+    float y = (2.*ring+1.) / float(levels);
+    float radius = sqrt(max(0.,1.-y*y)) * ((id & 1u)==0u ? 1. : -1.);
     vec3 dir = vec3(radius*cos(angle),y,radius*sin(angle));
     vec3 point = pc.pos.xyz + center;
     point.y += (id<levels ? -0.7 : 0.7)*height;
-    return uint(traceOcc(0u,pc.misc.y,point/VOXEL_M,dir,0.15,0.25,288.,1.,false)>0.5);
+    float v = traceOcc(0u,pc.misc.y,point/VOXEL_M,dir,0.15,0.25,288.,1.,false);
+    return v > 0.5 ? ivec3(round(3. * dir.x),1,round(3. * dir.z)) : ivec3(0);
+}
+
+// Same one word per actor as a visibility mask. Each 16-bit field
+// stores a count and the two signed horizontal components.
+uint skylight(uint start, uint levels) {
+    ivec3 sum = ivec3(0);
+    for (uint i=0;i<levels;i++) sum += visibleSky[start+i];
+    uvec3 q = uvec3(clamp(sum * int(16u / levels),-15,16) + ivec3(15,0,15));
+    return q.x | (q.y<<5u) | (q.z<<10u);
 }
 
 void distantSky(uint id) {
     uint offset = gl_WorkGroupID.x*4u + (id>>3u);
     uint index = cp.first + offset;
     uint ray = id & 7u;
-    uint sampleMask = 0u;
+    ivec3 sampleMask = ivec3(0);
     if (offset < cp.phases) {
         vec3 center = units[index].position + vec3(0.,cp.centerY*units[index].scale,0.);
-        sampleMask = (openSky(center,ray,4u,cp.extent.y*units[index].scale)*15u) << (ray*4u);
+        sampleMask = openSky(center,ray,4u,cp.extent.y*units[index].scale);
     }
     visibleSky[id] = sampleMask;
     barrier();
     if (offset < cp.phases && ray==0u) {
-        uint mask = 0u;
-        for (uint i=0;i<8u;i++) mask |= visibleSky[id+i];
+        uint mask = skylight(id,4u) | (skylight(id+4u,4u)<<16u);
         sunlight[sunlight.length()/2 + index] = mask;
     }
 }
@@ -57,11 +69,10 @@ void main() {
     // model under a lintel. The samples stay fixed in world directions
     // as the actor or camera turns and need no per-frame history.
     if (hasPaint()) {
-        visibleSky[id] = openSky(center,id,16u,cp.extent.y*units[index].scale)<<id;
+        visibleSky[id] = openSky(center,id,16u,cp.extent.y*units[index].scale);
         barrier();
         if (id==0u) {
-            uint mask = 0;
-            for (int i=0;i<32;i++) mask |= visibleSky[i];
+            uint mask = skylight(0u,16u) | (skylight(16u,16u)<<16u);
             sunlight[sunlight.length()/2 + index] = mask;
         }
     }
