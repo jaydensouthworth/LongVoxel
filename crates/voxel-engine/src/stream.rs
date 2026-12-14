@@ -32,6 +32,9 @@
 //! where a caller says a place of the world (`Streamer::rebuild`,
 //! `clearance_vox`, `submerged`).
 
+mod probe;
+use probe::{uniform_cut, ProbeCut, SlotCache, Slots};
+
 use crate::material::MaterialRegistry;
 use crate::source::VoxelSource;
 use crate::window::Windowed;
@@ -40,7 +43,7 @@ use crate::world::{
     oct_encode, sample_cut, subdivide, submerged, top_mean, BNode, BuildParams, GpuNode, PrefabTable,
     META_HOMOG, META_LEAF, META_SWAY, RES_EXACT,
 };
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -733,6 +736,29 @@ struct Key {
     size: i64,
 }
 
+impl Key {
+    /// The node containing this non-root block, and its slot there.
+    fn parent_slot(self) -> (Self, u64) {
+        let size = self.size * 4;
+        let origin = self.origin.map(|o| o & !(size - 1));
+        let bit = 1u64 << slot_index(self.origin, self.size);
+        (Self { tree: self.tree, origin, size }, bit)
+    }
+
+    fn child(self, bit: u32) -> Self {
+        let size = self.size / 4;
+        let origin = [0, 1, 2].map(|i| self.origin[i] + ((bit >> (2 * i)) & 3) as i64 * size);
+        Self { tree: self.tree, origin, size }
+    }
+}
+
+/// At each level two bits of each coordinate select the child. All
+/// block sizes are powers of four and every parent is grid-aligned.
+fn slot_index(origin: [i64; 3], size: i64) -> u32 {
+    let [x, y, z] = origin.map(|o| (o >> size.trailing_zeros()) as u32 & 3);
+    x | (y << 2) | (z << 4)
+}
+
 impl std::hash::Hash for Key {
     fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
         h.write_u64(self.origin[0] as u64 ^ ((self.tree as u64) << 56));
@@ -774,105 +800,60 @@ type SlotMap = HashMap<Key, u64, std::hash::BuildHasherDefault<KeyHasher>>;
 /// Slots, each with the size of cell (tree units) it was last looked into
 /// with.
 type LookMap = HashMap<Key, i64, std::hash::BuildHasherDefault<KeyHasher>>;
-type KeySet = HashSet<Key, std::hash::BuildHasherDefault<KeyHasher>>;
 
-/// What the source has said of nodes' empty slots
-/// (`VoxelSource::kept_slots`), kept: the planner looks through the same
-/// nodes pass after pass while a threshold goes by them, and asking
-/// each time was two thirds of a pass. In parts, each behind a lock of
-/// its own - nodes are looked through on several threads.
-#[derive(Clone, Copy, Default)]
-struct Slots {
-    kept: u64,
-    // A probe with the same cut through an unchanged source has the
-    // same answer. Keep only uniform cuts. A slot crossing an LOD
-    // boundary can gain a branch when that boundary moves within it.
-    empty: [u64; 4],
+/// Coarsening a million blocks behind the camera should not tie up
+/// the planner inserting a million separate tasks. Siblings share a
+/// single mask until chosen. Only the blocks in a batch need tasks.
+#[derive(Default)]
+struct Coarsening {
+    slots: SlotMap,
+    count: usize,
 }
 
-/// Level of a subtree in which *all* leaves would be sampled with
-/// the same cell size. A true voxel is the smallest possible cell.
-fn uniform_cut(near: f64, far: f64, slot_cell: f64) -> Option<usize> {
-    for (i, cell) in [1., 4., 16., 64.].into_iter().enumerate() {
-        if cell >= slot_cell {
-            break;
-        }
-        // For a single split the parent alone chooses to subdivide,
-        // from its nearest point. Every child then stops (at size 4,
-        // or because even the nearest child is too far to split).
-        // Deeper cuts must guarantee that *all* parents subdivide.
-        let split = if 4. * cell == slot_cell { near } else { far };
-        if (i == 0 || cell < near) && split <= 4. * cell {
-            return Some(i);
-        }
-    }
-    None
-}
-
-type SlotPart = std::sync::Mutex<HashMap<Key, Slots, std::hash::BuildHasherDefault<KeyHasher>>>;
-struct SlotCache {
-    parts: Vec<SlotPart>,
-}
-
-impl SlotCache {
-    fn new() -> Self {
-        Self { parts: (0..64).map(|_| Default::default()).collect() }
+impl Coarsening {
+    fn add(&mut self, parent: Key, bits: u64) {
+        let waiting = self.slots.entry(parent).or_default();
+        self.count += (bits & !*waiting).count_ones() as usize;
+        *waiting |= bits;
     }
 
-    fn part(&self, key: Key) -> &SlotPart {
-        use std::hash::{Hash, Hasher};
-        let mut h = KeyHasher::default();
-        key.hash(&mut h);
-        &self.parts[(h.finish() >> 20) as usize % self.parts.len()]
-    }
-
-    fn get(&self, key: Key, ask: impl FnOnce() -> Slots) -> Slots {
-        let part = self.part(key);
-        if let Some(&m) = part.lock().unwrap().get(&key) {
-            return m;
-        }
-        let slots = ask();
-        let mut part = part.lock().unwrap();
-        if part.len() >= 1 << 15 {
-            part.clear();
-        }
-        part.insert(key, slots);
-        slots
-    }
-
-    fn record(&self, parent: Key, bit: u64, level: usize) {
-        if let Some(slots) = self.part(parent).lock().unwrap().get_mut(&parent) {
-            slots.empty[level] |= bit;
-        }
-    }
-
-    // Keys are in window coordinates. A shift drops the cache. For
-    // edits invalidate the intersecting entries (including ancestors),
-    // bounding the work for world-sized operations.
-    fn invalidate(&mut self, tree: u8, edge: i64, lo: [i64; 3], hi: [i64; 3]) {
-        let mut size = 64;
-        let mut budget = 1024;
-        let min = lo.map(|x| x.max(0));
-        let max = hi.map(|x| x.min(edge - 1));
-        if (0..3).any(|i| min[i] > max[i]) {
-            return;
-        }
-        while size <= edge {
-            for z in min[2] / size..=max[2] / size {
-                for y in min[1] / size..=max[1] / size {
-                    for x in min[0] / size..=max[0] / size {
-                        if budget == 0 {
-                            *self = Self::new();
-                            return;
-                        }
-                        let key = Key { tree, size, origin: [x * size, y * size, z * size] };
-                        self.part(key).lock().unwrap().remove(&key);
-                        budget -= 1;
-                    }
+    fn remove(&mut self, key: Key) {
+        let (parent, bit) = key.parent_slot();
+        if let Some(waiting) = self.slots.get_mut(&parent) {
+            if *waiting & bit != 0 {
+                self.count -= 1;
+                *waiting &= !bit;
+                if *waiting == 0 {
+                    self.slots.remove(&parent);
                 }
             }
-            size *= 4;
         }
+    }
+
+    fn forget(&mut self, tree: u8) {
+        self.slots.retain(|key, bits| {
+            if key.tree == tree {
+                self.count -= bits.count_ones() as usize;
+                return false;
+            }
+            true
+        });
+    }
+
+    fn first(&self, n: usize) -> Vec<Task> {
+        let mut tasks = Vec::with_capacity(n.min(self.count));
+        for (&parent, &bits) in &self.slots {
+            let mut mask = bits;
+            while mask != 0 {
+                if tasks.len() == n {
+                    return tasks;
+                }
+                let key = parent.child(mask.trailing_zeros());
+                mask &= mask - 1;
+                tasks.push(Task { key, kind: Kind::Coarsen, prio: 0., levels: 0, cell: 0., kids: 0, probes: 0 });
+            }
+        }
+        tasks
     }
 }
 
@@ -904,6 +885,8 @@ const SEEN_FIRST: f32 = 4.0;
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
     Refine,
+    /// The planner reports child masks. Selection expands only one
+    /// batch at a time to the individual blocks that will be sampled.
     Coarsen,
     /// Build an empty slot at a finer level. Content sources promise that
     /// a region empty at a coarse resolution is empty at finer ones, but a
@@ -933,7 +916,8 @@ enum Kind {
 struct Task {
     key: Key,
     kind: Kind,
-    /// `RefineKids`: which children (bit = x + 4y + 16z).
+    /// Which children (bit = x + 4y + 16z) for `RefineKids` and
+    /// grouped `Coarsen` plans. Zero on all individual tasks.
     kids: u64,
     /// Missing siblings to build at the full target resolution.
     probes: u64,
@@ -944,6 +928,32 @@ struct Task {
     /// Refine: the cell size (tree units) the block is known at - with
     /// the block's distance, how wrong it is now.
     cell: f32,
+}
+
+impl Task {
+    fn blocks(&self) -> usize {
+        ((self.kids | self.probes).count_ones() as usize).max(1)
+    }
+
+    /// Keep the children actually met by rays plus their face neighbours
+    /// in this batch. A neighbouring probe may be the continuation of
+    /// the same surface. The remaining siblings keep their place in
+    /// the queue with the same cut and full set of probes.
+    fn defer_siblings(&mut self, seen: u64) -> Option<Task> {
+        let visible = self.kids & seen;
+        if visible == 0 {
+            return None;
+        }
+        let mut keep = visible;
+        for (axis, faces) in crate::world::FACE_CELLS.chunks_exact(2).enumerate() {
+            let shift = 1 << (2 * axis);
+            keep |= ((visible & !faces[0]) >> shift) | ((visible & !faces[1]) << shift);
+        }
+        let later = Task { kids: self.kids & !keep, probes: self.probes & !keep, ..*self };
+        self.kids &= keep;
+        self.probes &= keep;
+        (later.kids | later.probes != 0).then_some(later)
+    }
 }
 
 /// Counters the application can show.
@@ -1176,7 +1186,7 @@ impl Streamer {
             normal_hysteresis: init.hysteresis.unwrap_or(COARSEN_HYSTERESIS),
             reserving: false,
             pending: KeyMap::default(),
-            pending_coarsen: KeyMap::default(),
+            pending_coarsen: Coarsening::default(),
             emptied: SlotMap::default(),
             looked: LookMap::default(),
             slots: SlotCache::new(),
@@ -1186,11 +1196,12 @@ impl Streamer {
             last_cam: init.built_for,
             seen_out_of_space: 0,
             seen_spare: empty_seen(),
-            seen: Arc::new([KeySet::default(), KeySet::default()]),
+            seen: [SlotMap::default(), SlotMap::default()],
             rebuild: Vec::new(),
             shortlist: Vec::new(),
             fresh: Vec::new(),
             since_scan: 0,
+            was_behind: false,
             plan_all: false,
             checked_all: false,
             shifted: false,
@@ -1636,40 +1647,61 @@ impl Palette {
     }
 }
 
-/// Path from a tree's root to the node covering exactly `(origin, size)`:
-/// node indices from the root down, or None if no such node exists.
-fn locate(nodes: &[GpuNode], root: u32, root_size: i64, origin: [i64; 3], size: i64) -> Option<Vec<u32>> {
-    let mut path = vec![root];
-    let (mut idx, mut o, mut s) = (root, [0i64; 3], root_size);
+/// Visit the ancestors of an aligned block and the block itself,
+/// ending at its index. Selection needs only the index. Patching
+/// sometimes also needs the path back up to the root.
+fn descend(
+    nodes: &[GpuNode],
+    root: u32,
+    root_size: i64,
+    origin: [i64; 3],
+    size: i64,
+    mut visit: impl FnMut(u32),
+) -> Option<u32> {
+    if origin.iter().any(|&o| o < 0 || o >= root_size || o & (size - 1) != 0) {
+        return None;
+    }
+    let (mut idx, mut s) = (root, root_size);
+    visit(root);
     while s > size {
         let n = &nodes[idx as usize];
         if !is_inner(n) {
             return None;
         }
-        let cell = s / 4;
-        let ci = [0, 1, 2].map(|a| (origin[a] - o[a]) / cell);
-        if ci.iter().any(|&c| !(0..4).contains(&c)) {
-            return None;
-        }
-        let bit = (ci[0] + ci[1] * 4 + ci[2] * 16) as u64;
+        s /= 4;
+        let bit = slot_index(origin, s);
         let mask = mask_of(n);
         if mask & (1 << bit) == 0 {
             return None;
         }
         idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
-        for a in 0..3 {
-            o[a] += ci[a] * cell;
-        }
-        s = cell;
-        path.push(idx);
+        visit(idx);
     }
-    (o == origin && s == size).then_some(path)
+    (s == size).then_some(idx)
 }
 
-/// The deepest existing interior node on the way to region `(origin,
-/// size)` and the child slot of it that leads there: (parent index, bit,
-/// slot origin, slot size, occupied). The slot is the region itself when
-/// its parent exists, otherwise a larger empty region that contains it.
+fn locate(nodes: &[GpuNode], root: u32, root_size: i64, origin: [i64; 3], size: i64) -> Option<u32> {
+    descend(nodes, root, root_size, origin, size, |_| {})
+}
+
+/// At most 32 levels fit in an i64 edge. Keep this scratch on the
+/// stack rather than allocating and growing a vector for each patch.
+fn path_to<'a>(
+    nodes: &[GpuNode],
+    root: u32,
+    root_size: i64,
+    origin: [i64; 3],
+    size: i64,
+    path: &'a mut [u32; 32],
+) -> Option<&'a [u32]> {
+    let mut len = 0;
+    descend(nodes, root, root_size, origin, size, |idx| {
+        path[len] = idx;
+        len += 1;
+    })?;
+    Some(&path[..len])
+}
+
 /// What a tree holds of the voxels `lo..=hi`, as the regions to build
 /// again for them: every block, solid region and prefab link that
 /// reaches into the box, and every empty slot that does (something may
@@ -1723,6 +1755,10 @@ fn touched_by(
     }
 }
 
+/// The deepest existing interior node on the way to region `(origin,
+/// size)` and the child slot of it that leads there: (parent index, bit,
+/// slot origin, slot size, occupied). The slot is the region itself when
+/// its parent exists, otherwise a larger empty region that contains it.
 fn locate_slot(
     nodes: &[GpuNode],
     links: &std::ops::Range<u32>,
@@ -1731,10 +1767,10 @@ fn locate_slot(
     origin: [i64; 3],
     size: i64,
 ) -> Option<(u32, u32, [i64; 3], i64, bool)> {
-    if origin.iter().any(|&o| o < 0 || o + size > root_size) {
+    if size >= root_size || origin.iter().any(|&o| o < 0 || o + size > root_size) {
         return None;
     }
-    let (mut idx, mut o, mut s) = (root, [0i64; 3], root_size);
+    let (mut idx, mut s) = (root, root_size);
     loop {
         let n = &nodes[idx as usize];
         if !is_inner(n) || is_link(n, links) {
@@ -1743,16 +1779,14 @@ fn locate_slot(
             return None;
         }
         let cell = s / 4;
-        let ci = [0, 1, 2].map(|a| (origin[a] - o[a]) / cell);
-        let bit = (ci[0] + ci[1] * 4 + ci[2] * 16) as u32;
-        let co = [0, 1, 2].map(|a| o[a] + ci[a] * cell);
+        let bit = slot_index(origin, cell);
         let mask = mask_of(n);
         let occupied = mask & (1u64 << bit) != 0;
         if cell == size || !occupied {
+            let co = origin.map(|o| o & !(cell - 1));
             return Some((idx, bit, co, cell, occupied));
         }
         idx = n.base + (mask & ((1u64 << bit) - 1)).count_ones();
-        o = co;
         s = cell;
     }
 }
@@ -1786,7 +1820,7 @@ struct PlanCtx<'a> {
     /// what is waiting until they came up to be checked, and counted as
     /// blocks still too coarse on screen.)
     flying: &'a KeyMap,
-    pending_coarsen: &'a KeyMap,
+    pending_coarsen: &'a Coarsening,
     /// Slots a coarsening emptied (`Worker::emptied`).
     emptied: &'a SlotMap,
     /// ... and what the rest of them were looked into with (`Worker::looked`).
@@ -1807,7 +1841,9 @@ struct PlanCtx<'a> {
 }
 
 fn lod_thresholds(ga: f64, hyst: f64) -> Vec<(f64, f64)> {
-    (0..16)
+    // A true voxel never divides. The innermost boundary is where
+    // a four-voxel cell splits into individual voxels.
+    (1..16)
         .flat_map(|k| {
             let s = 4f64.powi(k);
             [(s / ga, s), (s / (ga * hyst), s)]
@@ -1866,6 +1902,13 @@ impl PlanCtx<'_> {
         out: &mut Vec<Task>,
         frontier: &mut Option<&mut Vec<(u32, [i64; 3], i64)>>,
     ) {
+        // Size-four children are exact. They can neither divide nor
+        // coarsen, and missing siblings at this size are never probed
+        // by the planner. The parent already checked the size-16 node
+        // itself. A large move can put millions of these in range.
+        if size <= 16 {
+            return;
+        }
         let n = &nodes[idx as usize];
         let cell = size / 4;
         let ccell = (cell / 4) as f64;
@@ -1899,7 +1942,7 @@ impl PlanCtx<'_> {
         let mut nm = 0;
         if incremental {
             for &(t, s) in near {
-                if s > cell as f64 {
+                if s > ccell {
                     continue;
                 }
                 let lo = (t - delta).max(0.0);
@@ -1927,6 +1970,7 @@ impl PlanCtx<'_> {
         let mut group = self.pending.get(&own)
             .filter(|w| w.kind == Kind::RefineKids)
             .map(|w| Task { kids: 0, probes: 0, ..*w });
+        let mut coarsen = 0u64;
         let mut left = mask;
         while left != 0 {
             // Only what is there: empty stays empty. A block that refining
@@ -1947,7 +1991,7 @@ impl PlanCtx<'_> {
                 for &(lo2, hi2, s) in &mine[..nm] {
                     if d2 <= hi2 && f2 >= lo2 {
                         any = true;
-                        deep |= s <= ccell;
+                        deep |= s <= ccell / 4.;
                     }
                 }
             }
@@ -1964,7 +2008,7 @@ impl PlanCtx<'_> {
                 origin[1] + j as i64 * cell,
                 origin[2] + k as i64 * cell,
             ];
-            let d = aabb_dist(anchor, co, cell);
+            let d = (near2[0][i] + near2[1][j] + near2[2][k]).sqrt();
             let key = Key {
                 tree: tree as u8,
                 origin: co,
@@ -1972,18 +2016,8 @@ impl PlanCtx<'_> {
             };
             if is_inner(c) {
                 if ccell < d * ga * self.hyst {
-                    if !self.pending_coarsen.contains_key(&key) {
-                        out.push(Task {
-                            key,
-                            kind: Kind::Coarsen,
-                            prio: 0.0,
-                            levels: 0,
-                            cell: 0.0,
-                            kids: 0,
-                            probes: 0,
-                        });
-                    }
-                } else if deep {
+                    coarsen |= 1 << bit;
+                } else if deep && cell > 16 {
                     match frontier {
                         // small enough to hand to another thread whole
                         Some(f) if cell <= PLAN_FRONTIER => f.push((cidx, co, cell)),
@@ -1993,17 +2027,7 @@ impl PlanCtx<'_> {
                     }
                 }
             } else if over_resolved(c, cell) && ((cell / 4) as f64) < d * ga * self.hyst {
-                if !self.pending_coarsen.contains_key(&key) {
-                    out.push(Task {
-                        key,
-                        kind: Kind::Coarsen,
-                        prio: 0.0,
-                        levels: 0,
-                        cell: 0.0,
-                        kids: 0,
-                        probes: 0,
-                    });
-                }
+                coarsen |= 1 << bit;
             } else if let Some(sc) = sampled_cell(c, cell) {
                 if sc as f64 >= d * ga {
                     // Rebuild down to one level finer than it is known at.
@@ -2052,6 +2076,20 @@ impl PlanCtx<'_> {
                         });
                     }
                 }
+            }
+        }
+        if coarsen != 0 {
+            coarsen &= !self.pending_coarsen.slots.get(&own).copied().unwrap_or(0);
+            if coarsen != 0 {
+                out.push(Task {
+                    key: own,
+                    kind: Kind::Coarsen,
+                    prio: 0.,
+                    levels: 0,
+                    cell: 0.,
+                    kids: coarsen,
+                    probes: 0,
+                });
             }
         }
         // The slots with nothing in them: empty stays empty - but for
@@ -2124,8 +2162,8 @@ impl PlanCtx<'_> {
                     let mut slots = Slots { kept, ..Default::default() };
                     if let Some(&cut) = self.initial.get(tree) {
                         // This node was subdivided in the incoming tree.
-                        // Its missing children were sampled too. Reuse only
-                        // proofs wholly inside one of that tree's LOD rings.
+                        // Its missing children were sampled too. A uniform
+                        // cut needs just a bit, a mixed one its anchor.
                         let mut absent = kept & !mask;
                         while absent != 0 {
                             let bit = absent.trailing_zeros() as usize;
@@ -2135,6 +2173,8 @@ impl PlanCtx<'_> {
                             let f = (far2[0][i] + far2[1][j] + far2[2][k]).sqrt();
                             if let Some(level) = uniform_cut(d * cut, f * cut, ccell) {
                                 slots.empty[level] |= 1 << bit;
+                            } else if cell >= 64 && d * cut <= ccell {
+                                self.slots.mixed(own.child(bit as u32), *anchor, cut);
                             }
                         }
                     }
@@ -2170,34 +2210,40 @@ impl PlanCtx<'_> {
                 // one: a slot looked into only so far and found empty
                 // was left empty for good)
                 let whole = |w: &Task| w.kind == Kind::Probe && w.levels == u32::MAX;
-                if self.pending.get(&key).is_some_and(whole) || self.flying.get(&key).is_some_and(whole) {
+                // A queued probe uses the latest camera. A probe in
+                // flight is already cut for the previous one. Keep a
+                // crossing found while it runs, even when it comes
+                // back empty (no changed node to schedule a recheck).
+                if self.pending.get(&key).is_some_and(whole)
+                    || (!incremental && self.flying.get(&key).is_some_and(whole))
+                {
                     continue;
                 }
                 let d = (near2[0][i] + near2[1][j] + near2[2][k]).sqrt();
-                if kept >> bit & 1 != 0 {
+                let known_cell = if kept >> bit & 1 != 0 {
                     let far = (far2[0][i] + far2[1][j] + far2[2][k]).sqrt();
-                    if uniform_cut(d * ga, far * ga, ccell)
-                        .is_some_and(|level| slots.empty[level] >> bit & 1 != 0)
-                    {
+                    let cut = ProbeCut::At { anchor: *anchor, angle: ga };
+                    let Some(known) = self.slots.needed(key, &slots, 1 << bit, cut, d * ga, far * ga) else {
                         continue;
-                    }
-                }
-                // (a slot that is here only for having been found empty:
-                // not unless it is near enough for finer cells than it
-                // was last looked into with - `Worker::looked`)
-                if kept >> bit & 1 == 0 {
+                    };
+                    known
+                } else {
+                    // A slot known only for having been found empty:
+                    // not unless it is near enough for finer cells than
+                    // it was last looked into with (`Worker::looked`).
                     let with = self.looked.get(&key).map_or(ccell, |&c| c as f64);
                     if with < d * ga {
                         continue;
                     }
-                }
+                    with
+                };
                 // (Tried, 2026-12-09: built as it would be kept - at the
                 // coarsening's angle, which coming nearer is that margin
                 // early - and three times as urgent as a refinement, so
                 // that a block that shows nothing is there before it is
                 // wanted. More of the moving picture was behind for it,
                 // not less: see `KEEP_EMPTY_TO` in place.rs.)
-                let prio = (ccell / (d * ga).max(1e-9)) as f32;
+                let prio = (known_cell / (d * ga).max(1e-9)) as f32;
                 // Batch missing siblings at the last two resolutions.
                 // Each still gets a full probe, independent of the depth
                 // of the refinements. Keep potentially large subtrees
@@ -2209,7 +2255,7 @@ impl PlanCtx<'_> {
                         kids: 0,
                         probes: 0,
                         levels: 1,
-                        cell: ccell as f32,
+                        cell: known_cell as f32,
                         prio,
                     });
                     g.probes |= 1u64 << bit;
@@ -2221,7 +2267,7 @@ impl PlanCtx<'_> {
                     kind: Kind::Probe,
                     prio,
                     levels: u32::MAX,
-                    cell: 0.0,
+                    cell: known_cell as f32,
                     kids: 0,
                     probes: 0,
                 });
@@ -2229,10 +2275,13 @@ impl PlanCtx<'_> {
         }
         if let Some(mut g) = group {
             // (what is already waiting is not reported again)
-            for w in [self.pending.get(&own), self.flying.get(&own)].into_iter().flatten() {
+            for (tasks, in_flight) in [(self.pending, false), (self.flying, true)] {
+                let Some(w) = tasks.get(&own) else { continue };
                 if w.kind == Kind::RefineKids && w.levels == g.levels && w.cell == g.cell {
                     g.kids &= !w.kids;
-                    g.probes &= !w.probes;
+                    if !incremental || !in_flight {
+                        g.probes &= !w.probes;
+                    }
                 }
             }
             if g.kids | g.probes != 0 {
@@ -2287,7 +2336,7 @@ struct Worker {
     /// Coarsening waits apart from everything else: there is usually a lot
     /// of it, none of it urgent, and the urgent work must not have to wade
     /// through it every pass.
-    pending_coarsen: KeyMap,
+    pending_coarsen: Coarsening,
     /// The slots that came back empty from being made coarse, and not
     /// because the source keeps what is in them out of cells that size
     /// (`VoxelSource::kept_empty`, which is asked each time): a block
@@ -2346,8 +2395,9 @@ struct Worker {
     last_cam: [f64; 3],
     seen_out_of_space: u64,
     /// What rays met too coarse, as of the last two times the renderer
-    /// said (`Streamer::set_seen`).
-    seen: Arc<[KeySet; 2]>,
+    /// said (`Streamer::set_seen`). Each block is also marked in its
+    /// parent's mask so a grouped task can prioritise just those slots.
+    seen: [SlotMap; 2],
     seen_spare: SeenCells,
     /// Node indices of the shared prefab subtrees: an interior node whose
     /// children lie in here is a link, and neither it nor anything below
@@ -2362,6 +2412,8 @@ struct Worker {
     /// ... and what has been added since.
     fresh: Vec<Key>,
     since_scan: u32,
+    /// An oversized block on screen was due on the previous pass.
+    was_behind: bool,
     /// The whole tree is to be planned from scratch: nothing is assumed
     /// about what earlier plans found. Set when work was lost (no memory
     /// for it), and once whenever the streamer runs out of things to do,
@@ -2624,7 +2676,7 @@ impl Worker {
             // before accepting any changes or window shifts.
             self.plan_all = true;
             self.plan(self.last_cam, &pool);
-            self.checked_all = self.pending.is_empty() && self.pending_coarsen.is_empty();
+            self.checked_all = self.pending.is_empty() && self.pending_coarsen.count == 0;
         } else {
             self.initial.clear();
         }
@@ -2718,7 +2770,7 @@ impl Worker {
             self.shared
                 .stats
                 .pending
-                .store(self.pending.len() + self.pending_coarsen.len(), Ordering::Relaxed);
+                .store(self.pending.len() + self.pending_coarsen.count, Ordering::Relaxed);
             // The batch sent off a pass ago was generated while this one
             // was planned and selected: it is taken in, and this one sent
             // off - in which order, depends on whether the camera travels.
@@ -2762,6 +2814,8 @@ impl Worker {
                     self.land(results, cam, built_for, id);
                     landed = true;
                 }
+                // At rest the next batch is already in flight. Its
+                // keys must survive until that batch lands.
                 for k in &keys {
                     self.flying.remove(k);
                 }
@@ -2840,6 +2894,7 @@ impl Worker {
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         let (trees, reg, ga) = (self.trees.clone(), self.registry.clone(), self.gen_angle);
         let shared = self.shared.clone();
+        let slots = self.slots.clone();
         gen_pool.spawn(move || {
             use rayon::prelude::*;
             let t0 = std::time::Instant::now();
@@ -2858,47 +2913,34 @@ impl Worker {
                 .with_max_len(16)
                 .flat_map_iter(|t| {
                     let tree = &trees[t.key.tree as usize];
+                    let params = BuildParams {
+                        depth: tree.depth,
+                        anchor_vox: tree.anchor(cam),
+                        gen_angle: ga,
+                        prefabs: tree.prefabs.clone(),
+                    };
                     if t.kind == Kind::RefineKids {
                         // each child named, as a refinement of its own
-                        let cs = t.key.size / 4;
-                        return (0..64i64)
+                        return (0..64u32)
                             // Y varies fastest to reuse vertical spans in the source.
                             .map(|i| (i & 48) | (i & 3) << 2 | ((i >> 2) & 3))
                             .filter(|b| (t.kids | t.probes) >> b & 1 == 1)
                             .map(|b| {
-                                let probe = t.probes >> b & 1 != 0;
-                                let o = [
-                                    t.key.origin[0] + (b & 3) * cs,
-                                    t.key.origin[1] + ((b >> 2) & 3) * cs,
-                                    t.key.origin[2] + (b >> 4) * cs,
-                                ];
+                                let missing = t.probes >> b & 1 != 0;
+                                let key = t.key.child(b);
                                 let kid = Task {
-                                    key: Key {
-                                        tree: t.key.tree,
-                                        origin: o,
-                                        size: cs,
-                                    },
-                                    kind: if probe { Kind::Probe } else { Kind::Refine },
-                                    levels: if probe { u32::MAX } else { t.levels },
+                                    key,
+                                    kind: if missing { Kind::Probe } else { Kind::Refine },
+                                    levels: if missing { u32::MAX } else { t.levels },
                                     kids: 0,
                                     probes: 0,
                                     ..t
                                 };
-                                let build = if probe { build_node } else { subdivide };
-                                let node = build(
-                                    tree.source.as_ref(),
-                                    &BuildParams {
-                                        depth: tree.depth,
-                                        anchor_vox: tree.anchor(cam),
-                                        gen_angle: ga,
-                                        prefabs: tree.prefabs.clone(),
-                                    },
-                                    reg,
-                                    o,
-                                    cs,
-                                    kid.levels,
-                                    None,
-                                );
+                                let node = if missing {
+                                    slots.build(&kid, tree.source.as_ref(), &params, reg)
+                                } else {
+                                    subdivide(tree.source.as_ref(), &params, reg, key.origin, key.size, kid.levels, None)
+                                };
                                 (kid, node)
                             })
                             .collect::<Vec<_>>();
@@ -2907,12 +2949,7 @@ impl Worker {
                         Kind::RefineKids => unreachable!(),
                         Kind::Refine => subdivide(
                             tree.source.as_ref(),
-                            &BuildParams {
-                                depth: tree.depth,
-                                anchor_vox: tree.anchor(cam),
-                                gen_angle: ga,
-                                prefabs: tree.prefabs.clone(),
-                            },
+                            &params,
                             reg,
                             t.key.origin,
                             t.key.size,
@@ -2922,20 +2959,7 @@ impl Worker {
                         Kind::Coarsen => {
                             sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
                         }
-                        Kind::Probe | Kind::Rebuild => build_node(
-                            tree.source.as_ref(),
-                            &BuildParams {
-                                depth: tree.depth,
-                                anchor_vox: tree.anchor(cam),
-                                gen_angle: ga,
-                                prefabs: tree.prefabs.clone(),
-                            },
-                            reg,
-                            t.key.origin,
-                            t.key.size,
-                            t.levels,
-                            None,
-                        ),
+                        Kind::Probe | Kind::Rebuild => slots.build(&t, tree.source.as_ref(), &params, reg),
                     };
                     vec![(t, node)]
                 })
@@ -2971,7 +2995,7 @@ impl Worker {
                 let metres = aabb_dist(&anchor, origin, size) / desc.units_per_m;
                 let prio = (1e38 / (1.0 + metres.ln_1p())) as f32;
                 let key = Key { tree, origin, size };
-                self.pending_coarsen.remove(&key);
+                self.pending_coarsen.remove(key);
                 self.pending.insert(
                     key,
                     Task { key, kind: Kind::Rebuild, prio, levels: u32::MAX, cell: 0.0, kids: 0, probes: 0 },
@@ -3272,7 +3296,7 @@ impl Worker {
             }
             k.tree != t
         });
-        self.pending_coarsen.retain(|k, _| k.tree != t);
+        self.pending_coarsen.forget(t);
         self.shortlist.retain(|k| k.tree != t);
         self.fresh.retain(|k| k.tree != t);
         self.recheck.retain(|k| k.tree != t);
@@ -3285,7 +3309,8 @@ impl Worker {
         // drawn before this shift's packet is - says the corner it was
         // drawn at, and is put where it is when it is taken:
         // `set_seen`.)
-        self.seen = Arc::new([KeySet::default(), KeySet::default()]);
+        self.seen = [SlotMap::default(), SlotMap::default()];
+        self.was_behind = false;
         // (LV_SHIFT_FORGETS: the slots a coarsening emptied dropped with
         // the rest, to see what they are kept for)
         let forgets = std::env::var_os("LV_SHIFT_FORGETS").is_some();
@@ -3561,16 +3586,15 @@ impl Worker {
                         // ... and the cells of the level it was sent to
                         let sent_to = if t.levels >= 24 { 1 } else { (t.key.size >> (2 * (t.levels + 1))).max(1) };
                         let with = by_rule.max(sent_to);
-                        let ps = t.key.size * 4;
-                        let parent = Key { tree: t.key.tree, origin: t.key.origin.map(|o| o.div_euclid(ps) * ps), size: ps };
-                        let c = [0, 1, 2].map(|a| (t.key.origin[a] - parent.origin[a]) / t.key.size);
-                        let bit = 1u64 << (c[0] + 4 * c[1] + 16 * c[2]);
+                        let (parent, bit) = t.key.parent_slot();
                         if t.levels == u32::MAX && t.key.size / 4 >= tree.source.keeps_from() {
                             // The diagonal overestimates the far distance,
                             // so any proof made here is conservative.
                             let far = d + 3f64.sqrt() * t.key.size as f64;
                             if let Some(level) = uniform_cut(d * ga, far * ga, (t.key.size / 4) as f64) {
                                 self.slots.record(parent, bit, level);
+                            } else if t.key.size >= 64 && d * ga <= (t.key.size / 4) as f64 {
+                                self.slots.mixed(t.key, tree.anchor(built_for), ga);
                             }
                         }
                         let known = self.emptied.get(&parent).is_some_and(|m| m & bit != 0);
@@ -3747,7 +3771,6 @@ impl Worker {
         }
         self.say_room();
         self.shared.stats.passes.fetch_add(1, Ordering::Relaxed);
-        self.flying.clear();
     }
 
     /// Tell the counters how much of the buffers is in use.
@@ -3842,10 +3865,10 @@ impl Worker {
             let tree = &trees[key.tree as usize];
             for _ in 0..3 {
                 match locate(&nodes, tree.root, tree.size(), key.origin, key.size) {
-                    Some(path) if is_inner(&nodes[*path.last().unwrap() as usize]) => {
+                    Some(idx) if is_inner(&nodes[idx as usize]) => {
                         jobs.push((
                             key.tree as usize,
-                            *path.last().unwrap(),
+                            idx,
                             key.origin,
                             key.size,
                             tree.anchor(cam),
@@ -3916,8 +3939,8 @@ impl Worker {
                 // (... and of its children that are asked for: what each is)
                 if t.kind == Kind::RefineKids {
                     let nodes = shared.nodes.read().unwrap();
-                    if let Some(path) = locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size) {
-                        let n = nodes[*path.last().unwrap() as usize];
+                    if let Some(idx) = locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size) {
+                        let n = nodes[idx as usize];
                         let (mask, cell) = (mask_of(&n), t.key.size / 4);
                         let mut kids = t.kids;
                         while kids != 0 {
@@ -3941,10 +3964,24 @@ impl Worker {
                 continue;
             }
             if t.kind == Kind::Coarsen {
-                self.pending.remove(&t.key);
-                self.pending_coarsen.insert(t.key, t);
+                let mut keep = t.kids;
+                let mut left = keep;
+                while left != 0 && !self.pending.is_empty() {
+                    let bit = left.trailing_zeros();
+                    if let std::collections::hash_map::Entry::Occupied(entry) = self.pending.entry(t.key.child(bit)) {
+                        if entry.get().kind == Kind::Rebuild {
+                            keep &= !(1 << bit);
+                        } else {
+                            entry.remove();
+                        }
+                    }
+                    left &= left - 1;
+                }
+                if keep != 0 {
+                    self.pending_coarsen.add(t.key, keep);
+                }
             } else {
-                self.pending_coarsen.remove(&t.key);
+                self.pending_coarsen.remove(t.key);
                 match self.pending.get_mut(&t.key) {
                     // more children of a parent already waiting
                     Some(w)
@@ -3996,7 +4033,7 @@ impl Worker {
         let (ga, hyst) = (self.gen_angle, self.hysteresis);
         let trees = &self.trees;
         let links = &self.links;
-        // still wanted? refresh the priority while at it
+        // Still wanted? Trim grouped tasks to the children still due.
         let nodes: &[GpuNode] = &nodes;
         let reserve = self.reserving;
         let valid = |t: &mut Task| -> bool {
@@ -4021,11 +4058,11 @@ impl Worker {
                         Some((_, _, so, ss, false)) if so == t.key.origin && ss == t.key.size
                     );
             }
-            let Some(path) = locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size)
+            let Some(idx) = locate(&nodes, tree.root, tree.size(), t.key.origin, t.key.size)
             else {
                 return false;
             };
-            let n = &nodes[*path.last().unwrap() as usize];
+            let n = &nodes[idx as usize];
             if t.kind == Kind::RefineKids {
                 // of the children named: those still there, still known at
                 // that cell and still too coarse
@@ -4035,7 +4072,7 @@ impl Worker {
                 let mask = mask_of(n);
                 let cs = t.key.size / 4;
                 let anchor = tree.anchor(cam);
-                let (mut keep, mut prio) = (0u64, 0f32);
+                let mut keep = 0u64;
                 let mut left = t.kids & mask;
                 while left != 0 {
                     let bit = left.trailing_zeros() as i64;
@@ -4051,27 +4088,19 @@ impl Worker {
                         && sampled_cell(c, cs).is_some_and(|sc| sc as f32 == t.cell && sc as f64 >= d * ga)
                     {
                         keep |= 1u64 << bit;
-                        prio = prio.max((t.cell as f64 / (d * ga).max(1e-9)) as f32);
                     }
                 }
                 t.kids = keep;
                 t.probes &= !mask;
-                t.prio = prio;
                 return keep | t.probes != 0;
             }
             let d = aabb_dist(&tree.anchor(cam), t.key.origin, t.key.size);
             match t.kind {
-                Kind::Refine => match sampled_cell(n, t.key.size) {
-                    Some(sc) if sc as f64 >= d * ga => {
-                        t.prio = (sc as f64 / (d * ga).max(1e-9)) as f32;
-                        true
-                    }
-                    _ => false,
-                },
+                Kind::Refine => sampled_cell(n, t.key.size).is_some_and(|sc| sc as f64 >= d * ga),
                 Kind::Coarsen => {
                     (is_inner(n) || over_resolved(n, t.key.size))
                         && ((t.key.size / 4) as f64) < d * ga * hyst
-                        && path.len() > 1
+                        && idx != tree.root
                 }
                 Kind::Probe | Kind::RefineKids | Kind::Rebuild => unreachable!(),
             }
@@ -4105,7 +4134,7 @@ impl Worker {
         // 300 m/s 5.1-5.4% with five to ten, 7.1% and 8.7% with thirteen
         // and sixteen. At rest it is getting through that counts.
         let cap = if travelling { 6 } else { 10 };
-        let batch_size = ((self.pending.len() + self.pending_coarsen.len() / 4) / 6)
+        let batch_size = ((self.pending.len() + self.pending_coarsen.count / 4) / 6)
             .clamp(BATCH, BATCH * cap);
         // What is waiting to be refined, with its priority as it is *now*:
         // how many pixels its cells span from where the camera is, less if
@@ -4124,7 +4153,9 @@ impl Worker {
             std::mem::swap(&mut *shared.seen.lock().unwrap(), &mut self.seen_spare);
             let (fresh, lots) = &self.seen_spare;
             if !fresh.is_empty() {
-                let mut now = KeySet::default();
+                self.seen.swap(0, 1);
+                let now = &mut self.seen[0];
+                now.clear();
                 let mut lots = lots.iter().copied().peekable();
                 // (how far each tree's window has moved since the frame
                 // the cells in hand were met in: they are cells of the
@@ -4153,31 +4184,35 @@ impl Worker {
                     // the block the cell is one of, and the node that
                     // block is in: a task is one or the other
                     // (`Kind::RefineKids`)
-                    for up in [2, 4] {
-                        now.insert(Key {
-                            tree,
-                            origin: at.map(|v| (v >> (up + lv)) << (up + lv)),
-                            size: 1i64 << (lv + up),
-                        });
-                    }
+                    let key = Key {
+                        tree,
+                        origin: at.map(|v| (v >> (lv + 2)) << (lv + 2)),
+                        size: 1i64 << (lv + 2),
+                    };
+                    let (parent, bit) = key.parent_slot();
+                    now.entry(key).or_default();
+                    *now.entry(parent).or_default() |= bit;
                 }
-                self.seen = Arc::new([now, self.seen[0].clone()]);
             }
         }
-        let met = self.seen.clone();
+        let met = &self.seen;
+        let seen_slots = |key: &Key| {
+            met[0].get(key).copied().unwrap_or_default() | met[1].get(key).copied().unwrap_or_default()
+        };
+        let mut behind = false;
         // how the camera moves (metres a second)
         let vel = shared.motion.lock().unwrap().felt();
         // None: no longer needed. Otherwise the pixels its cells span on
         // screen now, if it is in view (else 0).
-        let rescore = |t: &mut Task| -> Option<f32> {
-            if !matches!(t.kind, Kind::Refine | Kind::RefineKids) || t.cell <= 0.0 {
+        let mut rescore = |t: &mut Task| -> Option<f32> {
+            if !matches!(t.kind, Kind::Refine | Kind::RefineKids | Kind::Probe) || t.cell <= 0.0 {
                 return Some(0.0);
             }
             let tree = &trees[t.key.tree as usize];
             let a = &anchors[t.key.tree as usize];
             let d = aabb_dist(a, t.key.origin, t.key.size);
             let px = t.cell as f64 / (d * ga).max(1e-9);
-            if px < 0.98 && t.probes == 0 {
+            if px < 0.98 && t.probes == 0 && t.kind != Kind::Probe {
                 return None;
             }
             // in view: within a generous cone of the view direction, or
@@ -4196,7 +4231,13 @@ impl Worker {
                 None => true,
             };
             t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
-            if met[0].contains(&t.key) || met[1].contains(&t.key) {
+            let observed = if t.kind == Kind::RefineKids {
+                seen_slots(&t.key) & t.kids != 0
+            } else {
+                met[0].contains_key(&t.key) || met[1].contains_key(&t.key)
+            };
+            if observed {
+                behind |= seen && px > 1.25 && (t.kind == Kind::Refine || t.kids != 0);
                 t.prio *= SEEN_FIRST;
             }
             if len > 0.0 {
@@ -4221,7 +4262,14 @@ impl Worker {
         // in for it (priorities change by the metres the camera moves in a
         // pass; the order of a backlog does not turn over that fast).
         const SHORTLIST: usize = 8;
-        let full = self.since_scan >= 4 || self.shortlist.len() < batch_size * 3;
+        // Reading most of the table by key is several times slower
+        // than walking it in order. Only materialise a shortlist when
+        // it will actually be short compared with the backlog.
+        let keep_list = self.pending.len() > 3 * SHORTLIST * batch_size;
+        let full = !keep_list
+            || self.since_scan >= 4
+            || self.shortlist.len() < batch_size * 3
+            || self.shortlist.len() + self.fresh.len() > self.pending.len() / 3;
         let mut refine: Vec<Task>;
         let mut stale: Vec<Key> = Vec::new();
         if full {
@@ -4259,17 +4307,20 @@ impl Worker {
                 }
             }
         }
+        // Visible cells more than a quarter over budget are waiting.
+        // Deliver these in shorter batches, so the first corrections
+        // can be drawn while we build the rest. One further pass may
+        // be sent before the previous results have been applied.
+        let batch_size = if (behind || self.was_behind) && !starved && !reserve {
+            batch_size.min(2 * BATCH)
+        } else {
+            batch_size
+        };
+        self.was_behind = behind;
         self.fresh.clear();
         for k in stale {
             self.pending.remove(&k);
         }
-        // any will do: coarsening has no order
-        let coarsen: Vec<Task> = self
-            .pending_coarsen
-            .values()
-            .take(batch_size * 2)
-            .copied()
-            .collect();
         // only the head of the list is needed in order (twice a batch, as
         // some will turn out to be stale)
         if refine.len() > batch_size * 2 {
@@ -4289,35 +4340,44 @@ impl Worker {
         // runs out - 20-45 thousand refinements turned away over a
         // 1-2 km flight, and the coarsest block waiting at 3.5-4.5 px
         // where it had been 1.3-2.8.)
-        let coarsen_share = coarsen.len().min(if starved || reserve { batch_size } else { batch_size / 3 });
+        let coarsen_share = self.pending_coarsen.count.min(if starved || reserve { batch_size } else { batch_size / 3 });
         // (each check is a walk down the tree: the head of the list is
         // checked on all threads at once)
         let check = |list: &mut [Task]| -> Vec<bool> {
             pool.install(|| {
                 list.par_iter_mut()
                     .with_min_len(64)
-                    .map(|t| {
-                        let prio = t.prio;
-                        let ok = valid(t);
-                        t.prio = prio;
-                        ok
-                    })
+                    .map(valid)
                     .collect()
             })
         };
-        let head = refine.len().min(batch_size * 2);
+        // Check two batches' worth of blocks. Counting groups here
+        // instead would walk up to 64 times as many paths as needed.
+        // A stale backlog can still exhaust the prefix, so keep
+        // checking individual entries below until the batch is full.
+        let mut candidates = 0;
+        let head = refine.iter().position(|t| {
+            candidates += t.blocks();
+            candidates >= batch_size * 2
+        }).map_or(refine.len(), |i| i + 1);
         let ok = check(&mut refine[..head]);
-        let mut left = Vec::with_capacity(refine.len());
+        let mut deferred = Vec::new();
+        let mut left = Vec::with_capacity(if keep_list { refine.len() } else { 0 });
         // (a batch is measured in blocks to build, not in tasks)
         let mut load = 0usize;
         for (i, mut t) in refine.into_iter().enumerate() {
             if load >= batch_size - coarsen_share {
+                if !keep_list {
+                    break;
+                }
                 left.push(t.key);
                 continue;
             }
             // (what is being built is left until it has arrived)
             if self.flying.contains_key(&t.key) {
-                left.push(t.key);
+                if keep_list {
+                    left.push(t.key);
+                }
                 continue;
             }
             // (listed twice, it is taken once)
@@ -4325,19 +4385,31 @@ impl Worker {
                 continue;
             }
             if if i < head { ok[i] } else { valid(&mut t) } {
-                load += ((t.kids | t.probes).count_ones() as usize).max(1);
+                if behind && t.kind == Kind::RefineKids && t.kids != 0 {
+                    if let Some(later) = t.defer_siblings(seen_slots(&t.key)) {
+                        deferred.push(later);
+                    }
+                }
+                load += t.blocks();
                 batch.push(t);
             }
         }
+        // A key may occur twice in the list. Reinsert only after
+        // selection so the rest cannot follow it into this same batch.
+        for t in deferred {
+            self.pending.insert(t.key, t);
+            if keep_list {
+                left.push(t.key);
+            }
+        }
         self.shortlist = left;
-        let mut coarsen = coarsen;
-        coarsen.truncate(batch_size.saturating_sub(load).max(coarsen_share));
+        let mut coarsen = self.pending_coarsen.first(batch_size.saturating_sub(load).max(coarsen_share));
         let ok = check(&mut coarsen);
         for (t, ok) in coarsen.into_iter().zip(ok) {
             if self.flying.contains_key(&t.key) {
                 continue;
             }
-            self.pending_coarsen.remove(&t.key);
+            self.pending_coarsen.remove(t.key);
             if ok {
                 batch.push(t);
             }
@@ -4533,10 +4605,9 @@ impl Worker {
                 return; // the root stays an interior node
             }
             let porigin = key.origin.map(|o| o.div_euclid(psize) * psize);
-            let Some(path) = locate(nodes, root, root_size, porigin, psize) else {
+            let Some(pidx) = locate(nodes, root, root_size, porigin, psize) else {
                 return;
             };
-            let pidx = *path.last().unwrap();
             let p = nodes[pidx as usize];
             if !is_inner(&p) || mask_of(&p) != u64::MAX {
                 return;
@@ -4602,15 +4673,13 @@ impl Worker {
     /// and nothing found: to be looked into again when it is near enough
     /// for finer ones (`emptied`, `looked`).
     fn remember_empty(&mut self, slot: Key, with: i64) {
-        let ps = slot.size * 4;
-        let po = slot.origin.map(|o| o.div_euclid(ps) * ps);
-        let c = [0, 1, 2].map(|a| (slot.origin[a] - po[a]) / slot.size);
+        let (parent, bit) = slot.parent_slot();
         if self.emptied.len() >= EMPTIED_MOST {
             log::debug!("the emptied slots of {} nodes forgotten: no more are kept", self.emptied.len());
             self.emptied.clear();
             self.looked.clear();
         }
-        *self.emptied.entry(Key { tree: slot.tree, origin: po, size: ps }).or_insert(0) |= 1u64 << (c[0] + 4 * c[1] + 16 * c[2]);
+        *self.emptied.entry(parent).or_insert(0) |= bit;
         if with == slot.size / 4 {
             // (what a slot not in `looked` is taken to have been looked into with)
             self.looked.remove(&slot);
@@ -4696,12 +4765,14 @@ impl Worker {
             self.push_block(nodes, pidx, 1, writes);
             self.node_alloc.free(p.base, count);
             if t.kind == Kind::Rebuild {
-                let path = locate(nodes, root, root_size, so, ss).expect("just inserted the slot");
+                let mut scratch = [0; 32];
+                let path = path_to(nodes, root, root_size, so, ss, &mut scratch).expect("just inserted the slot");
                 self.refresh_ancestors(nodes, &path[..path.len() - 1], writes);
             }
             return true;
         }
-        let Some(path) = locate(nodes, root, root_size, t.key.origin, t.key.size) else {
+        let mut scratch = [0; 32];
+        let Some(path) = path_to(nodes, root, root_size, t.key.origin, t.key.size, &mut scratch) else {
             return false;
         };
         let idx = *path.last().unwrap();
@@ -4842,37 +4913,166 @@ mod alloc_tests {
     use super::*;
 
     #[test]
-    fn empty_probes_are_reusable_only_at_a_uniform_cut_and_until_edited() {
-        assert_eq!(uniform_cut(0., 4., 4.), Some(0));
-        assert_eq!(uniform_cut(4., 4.2, 4.), Some(0));
-        assert_eq!(uniform_cut(16., 16.2, 16.), Some(1));
-        assert_eq!(uniform_cut(16., 16.2, 64.), None);
-        assert_eq!(uniform_cut(3.9, 4.001, 16.), None);
-        assert_eq!(uniform_cut(4., 5., 16.), None);
-        assert_eq!(uniform_cut(4.1, 7., 16.), Some(1));
-        assert_eq!(uniform_cut(4.1, 7., 4.), None);
-        assert_eq!(uniform_cut(65., 255., 256.), Some(3));
-        assert_eq!(uniform_cut(257., 300., 1024.), None);
+    fn lookup_uses_the_same_slots_for_paths_missing_children_and_sibling_masks() {
+        let root = Key { tree: 0, origin: [0; 3], size: 256 };
+        let mut nodes = vec![GpuNode { mask: [u32::MAX; 2], base: 1, meta: 0 }];
+        let mask = 0x8000_0020_0000_0011u64;
+        for i in 0..64 {
+            let base = 65 + i * mask.count_ones();
+            nodes.push(GpuNode { mask: [mask as u32, (mask >> 32) as u32], base, meta: 0 });
+        }
+        nodes.resize(65 + 64 * mask.count_ones() as usize, GpuNode { mask: [1, 0], base: 1, meta: META_LEAF });
+        for i in 0..64 {
+            let parent = root.child(i);
+            for bit in 0..64 {
+                let key = parent.child(bit);
+                let present = mask & (1 << bit) != 0;
+                let slot = locate_slot(&nodes, &(0..0), 0, 256, key.origin, 16);
+                assert_eq!(slot, Some((i + 1, bit, key.origin, 16, present)));
+                let last = nodes[(i + 1) as usize].base + (mask & ((1 << bit) - 1)).count_ones();
+                assert_eq!(locate(&nodes, 0, 256, key.origin, 16), present.then_some(last));
+                let mut path = [0; 32];
+                let found = path_to(&nodes, 0, 256, key.origin, 16, &mut path);
+                assert_eq!(found, present.then_some(&[0, i + 1, last][..]));
+                if !present {
+                    let inside = key.child(63);
+                    assert_eq!(locate_slot(&nodes, &(0..0), 0, 256, inside.origin, 4), slot);
+                }
+            }
+        }
+        assert!(locate(&nodes, 0, 256, [1, 0, 0], 64).is_none());
+        for x in [-16, 256] {
+            assert!(locate_slot(&nodes, &(0..0), 0, 256, [x, 0, 0], 16).is_none());
+        }
+    }
 
-        let mut cache = SlotCache::new();
-        let child = Key { tree: 1, origin: [128, 64, 0], size: 64 };
-        let parent = Key { tree: 1, origin: [0; 3], size: 256 };
-        let other = Key { tree: 0, ..child };
-        let next = Key { origin: [192, 64, 0], ..child };
-        for k in [child, parent, other, next] {
-            cache.get(k, || Slots { kept: 15, ..Default::default() });
-            cache.record(k, 8, 0);
-            cache.record(k, 4, 2);
-            assert_eq!(cache.get(k, || unreachable!()).empty, [8, 0, 4, 0]);
+    #[test]
+    fn crossing_an_empty_slot_while_its_previous_probe_is_in_flight() {
+        struct MayHold;
+        impl VoxelSource for MayHold {
+            fn kept_slots(&self, _: [i64; 3], _: i64) -> u64 { 1 }
+            fn classify(&self, _: [i64; 3], _: i64) -> crate::source::RegionClass { unreachable!() }
+            fn sample_block(&self, _: [i64; 3], _: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                unreachable!()
+            }
         }
-        cache.invalidate(1, 1024, [128, 60, -1], [191, 66, 2]);
-        for k in [child, parent] {
-            assert_eq!(cache.get(k, || Slots { kept: 2, ..Default::default() }).kept, 2);
-            assert_eq!(cache.get(k, || unreachable!()).empty, [0; 4]);
+        let trees = [TreeDesc {
+            root: 0,
+            depth: 4,
+            source: Arc::new(MayHold),
+            corner: [0; 3],
+            units_per_m: 1.,
+            offset: [0.; 3],
+            prefabs: None,
+        }];
+        let nodes = [GpuNode { meta: 0, base: 0, mask: [0; 2] }];
+        let ga = 1. / 64.;
+        let ctx = PlanCtx {
+            ga,
+            hyst: 1.,
+            links: 0..0,
+            pending: &KeyMap::default(),
+            flying: &KeyMap::default(),
+            pending_coarsen: &Coarsening::default(),
+            emptied: &SlotMap::default(),
+            looked: &LookMap::default(),
+            trees: &trees,
+            slots: &SlotCache::new(),
+            initial: &[],
+            keeps: vec![4],
+            keeps_to: vec![64],
+            thresholds: lod_thresholds(ga, 1.),
+        };
+        // One case for grouped siblings and one for individual probes.
+        for size in [64, 256] {
+            let plan = |ctx: &PlanCtx<'_>, delta| {
+                let mut out = Vec::new();
+                ctx.visit(
+                    &nodes, 0, 0, [0; 3], size, &[-256., 0., 0.], delta, None,
+                    &ctx.thresholds, &mut out, &mut None,
+                );
+                out
+            };
+            let want = plan(&ctx, 1.);
+            assert_eq!(want.len(), 1);
+            let waiting = KeyMap::from_iter([(want[0].key, want[0])]);
+            let mut ctx = PlanCtx { flying: &waiting, ..ctx.clone() };
+            assert!(plan(&ctx, f64::INFINITY).is_empty());
+            assert_eq!(plan(&ctx, 1.).len(), 1);
+            ctx.pending = &waiting;
+            assert!(plan(&ctx, 1.).is_empty());
         }
-        for k in [other, next] {
-            assert_eq!(cache.get(k, || unreachable!()).empty, [8, 0, 4, 0]);
+    }
+
+    #[test]
+    fn visible_siblings_and_their_neighbours_go_first_without_losing_work() {
+        let key = Key { tree: 1, origin: [0; 3], size: 64 };
+        for bit in 0..64 {
+            let seen = 1u64 << bit;
+            let all = Task {
+                key,
+                kind: Kind::RefineKids,
+                kids: seen | 0x5555_5555_5555_5555,
+                probes: !seen & 0xaaaa_aaaa_aaaa_aaaa,
+                levels: 2,
+                cell: 4.,
+                prio: 9.,
+            };
+            let mut first = all;
+            assert!(first.defer_siblings(all.probes).is_none());
+            let later = first.defer_siblings(seen).unwrap();
+            assert_eq!(first.kids & later.kids, 0);
+            assert_eq!(first.probes & later.probes, 0);
+            assert_eq!(first.kids | later.kids, all.kids);
+            assert_eq!(first.probes | later.probes, all.probes);
+            assert_eq!(later.key, all.key);
+            assert_eq!(later.levels, all.levels);
+            assert_eq!(later.cell, all.cell);
+            assert_eq!(later.prio, all.prio);
+            assert_eq!(first.blocks() + later.blocks(), 64);
+            for other in 0..64 {
+                let a = key.child(bit).origin;
+                let b = key.child(other).origin;
+                let distance: i64 = (0..3).map(|i| (a[i] - b[i]).abs()).sum();
+                assert_eq!((first.kids | first.probes) & (1 << other) != 0, distance <= key.size / 4);
+            }
+            assert!(first.defer_siblings(seen).is_none());
         }
+    }
+
+    #[test]
+    fn coarsening_groups_siblings_until_selected() {
+        let first = Key { tree: 0, origin: [0, 512, 256], size: 256 };
+        let second = Key { tree: 1, ..first };
+        let mut queue = Coarsening::default();
+        for bit in 0..64 {
+            assert_eq!(first.child(bit).parent_slot(), (first, 1 << bit));
+        }
+        queue.add(first, 0x1111);
+        queue.add(first, 0x1110);
+        queue.add(second, u64::MAX);
+        assert_eq!(queue.count, 68);
+        assert_eq!(queue.slots.len(), 2);
+        let mut sent = std::collections::HashSet::new();
+        for t in queue.first(14) {
+            assert!(sent.insert(t.key));
+            assert_eq!(t.kind, Kind::Coarsen);
+            assert_eq!(t.kids, 0);
+            queue.remove(t.key);
+            queue.remove(t.key);
+        }
+        assert_eq!(queue.count, 54);
+        assert_eq!(queue.first(100).len(), 54);
+        queue.forget(second.tree);
+        let remaining = queue.first(100);
+        assert_eq!(remaining.len(), queue.count);
+        for t in remaining {
+            assert_eq!(t.key.tree, first.tree);
+            assert!(!sent.contains(&t.key));
+            queue.remove(t.key);
+        }
+        assert!(queue.slots.is_empty());
+        assert_eq!(queue.count, 0);
     }
 
     /// A stream of numbers that is the same every run.
