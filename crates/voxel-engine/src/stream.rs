@@ -144,19 +144,20 @@ pub struct Packet {
     pub nearest: f32,
     /// Detailed-world content rebuilt in this pass, inclusive absolute
     /// voxels. A rebuild can be queued many frames before the GPU sees it.
-    /// Pure LOD changes keep using the old surface for ray starts.
     pub rebuilt: Option<crate::place::VoxelBox>,
-    /// Finer geometry arriving close to the eye. Only colour history
-    /// needs to catch up here. Cached lighting and ray starts stay valid.
+    /// Finer geometry arriving close to the eye, for colour history.
     pub refined: Option<crate::place::VoxelBox>,
     /// An open ball containing none of this pass's refinements. Centre
     /// in world metres, radius in detailed voxels. A large union of
     /// distant changes can otherwise cover everything in the foreground.
     pub refinement_clearance: Option<([f64; 3], f32)>,
+    /// New occupancy in formerly empty near cells, in absolute voxels.
+    /// Only these additions can invalidate a previous ray's empty span.
+    pub added_cells: Arc<[crate::place::VoxelBox]>,
 }
 
-/// Largest packet: a frame takes whole packets, so this is the grain of
-/// the per-frame upload budget.
+/// Ordinary packet budget before resolving overlaps. A single write
+/// larger than this and a window shift must each stay in one piece.
 const PACKET_BYTES: usize = 512 << 10;
 
 /// Packs the streamer's writes into packets. Later writes do overwrite
@@ -165,76 +166,109 @@ const PACKET_BYTES: usize = 512 << 10;
 /// ones, so the order of a packet's regions never matters.
 #[derive(Default)]
 struct Packer {
-    blob: Vec<u8>,
-    /// per target: destination offset -> (length, offset in blob)
-    spans: [std::collections::BTreeMap<u64, (u32, u32)>; 3],
     done: Vec<Packet>,
-    /// All of it is to be one packet, whatever its size (a shift: see
-    /// `Packet::corners`).
+    /// A shift publishes new root pointers and corners in one packet.
     whole: bool,
 }
 
 impl Packer {
-    fn push(&mut self, w: &Write) {
-        let t = match w.target {
-            Target::Nodes => 0,
-            Target::Mats => 1,
-            Target::Normals => 2,
-        };
-        if w.data.is_empty() {
-            return;
-        }
-        if self.blob.len() + w.data.len() > PACKET_BYTES && !self.blob.is_empty() && !self.whole {
-            self.close();
-        }
-        let lo = w.offset;
-        let hi = lo + w.data.len() as u64;
-        let spans = &mut self.spans[t];
-        if let Some((&dst, &(len, src))) = spans.range(..=lo).next_back() {
-            let end = dst + len as u64;
-            if hi <= end {
-                let offset = src as usize + (lo - dst) as usize;
-                self.blob[offset..offset + w.data.len()].copy_from_slice(&w.data);
-                return;
+    /// Each new silhouette travels with the node write making it
+    /// reachable. The links are supplied in write order.
+    fn batch(&mut self, writes: &[Write], additions: Vec<(usize, crate::place::VoxelBox)>) {
+        debug_assert!(additions.windows(2).all(|pair| pair[0].0 <= pair[1].0));
+        debug_assert!(additions.iter().all(|&(i, _)| writes[i].target == Target::Nodes && !writes[i].data.is_empty()));
+        // Split in write order, before sorting any destinations. A child
+        // block and its materials must arrive no later than the node
+        // linking them into the live tree.
+        let mut ids: [Vec<(u64, usize)>; 3] = Default::default();
+        let mut next = 0;
+        let mut links = additions.into_iter().peekable();
+        while next < writes.len() {
+            let mut bytes = 0;
+            while next < writes.len() {
+                let w = &writes[next];
+                if !self.whole && bytes != 0 && bytes + w.data.len() > PACKET_BYTES {
+                    break;
+                }
+                if !w.data.is_empty() {
+                    let t = match w.target {
+                        Target::Nodes => 0,
+                        Target::Mats => 1,
+                        Target::Normals => 2,
+                    };
+                    ids[t].push((w.offset, next));
+                    bytes += w.data.len();
+                }
+                next += 1;
             }
-            if dst < lo && lo < end {
-                spans.insert(dst, ((lo - dst) as u32, src));
+            if bytes == 0 {
+                break;
             }
-        }
-        // Keep any uncovered suffix. All other bytes with addresses in
-        // [lo, hi) are superseded, including a smaller write with this start.
-        while let Some((&dst, &(len, src))) = spans.range(lo..hi).next() {
-            spans.remove(&dst);
-            let end = dst + len as u64;
-            if end > hi {
-                spans.insert(hi, ((end - hi) as u32, src + (hi - dst) as u32));
+            // The packed blob cannot exceed the sum of the raw writes.
+            // Staging offsets and lengths are u32, destinations are u64.
+            assert!(u32::try_from(bytes).is_ok(), "packet exceeds 32-bit staging offsets");
+            let mut added = Vec::new();
+            while let Some((_, area)) = links.next_if(|(at, _)| *at < next) {
+                added.push(area);
             }
+            let mut packet = Packet {
+                blob: Vec::with_capacity(bytes),
+                added_cells: added.into(),
+                ..Default::default()
+            };
+            for (spans, regions) in ids.iter_mut().zip(&mut packet.regions) {
+                Self::pack_target(spans, writes, &mut packet.blob, regions);
+                spans.clear();
+            }
+            self.done.push(packet);
         }
-        let src = self.blob.len() as u32;
-        self.blob.extend_from_slice(&w.data);
-        spans.insert(lo, (w.data.len() as u32, src));
     }
 
-    fn close(&mut self) {
-        if self.blob.is_empty() {
-            return;
-        }
-        let mut packet = Packet { blob: Vec::with_capacity(self.blob.len()), ..Default::default() };
-        for (regions, spans) in packet.regions.iter_mut().zip(&mut self.spans) {
-            for (dst, (len, src)) in std::mem::take(spans) {
-                let start = packet.blob.len() as u32;
-                packet.blob.extend_from_slice(&self.blob[src as usize..(src + len) as usize]);
-                if let Some((_, last_dst, last_len)) = regions.last_mut() {
-                    if *last_dst + *last_len as u64 == dst {
-                        *last_len += len;
-                        continue;
-                    }
-                }
-                regions.push((start, dst, len));
+    /// Sort offsets once. Disjoint writes take one copy into staging.
+    /// Replay each group of intersecting intervals in the original
+    /// order, including writes starting at exactly the same byte.
+    fn pack_target(
+        spans: &mut [(u64, usize)],
+        writes: &[Write],
+        blob: &mut Vec<u8>,
+        regions: &mut Vec<(u32, u64, u32)>,
+    ) {
+        spans.sort_unstable_by_key(|&(offset, _)| offset);
+        let mut at = 0;
+        while at < spans.len() {
+            let (lo, first) = spans[at];
+            let mut hi = lo + writes[first].data.len() as u64;
+            let mut stop = at + 1;
+            // Only an overlapping group needs replay. Adjacent
+            // writes can be appended directly in address order.
+            while stop < spans.len() && spans[stop].0 < hi {
+                let (off, index) = spans[stop];
+                hi = hi.max(off + writes[index].data.len() as u64);
+                stop += 1;
             }
+            let dst = blob.len();
+            let len = (hi - lo) as usize;
+            if at + 1 == stop {
+                blob.extend_from_slice(&writes[first].data);
+            } else {
+                blob.resize(dst + len, 0);
+                let group = &mut spans[at..stop];
+                group.sort_unstable_by_key(|&(_, index)| index);
+                for &(offset, index) in group.iter() {
+                    let payload = &writes[index].data;
+                    let start = dst + (offset - lo) as usize;
+                    blob[start..start + payload.len()].copy_from_slice(payload);
+                }
+            }
+            at = stop;
+            if let Some((_, last_dst, last_len)) = regions.last_mut() {
+                if *last_dst + u64::from(*last_len) == lo {
+                    *last_len += len as u32;
+                    continue;
+                }
+            }
+            regions.push((dst as u32, lo, len as u32));
         }
-        self.blob.clear();
-        self.done.push(packet);
     }
 }
 
@@ -2512,7 +2546,30 @@ struct Worker {
 /// with them, a pass's new tops, and how near the camera the pass came
 /// (`Packet::nearest`).
 type Packing = (Vec<Write>, Option<Vec<[i64; 3]>>, Option<Vec<i64>>, f32,
-    Option<crate::place::VoxelBox>, Option<(crate::place::VoxelBox, [f64; 3], f32)>);
+    Option<crate::place::VoxelBox>, Option<(crate::place::VoxelBox, [f64; 3], f32)>,
+    Vec<(usize, crate::place::VoxelBox)>);
+
+// The 4x4x4 cells which became occupied in one near block. A probe can
+// install a whole new silhouette. A refined leaf can also grow beyond
+// its old mask, even though most of its old surface remains valid.
+fn added_bounds(mut mask: u64, origin: [i64; 3], size: i64) -> crate::place::VoxelBox {
+    debug_assert_ne!(mask, 0);
+    let cell = size / 4;
+    let (mut low, mut high) = ([3; 3], [0; 3]);
+    while mask != 0 {
+        let bit = i64::from(mask.trailing_zeros());
+        mask &= mask - 1;
+        for i in 0..3 {
+            let n = (bit >> (2 * i)) & 3;
+            low[i] = low[i].min(n);
+            high[i] = high[i].max(n);
+        }
+    }
+    crate::place::VoxelBox {
+        lo: [0, 1, 2].map(|i| origin[i] + low[i] * cell),
+        hi: [0, 1, 2].map(|i| origin[i] + (high[i] + 1) * cell - 1),
+    }
+}
 
 /// How high the content of a built region reaches, from the region's
 /// floor, in its own units: `size` is the region's edge.
@@ -2694,13 +2751,10 @@ impl Worker {
         let packer = std::thread::Builder::new()
             .name("lod-pack".into())
             .spawn(move || {
-                for (writes, corners, tops, nearest, rebuilt, refined) in pack_rx {
+                for (writes, corners, tops, nearest, rebuilt, refined, additions) in pack_rx {
                     let t0 = std::time::Instant::now();
                     let mut packer = Packer { whole: corners.is_some(), ..Default::default() };
-                    for w in &writes {
-                        packer.push(w);
-                    }
-                    packer.close();
+                    packer.batch(&writes, additions);
                     // (what stands higher than anything before it is
                     // somewhere among these packets: said with the first,
                     // so that it is known no later than it is drawn)
@@ -3470,7 +3524,7 @@ impl Worker {
         let bytes: usize = writes.iter().map(|w| w.data.len()).sum();
         self.shared.packing.fetch_add(1, Ordering::Relaxed);
         if let Some(tx) = &self.pack_tx {
-            let _ = tx.send((writes, Some(self.corners.clone()), None, 0.0, None, None));
+            let _ = tx.send((writes, Some(self.corners.clone()), None, 0.0, None, None, Vec::new()));
         }
         self.say_room();
         let us = t0.elapsed().as_micros() as u64;
@@ -3582,6 +3636,7 @@ impl Worker {
         // `Packet::nearest`)
         let mut rebuilt: Option<crate::place::VoxelBox> = None;
         let mut refined: Option<crate::place::VoxelBox> = None;
+        let mut additions = Vec::new();
         let eye_in_near = self.trees[0].anchor(cam);
         let mut clearance = f64::MAX;
         let mut nearest = f64::MAX;
@@ -3655,7 +3710,7 @@ impl Worker {
                     Some(BNode::Shared { .. }) => "prefab link",
                 };
                 let written = writes.len();
-                let applied = self.apply(&mut nodes, &t, node, &mut writes);
+                let (applied, added) = self.apply(&mut nodes, &t, node, &mut writes);
                 // (Only what changed the tree: a region looked into and
                 // found empty is no change, however near it is - and a
                 // window's move has whole second-level places of sky
@@ -3671,7 +3726,15 @@ impl Worker {
                     if t.key.tree == 0 && (t.kind == Kind::Rebuild || detail) {
                         let lo = [0, 1, 2].map(|a| t.key.origin[a] + self.corners[0][a]);
                         let b = crate::place::VoxelBox { lo, hi: lo.map(|v| v + t.key.size - 1) };
-                        if detail { clearance = clearance.min(dist); }
+                        if detail {
+                            clearance = clearance.min(dist);
+                            if added != 0 {
+                                // Refine writes the leaf link last, Probe the
+                                // parent link. Normals follow each node write.
+                                let link = writes[written..].iter().rposition(|w| w.target == Target::Nodes).unwrap();
+                                additions.push((written + link, added_bounds(added, lo, t.key.size)));
+                            }
+                        }
                         let area = if detail { &mut refined } else { &mut rebuilt };
                         *area = Some(area.map_or(b, |prior| b.union(prior)));
                     }
@@ -3887,7 +3950,7 @@ impl Worker {
             if let Some(tx) = &self.pack_tx {
                 let nearest = if nearest == f64::MAX { 0.0 } else { nearest as f32 };
                 let detail = refined.map(|bounds| (bounds, cam, clearance as f32));
-                let _ = tx.send((writes, None, higher.then(|| self.tops.clone()), nearest, rebuilt, detail));
+                let _ = tx.send((writes, None, higher.then(|| self.tops.clone()), nearest, rebuilt, detail, additions));
             }
         }
         self.say_room();
@@ -4814,16 +4877,21 @@ impl Worker {
     }
 
     /// Replace the subtree at the task's region with `new`. Returns whether
-    /// anything changed.
-    fn apply(&mut self, nodes: &mut [GpuNode], t: &Task, new: Option<BNode>, writes: &mut Vec<Write>) -> bool {
+    /// anything changed and, if so, which cells were newly occupied.
+    fn apply(&mut self, nodes: &mut [GpuNode], t: &Task, new: Option<BNode>, writes: &mut Vec<Write>) -> (bool, u64) {
+        let mut added = match &new {
+            Some(BNode::Inner { mask, .. } | BNode::Leaf { mask, .. }) => *mask,
+            Some(_) => u64::MAX,
+            None => 0,
+        };
         // (lists every task fills and empties: kept, not made anew each time)
         let mut lists = std::mem::take(&mut self.lists);
         for l in &mut lists {
             l.clear();
         }
-        let done = self.apply_with(nodes, t, new, writes, &mut lists);
+        let done = self.apply_with(nodes, t, new, writes, &mut lists, &mut added);
         self.lists = lists;
-        done
+        (done, if done { added } else { 0 })
     }
 
     fn apply_with(
@@ -4833,6 +4901,7 @@ impl Worker {
         new: Option<BNode>,
         writes: &mut Vec<Write>,
         lists: &mut [Vec<(u32, usize)>; 4],
+        added: &mut u64,
     ) -> bool {
         let [tn, tm, old_nodes, old_mats] = lists;
         let tree = &self.trees[t.key.tree as usize];
@@ -4908,6 +4977,7 @@ impl Worker {
             Kind::Coarsen if !is_inner(&cur) && !over_resolved(&cur, t.key.size) => return false,
             _ => {}
         }
+        *added &= if cur.meta & META_HOMOG != 0 { 0 } else { !mask_of(&cur) };
         // an interior node emptied out by a coarsening sample would leave
         // its parent's slot empty: that is a removal, handled below
         Self::collect(nodes, &self.links, idx, old_nodes, old_mats);
@@ -5210,10 +5280,107 @@ mod alloc_tests {
     }
 
     #[test]
+    fn new_occupancy_follows_the_link_even_at_a_packet_boundary() {
+        let b = added_bounds(1 << (3 + 4 + 32), [-32, 64, 256], 64);
+        assert_eq!(b.lo, [16, 80, 288]);
+        assert_eq!(b.hi, [31, 95, 303]);
+        let full = added_bounds(u64::MAX, [0; 3], 64);
+        let writes = [
+            Write { target: Target::Mats, offset: 0, data: vec![0; PACKET_BYTES] },
+            Write { target: Target::Nodes, offset: 0, data: vec![0; 16] },
+            Write { target: Target::Normals, offset: 0, data: vec![0; PACKET_BYTES] },
+            Write { target: Target::Nodes, offset: 16, data: vec![0; 16] },
+        ];
+        let mut packer = Packer::default();
+        packer.batch(&writes, vec![(1, b), (3, full)]);
+        assert_eq!(packer.done.len(), 4);
+        assert!(packer.done[0].added_cells.is_empty());
+        assert_eq!(&*packer.done[1].added_cells, &[b]);
+        assert!(packer.done[2].added_cells.is_empty());
+        assert_eq!(&*packer.done[3].added_cells, &[full]);
+    }
+
+    #[test]
+    fn overlap_order_and_occupancy_survive_packet_splits() {
+        // Later bytes win, even across a chain of nested and touching
+        // regions. Reusing a destination in the next packet must leave
+        // the previous link's occupancy on that packet.
+        let first = added_bounds(1, [0; 3], 16);
+        let second = added_bounds(2, [0; 3], 16);
+        let writes = [
+            Write { target: Target::Mats, offset: 8, data: vec![1; 8] },
+            Write { target: Target::Mats, offset: 0, data: vec![2; 12] },
+            Write { target: Target::Mats, offset: 14, data: vec![3; 6] },
+            Write { target: Target::Mats, offset: 14, data: vec![4; 2] },
+            Write { target: Target::Mats, offset: 20, data: vec![5; 4] },
+            Write { target: Target::Mats, offset: 24, data: Vec::new() },
+            Write { target: Target::Normals, offset: 0, data: vec![6; PACKET_BYTES - 48] },
+            Write { target: Target::Nodes, offset: 0, data: vec![7; 16] },
+            Write { target: Target::Nodes, offset: 0, data: vec![8; 16] },
+        ];
+        let mut packer = Packer::default();
+        packer.batch(&writes, vec![(7, first), (8, second)]);
+        let [a, b] = packer.done.as_slice() else { panic!("expected two packets") };
+        assert_eq!(&*a.added_cells, &[first]);
+        assert_eq!(&*b.added_cells, &[second]);
+        assert_eq!(a.regions[1], [(16, 0, 24)]);
+        assert_eq!(&a.blob[..16], &[7; 16]);
+        assert_eq!(&a.blob[16..28], &[2; 12]);
+        assert_eq!(&a.blob[28..40], &[1, 1, 4, 4, 3, 3, 3, 3, 5, 5, 5, 5]);
+        assert_eq!(b.blob, [8; 16]);
+    }
+
+    #[test]
+    fn packets_keep_whole_writes_and_atomic_shifts() {
+        // A destination can be beyond 4 GiB even for a tiny upload.
+        let high = u64::from(u32::MAX) + 1;
+        let a = added_bounds(1, [0; 3], 16);
+        let b = added_bounds(2, [0; 3], 16);
+        let c = added_bounds(4, [0; 3], 16);
+        let writes = [
+            Write { target: Target::Nodes, offset: high, data: Vec::new() },
+            Write { target: Target::Nodes, offset: high, data: vec![1; 16] },
+            Write { target: Target::Mats, offset: 0, data: vec![2; PACKET_BYTES - 16] },
+            Write { target: Target::Nodes, offset: high, data: vec![3; 16] },
+            Write { target: Target::Normals, offset: 0, data: vec![4; PACKET_BYTES + 2] },
+            Write { target: Target::Normals, offset: high, data: Vec::new() },
+        ];
+        for whole in [false, true] {
+            let mut packer = Packer { whole, ..Default::default() };
+            packer.batch(&[], vec![]);
+            packer.batch(&writes[..1], vec![]);
+            assert!(packer.done.is_empty());
+            packer.batch(&writes, vec![(1, a), (1, b), (3, c)]);
+            let first = &packer.done[0];
+            assert_eq!(first.regions[0], [(0, high, 16)]);
+            assert_eq!(first.regions[1], [(16, 0, (PACKET_BYTES - 16) as u32)]);
+            assert!(first.blob[16..PACKET_BYTES].iter().all(|&byte| byte == 2));
+            if whole {
+                assert_eq!(packer.done.len(), 1);
+                assert_eq!(first.blob.len(), 2 * PACKET_BYTES + 2);
+                assert_eq!(&first.blob[..16], &[3; 16]);
+                assert!(first.blob[PACKET_BYTES..].iter().all(|&byte| byte == 4));
+                assert_eq!(first.regions[2], [(PACKET_BYTES as u32, 0, (PACKET_BYTES + 2) as u32)]);
+                assert_eq!(&*first.added_cells, &[a, b, c]);
+            } else {
+                assert_eq!(packer.done.len(), 3);
+                assert_eq!(first.blob.len(), PACKET_BYTES);
+                assert_eq!(&first.blob[..16], &[1; 16]);
+                assert_eq!(&*first.added_cells, &[a, b]);
+                assert_eq!(packer.done[1].blob, [3; 16]);
+                assert_eq!(&*packer.done[1].added_cells, &[c]);
+                assert_eq!(packer.done[2].blob, vec![4; PACKET_BYTES + 2]);
+                assert_eq!(packer.done[2].regions[2], [(0, 0, (PACKET_BYTES + 2) as u32)]);
+            }
+        }
+    }
+
+    #[test]
     fn packets_coalesce_latest_bytes_of_overlapping_writes_on_every_target() {
         let mut rng = Rng(83);
         for whole in [false, true] {
             let mut packer = Packer { whole, ..Default::default() };
+            let mut writes = Vec::new();
             let mut expected = [vec![0; 1024], vec![0; 1024], vec![0; 1024]];
             for step in 0..8000 {
                 let dst = rng.next(896);
@@ -5221,16 +5388,16 @@ mod alloc_tests {
                 let data = (0..n).map(|i| (step + i) as u8).collect::<Vec<_>>();
                 let t = rng.next(3);
                 expected[t][dst..dst + n].copy_from_slice(&data);
-                packer.push(&Write { target: [Target::Nodes, Target::Mats, Target::Normals][t], offset: dst as u64, data });
+                writes.push(Write { target: [Target::Nodes, Target::Mats, Target::Normals][t], offset: dst as u64, data });
             }
             // Disjoint, oversized writes force a packet boundary unless
             // these bytes must reach the GPU atomically with new corners.
             for t in [Target::Mats, Target::Normals] {
-                packer.push(&Write { target: t, offset: 1024, data: vec![77; PACKET_BYTES] });
+                writes.push(Write { target: t, offset: 1024, data: vec![77; PACKET_BYTES] });
             }
             expected[1].extend(std::iter::repeat_n(77, PACKET_BYTES));
             expected[2].extend(std::iter::repeat_n(77, PACKET_BYTES));
-            packer.close();
+            packer.batch(&writes, Vec::new());
             assert_eq!(packer.done.len() == 1, whole);
             let mut actual = expected.clone().map(|mut v| { v.fill(0); v });
             for packet in &packer.done {

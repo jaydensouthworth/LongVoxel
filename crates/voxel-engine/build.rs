@@ -72,6 +72,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ("crowd_far.frag", "crowd_far_coverage.frag.spv", "MULTISAMPLE"),
         ("crowd.vert", "crowd_receive.vert.spv", "NEAR_RECEIVE"),
         ("crowd.frag", "crowd_receive.frag.spv", "NEAR_RECEIVE"),
+        ("crowd.frag", "crowd_opaque.frag.spv", "OPAQUE"),
+        ("crowd.frag", "crowd_opaque_receive.frag.spv", "OPAQUE_RECEIVE"),
         ("shade.comp", "shade_bodies.comp.spv", "BODY_REFLECTIONS"),
         ("shade.comp", "shade_meshes.comp.spv", "MESH_RAYS"),
         ("shade.comp", "shade_query.comp.spv", "MESH_HARDWARE"),

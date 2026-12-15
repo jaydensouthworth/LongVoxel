@@ -5,6 +5,9 @@
 #include "body_depth.glsl"
 #include "crowd.glsl"
 #include "local_sample.glsl"
+#ifdef MESH_LAMPS
+#include "crowd_lamps.glsl"
+#endif
 #include "finish.glsl"
 #ifdef NEAR_RECEIVE
 #include "crowd_near.glsl"
@@ -13,7 +16,11 @@
 
 layout(constant_id=2) const bool crowdPointLights = true;
 layout(location=0) out vec4 outColor;
-layout(location=6) in float visibility;
+#ifdef MESH_LAMPS
+layout(location=0,component=3) centroid in float visibility;
+#else
+layout(location=6) centroid in float visibility;
+#endif
 
 vec3 decodeNormal(uint encoded) {
     vec2 p = vec2(encoded&255u, (encoded>>8u)&255u)*(2./255.)-1.;
@@ -36,7 +43,10 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     vec2 at = (gl_FragCoord.xy - cp.origin) / cp.target;
     float terrainM = sceneDepth(ivec2(at * pc.params.zw)) * VOXEL_M;
     float distanceM = length(relative);
-#ifdef RESOLVE_ATLAS
+#if defined(RESOLVE_ATLAS) || defined(OPAQUE)
+    // Early-tested mesh fragments write depth before reaching this
+    // test. Transparent black suppresses terrain-hidden colour and
+    // marks those samples as clear depth for the layer resolve.
     if (distanceM > terrainM) return vec4(0.);
 #else
     if (distanceM > terrainM) discard;
@@ -50,7 +60,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
         material = (ids >> ((material & 3u) * 8u)) & 255u;
     }
     if (material == (style&255u)) material = (style>>8u)&255u;
-    MaterialDef m = materials[material];
+    MaterialDef m = MaterialDef(vec3(0.),0.,0.,0.,0.,0u,vec3(0.),0.);
     vec3 p = (pc.pos.xyz + relative) / VOXEL_M;
     float wrap = 0.;
     bool finish = false;
@@ -77,6 +87,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
 #endif
         }
     }
+    if (!finish) m = materials[material];
     // Keep the key on the side facing the opening. The sky blocked
     // by architecture is partly replaced by diffuse light returning
     // from the ground, using the same ground term as moving bodies.
@@ -85,7 +96,7 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     float direct = max(0., dot(normal,pc.sun.xyz)+wrap)/(1.+wrap);
     float sunMask = visibility;
 #ifdef NEAR_RECEIVE
-    if (visibility>0.) {
+    if (visibility>0. && distanceM<nearReach) {
         float contact = nearOcclusion(relative,plane,1.);
         sunMask *= mix(contact,1.,wrap*0.20);
     }
@@ -93,7 +104,11 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     direct *= sunMask;
     vec3 local = vec3(0.);
     if (crowdPointLights && pc.localLights.x>0u)
+#ifdef MESH_LAMPS
+        local = unitLamps(p,normal);
+#else
         local = sampleLocalLights(p,normal,normal,1.,false,false);
+#endif
     vec3 indirect = skyAmbient(normal) * sky + bounce;
     vec3 colour;
     if (finish) {

@@ -10,6 +10,8 @@ mod graphics;
 use voxel_scene::graphics::TraceRate;
 mod input;
 mod latency;
+mod present_order;
+use present_order::PresentOrder;
 mod playtest;
 mod orders;
 mod screenshots;
@@ -131,11 +133,9 @@ struct SurfaceImages {
     /// One render-complete semaphore per image when presentation can run
     /// before its frame fence signals. Empty when the host waits for it.
     render_done: Vec<vk::Semaphore>,
-    /// Can two images be held at once - one being drawn to while the one
-    /// before it waits to be presented? (More images than the surface's
-    /// minimum.) If not, each frame is presented as soon as it is
-    /// submitted.
-    two_held: bool,
+    order: PresentOrder,
+    #[cfg(target_os = "linux")]
+    nap_slots: bool,
 }
 
 impl ViewerConfig {
@@ -352,7 +352,6 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         acts: None,
         gap_on: true,
         gap_frames: 0,
-        presented_before: false,
         materials_version: 0,
         lamp_version: 0,
         effects_version,
@@ -459,7 +458,6 @@ struct App {
     frame_gap: f32,
     gap_on: bool,
     gap_frames: u64,
-    presented_before: bool,
     materials_version: u64,
     lamp_version: u64,
     env_version: u64,
@@ -729,18 +727,35 @@ impl App {
                 device: gpu.device.clone(), loader, swapchain, format: format.format,
                 present_mode, capture, fifo_ms: graphics::fifo_period(present_mode, window),
                 extent, images: Vec::new(), views: Vec::new(),
-                render_done: Vec::new(), two_held: false,
+                render_done: Vec::new(), order: PresentOrder::OnSubmit,
+                #[cfg(target_os = "linux")]
+                nap_slots: false,
             };
             if let Some(ms) = surface.fifo_ms {
                 log::info!("FIFO display interval {ms:.3} ms (0 = measure from idle frames)");
             }
             surface.images = surface.loader.get_swapchain_images(swapchain)?;
-            surface.two_held = surface.images.len() > caps.min_image_count as usize;
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            let wayland = window.window_handle()
+                .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
+            let automatic = self.awake_wait && !self.sync_after_submit
+                && std::env::var_os("LV_GAP_MS").is_none()
+                && std::env::var_os("LV_GAP_ALWAYS").is_none();
+            surface.order = PresentOrder::choose(
+                surface.images.len(), caps.min_image_count, present_mode, wayland, automatic,
+            );
+            #[cfg(target_os = "linux")]
+            {
+                // Only the automatic Wayland path that probes for a
+                // nonblocking present. Leave FIFO and LV_SYNC alone.
+                surface.nap_slots = surface.order.probing()
+                    && std::env::var_os("LV_NO_SLOT_NAPS").is_none();
+            }
             for &image in &surface.images {
                 surface.views.push(gpu.device.create_image_view(&vk::ImageViewCreateInfo::default()
                     .image(image).view_type(vk::ImageViewType::TYPE_2D).format(format.format)
                     .subresource_range(COLOR_SUBRANGE), None)?);
-                if !surface.two_held || !self.awake_wait {
+                if surface.order != PresentOrder::Previous || !self.awake_wait {
                     surface.render_done.push(gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?);
                 }
             }
@@ -1166,12 +1181,15 @@ impl App {
             if self.locked != lock { self.set_locked(lock); }
         }
         let mut rate = self.cfg.display.settings.trace_rate;
+        let mut light_budget = self.cfg.light_budget;
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
             if let Some(g) = self.governor.as_mut().filter(|_| !self.editor.active && !self.playtest.as_ref().is_some_and(|play| play.paused())) {
                 let times = self.gpu_times.last();
                 if let Some(t) = times {
                     g.observe_work((t.schedule + t.trace + t.shade) as f32);
                 }
+                let (light, gpu) = times.map_or((0., 0.), |t| (t.light, t.setup + t.total() + t.copy));
+                light_budget = g.light_budget(light_budget, light as f32, gpu as f32);
                 let mode = match (fifo_ms, times) {
                     (Some(period), Some(t)) => g.fifo_frame(dt, period, (t.setup + t.total() + t.copy) as f32),
                     _ => g.frame(dt),
@@ -1193,6 +1211,7 @@ impl App {
         if let Some(preview) = self.editor.preview_rate() {
             rate = preview;
         }
+        self.renderer.as_mut().unwrap().light_budget = light_budget;
         if !self.scene.audio().is_empty() || self.audio.started() {
             self.marker_sounds.sync(self.scene.audio());
             self.audio.update(self.scene.audio(), voxel_audio::Listener {
@@ -1495,6 +1514,7 @@ impl App {
         renderer.set_sheets(sheets);
         let swap = self.swap.as_mut().unwrap();
         let sharpness = self.cfg.display.settings.sharpness;
+        renderer.set_reconstruction(sharpness > 0.);
         if sharpness > 0. && swap.detail.is_none() {
             swap.detail = Some(voxel_engine::screen::Detail::new(
                 gpu, renderer.set_layout(), swap.surface.format,
@@ -1507,6 +1527,7 @@ impl App {
             )?);
         }
         let frame_no = self.frame_idx;
+        let mut presented_frame = None;
 
         let t_prepared = Instant::now();
         unsafe {
@@ -1514,9 +1535,7 @@ impl App {
             let mut completed_gpu = None;
             if let Some((submitted, parity)) = self.frames[slot].timings.take() {
                 if let Some(t) = renderer.read_times(gpu, parity, false)? {
-                    if timed {
-                        completed_gpu = Some((submitted, t.setup, t.total(), t.copy));
-                    }
+                    completed_gpu = Some((submitted, t.setup, t.total(), t.copy));
                     if t.total() > 100.0 && !self.dumped {
                         // diagnostic: LV_DUMP_SLOW=file records the exact
                         // cameras of the frames leading up to a stall, for
@@ -1559,6 +1578,19 @@ impl App {
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
 
+            // When the host can submit while the previous draw is in
+            // flight, protect shared history, targets and world buffers
+            // before the first upload. The per-image semaphore only
+            // orders presentation. Keep the barrier through a switch
+            // from probing to deferred presentation on this swapchain.
+            if !swap.surface.render_done.is_empty() {
+                let hazard = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::MEMORY_WRITE | vk::AccessFlags2::MEMORY_READ)];
+                d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&hazard));
+            }
             self.world
                 .as_mut()
                 .unwrap()
@@ -1709,28 +1741,10 @@ impl App {
             d.end_command_buffer(cb)?;
             let t_recorded = Instant::now();
 
-            // Now the frame before this one goes to the screen. Presenting
-            // returns only when the GPU has finished the frame presented
-            // (measured: about a frame's time, every frame), so it is
-            // called here, after this frame has been recorded while that
-            // one was being drawn, and this frame is submitted the moment
-            // it returns. Presented straight after its own submit, each
-            // frame's uploads and recording were time the GPU stood idle:
-            // a sixth of a millisecond on average, half a millisecond in
-            // the frames that carry the most streamed data - the slowest.
-            // (Handing this frame to the GPU before presenting the last,
-            // so that the GPU has it the moment the last is done, is
-            // slower: the present then waits for both. 271-274 fps
-            // against 282-290, three interleaved pairs, 2026-12-07. And
-            // presenting on a second queue of the device, so that it
-            // waits behind nothing: the present then returns in half a
-            // millisecond, and the frame takes a third of a millisecond
-            // longer - 348-352 fps against 400-401 at an eighth, three
-            // pairs. The saved patch is in the commit that says so.)
-            let mut presented_frame = None;
+            // A deferred present goes before the new submit so it can
+            // never get stuck behind an extra frame of GPU work.
             let mut wait_ms = None;
             let mut present_call_ms = None;
-            self.presented_before = self.pending_present.is_some();
             if let Some((prev_idx, prev_suboptimal, submitted)) = self.pending_present.take() {
                 presented_frame = Some(submitted);
                 // The end of the frame before is waited for here, awake:
@@ -1822,7 +1836,7 @@ impl App {
                 self.gap_on = std::env::var_os("LV_GAP_ALWAYS").is_some();
             }
             let mut gap_started = None;
-            if self.frame_gap > 0.0 && self.gap_on && self.presented_before {
+            if self.frame_gap > 0.0 && self.gap_on && presented_frame.is_some() {
                 self.gap_frames += 1;
                 let t = Instant::now();
                 gap_started = Some(t);
@@ -1859,31 +1873,83 @@ impl App {
                 let took = (t.total() as f32 + 0.12) * 1e-3;
                 self.gpu_expect = if self.gpu_expect == 0.0 { took } else { 0.8 * self.gpu_expect + 0.2 * took };
             }
-            if swap.surface.two_held {
+            // Use one order throughout this draw, even if the final
+            // probe sample changes the order for the next one.
+            let order = swap.surface.order;
+            if order == PresentOrder::Previous {
                 self.pending_present = Some((img_idx, suboptimal, frame_no));
             } else {
                 presented_frame = Some(frame_no);
-                let start = (timed || self.editor.docked()).then(Instant::now);
+                let start = (timed || self.editor.docked() || order.probing()).then(Instant::now);
                 if present_image(swap, gpu.queue, img_idx)? || suboptimal {
                     self.needs_recreate = true;
                 }
                 present_call_ms = start.map(|t| t.elapsed().as_secs_f32() * 1e3);
+                if let (Some(ms), Some((_, setup, passes, copy))) = (present_call_ms, completed_gpu) {
+                    swap.surface.order.observe(ms, (setup + passes + copy) as f32);
+                    if order.probing() && !swap.surface.order.probing() {
+                        log::info!("{:?} presentation order {:?}", swap.surface.present_mode, swap.surface.order);
+                    }
+                }
             }
-            if self.sync_after_submit {
-                // diagnostic: one frame in flight
-                d.wait_for_fences(&[fence], true, u64::MAX)?;
+            let mut slot_wait_ms = 0.;
+            if let Some(target) = order.wait_slot(slot, self.sync_after_submit) {
+                // Waiting here keeps winit's next input dispatch close to
+                // simulation, even when two draws can be queued at once.
+                let start = self.editor.docked().then(Instant::now);
+                let next = self.frames[target].fence;
+                #[cfg(target_os = "linux")]
+                if swap.surface.nap_slots && order == PresentOrder::OnSubmit
+                    && (0.001..=0.010).contains(&self.gpu_expect)
+                    // Under load, runnable LOD workers can delay the
+                    // drawing thread. Leave quiet scenes asleep.
+                    && self.live.as_ref().is_some_and(|live| live.streamer().stats()
+                        .pending.load(std::sync::atomic::Ordering::Relaxed) != 0)
+                    && !d.get_fence_status(next)?
+                {
+                    // A blocking fence wake can land on the next 1 ms
+                    // tick. Sleep through the predictable part of the
+                    // previous draw, then check between short naps. The
+                    // previous draw generally began just before acquire.
+                    // Cap both the prediction and the number of checks.
+                    use std::time::Duration;
+                    let left = (self.gpu_expect - 0.0013).min(0.005)
+                        - t_acquire.elapsed().as_secs_f32();
+                    if left > 0.00015 {
+                        std::thread::sleep(Duration::from_secs_f32(left));
+                    }
+                    let mut watch_late = true;
+                    'wait: for _ in 0..48 {
+                        if d.get_fence_status(next)? { break; }
+                        // Another sleep on an already late frame can add
+                        // a scheduler tick to the slowest intervals. Poll
+                        // briefly at most once, then resume sleeping.
+                        if watch_late && t_acquire.elapsed().as_secs_f32() > self.gpu_expect * 1.15 {
+                            watch_late = false;
+                            let pulse = Instant::now();
+                            while pulse.elapsed() < Duration::from_micros(1250) {
+                                for _ in 0..128 { std::hint::spin_loop(); }
+                                if d.get_fence_status(next)? { break 'wait; }
+                            }
+                        }
+                        std::thread::sleep(Duration::from_micros(50));
+                    }
+                }
+                d.wait_for_fences(&[next], true, u64::MAX)?;
+                if let Some(start) = start {
+                    slot_wait_ms = start.elapsed().as_secs_f32() * 1e3;
+                }
             }
             if self.editor.docked() {
                 if let Some(live)=&self.live {
                     let ms=|a:Instant,b:Instant| (b-a).as_secs_f32()*1e3;
-                    // With two images held we present the preceding image
-                    // before submitting this one. Charge that call just once.
+                    // Charge a pre-submit present just once.
                     let present=present_call_ms.unwrap_or(0.);
                     let pacing=ms(t_recorded,t_presented)
-                        - if swap.surface.two_held {present} else {0.};
+                        - if order == PresentOrder::Previous {present} else {0.};
                     self.editor.profile_frame(frame_no,dt,[
                         ms(t_begin,t_acquire),ms(t_acquire,t_prepared),ms(t_prepared,t_recorded),
-                        pacing.max(0.),ms(t_presented,self.last_submit),present,
+                        pacing.max(0.) + slot_wait_ms,ms(t_presented,self.last_submit),present,
                     ], [renderer.width, renderer.height], [extent.width, extent.height],
                         graphics::actual_mode(swap.surface.present_mode), gpu.validation_enabled, rate, live);
                 }
@@ -1908,7 +1974,7 @@ impl App {
                     post_submit_ms: 0.,
                     gpu: completed_gpu,
                 });
-                // A diagnostic fence wait, immediate present, or profiler
+                // A slot wait, immediate present, or profiler
                 // allocation can take longer than queue submission itself.
                 let post_submit = ms(self.last_submit, Instant::now());
                 self.latency.last_mut().unwrap().post_submit_ms = post_submit;
@@ -1940,10 +2006,10 @@ impl App {
                 );
             }
         }
-        // A two-image pipeline presents the previously submitted frame.
-        // A one-image pipeline presents its current frame before returning.
-        if self.cfg.bench_secs > 0.0 && self.bench_present.is_none() && !self.needs_recreate
-            && (self.presented_before || self.swap.as_ref().is_some_and(|s| !s.surface.two_held)) {
+        // A deferred first submission has no presentation yet.
+        if self.cfg.bench_secs > 0.0 && self.bench_present.is_none()
+            && !self.needs_recreate && presented_frame.is_some()
+        {
             self.bench_present = Some(Instant::now());
             self.cam = self.cfg.start_camera;
             self.dts.clear();
@@ -2935,7 +3001,7 @@ impl ApplicationHandler for App {
                 if let Some((all, slow)) = latency::phase_means(&self.phases, skip) {
                     let line = |p: [f64; 11]| {
                         format!(
-                            "interval {:.2} = between frames {:.2} pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} present (of the frame before) {:.2} submit {:.2} post-submit {:.2} ms; {:.2} MB uploaded",
+                            "interval {:.2} = between frames {:.2} pre {:.2} fence {:.2} acquire {:.2} uploads {:.2} record {:.2} pre-submit wait and presentation {:.2} submit {:.2} post-submit including slot wait {:.2} ms; {:.2} MB uploaded",
                             p[9], p[8], p[0], p[1], p[2], p[3], p[4], p[7], p[5], p[10], p[6]
                         )
                     };
@@ -3004,12 +3070,12 @@ impl ApplicationHandler for App {
                         log::error!("writing frame latency capture: {e}");
                     }
                 }
-                let mut c: Vec<_> = measured.filter(|s| s.wait_ms.is_some()).filter_map(|s| s.present_ms).collect();
+                let mut c: Vec<_> = measured.filter_map(|s| s.present_ms).collect();
                 if c.len() > 100 {
                     c.sort_by(|a, b| a.total_cmp(b));
                     let q = |p: f32| c[((c.len() as f32 * p) as usize).min(c.len() - 1)];
                     log::info!(
-                        "BENCH the present call itself, once its frame is done: median {:.2} ms, slowest 10% {:.2}, slowest 1% {:.2}",
+                        "BENCH the present call itself: median {:.2} ms, slowest 10% {:.2}, slowest 1% {:.2}",
                         q(0.5), q(0.9), q(0.99)
                     );
                 }

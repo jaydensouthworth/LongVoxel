@@ -215,6 +215,7 @@ impl HeadlessRenderer {
         if strength > 0. && self.detail.is_none() {
             self.detail = Some(crate::screen::Detail::new(gpu, self.inner.set_layout(), HDR)?);
         }
+        self.inner.set_reconstruction(strength > 0.);
         self.strength = strength;
         Ok(())
     }
@@ -490,7 +491,10 @@ impl HeadlessRenderer {
     }
 
     /// The resolved frame of the same submission, before display filtering
-    /// and overlays. Both this and read_pixels can be sampled in any order.
+    /// and overlays. During a quarter-rate turn with display filtering enabled,
+    /// colour samples carry a subpixel offset until the display pass. Use
+    /// [`Self::read_pixels`] for the final centred image. Both reads can be
+    /// made in either order.
     pub fn read_resolved_pixels(&mut self, gpu: &Gpu) -> Result<Vec<u8>> {
         self.read_colour(gpu, false)
     }

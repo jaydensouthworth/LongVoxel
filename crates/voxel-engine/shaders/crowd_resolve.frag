@@ -16,7 +16,10 @@ layout(push_constant) uniform Window {
 // range in metres even as the window resolution and lens change.
 float elevation(ivec2 p, float z, float r2, float reach) {
     p = clamp(p, ivec2(window.bounds.xy), ivec2(window.bounds.zw));
-    float d = clamp(z-bodyForward(texelFetch(depth,p,0).x), -reach, reach);
+    // A rejected world sample is transparent even if it won the early
+    // depth test. Treat it exactly like clear depth for nearby creases.
+    float depth0 = texelFetch(depth,p,0).x;
+    float d = clamp(z-bodyForward(depth0*texelFetch(colour,p,0).a), -reach, reach);
     float light = d * inversesqrt(r2+d*d);
     return mix(light, d < 0.? -1. : 0., smoothstep(reach*0.28, reach, abs(d)));
 }
@@ -43,12 +46,15 @@ void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     // Clear samples are black and transparent. The background is already
     // resolved by the terrain pass, so supply premultiplied coverage.
-    vec4 sum = texelFetch(colour,p,0) + texelFetch(colour,p,1)
-             + texelFetch(colour,p,2) + texelFetch(colour,p,3);
+    vec4 a = texelFetch(colour,p,0), b = texelFetch(colour,p,1);
+    vec4 c = texelFetch(colour,p,2), d = texelFetch(colour,p,3);
+    vec4 sum = a + b + c + d;
     if (sum.a==0.) discard;
-    // Reversed depth. Keep the front surface for subsequent bodies and fog.
-    gl_FragDepth = max(max(texelFetch(depth,p,0).r,texelFetch(depth,p,1).r),
-                       max(texelFetch(depth,p,2).r,texelFetch(depth,p,3).r));
+    // Early depth can include terrain-rejected samples. Each layer
+    // sample has binary alpha, including at partially covered pixels.
+    // Keep only visible samples for subsequent bodies, creases and fog.
+    gl_FragDepth = max(max(a.a*texelFetch(depth,p,0).r,b.a*texelFetch(depth,p,1).r),
+                       max(c.a*texelFetch(depth,p,2).r,d.a*texelFetch(depth,p,3).r));
     float z = bodyForward(gl_FragDepth);
     float pitch = z * window.pixel;
     if (pitch < 0.006 && sum.a == 4.) {

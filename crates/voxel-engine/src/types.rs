@@ -143,6 +143,12 @@ pub struct FrameParams {
     /// Eye relative to the centre and peak extinction, then reciprocal radii.
     pub mist: [[f32; 4]; 2],
     pub sky_tint: [f32; 4],
+    /// Screen tile scale for the start bounds, zero if no tile changed.
+    pub added_scale: [f32; 2],
+    /// Colour history offsets for this and the preceding frame, snorm2x16.
+    pub color_shift: [u32; 2],
+    /// Nearest newly occupied cell per tile, in 8 voxels. 255 is clear.
+    pub added_depth: [[u8; 48]; 20],
 }
 
 /// Liquid lying in sheets as the shaders take it (sheet.comp): a frame's

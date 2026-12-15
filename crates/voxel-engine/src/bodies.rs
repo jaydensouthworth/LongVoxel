@@ -209,7 +209,7 @@ impl LightingPipelines {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd, CrowdCast, CrowdReceive, Distant, Footprint, LiveGround, Resolve }
+enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd { refined: bool, fade: bool }, CrowdCast, Distant, Footprint, LiveGround, Resolve }
 
 impl BodyRenderer {
     fn compute(gpu: &Compiler, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
@@ -253,8 +253,10 @@ impl BodyRenderer {
             Program::MeshReceiver if queries => (voxel_vert, shaders::BODY_QUERY_FRAG),
             Program::Mesh | Program::MeshSun => (shaders::MESH_VERT, shaders::MESH_FRAG),
             Program::CrowdCast => (shaders::CROWD_CAST, shaders::CROWD_FRAG),
-            Program::CrowdReceive => (shaders::CROWD_REFINED, shaders::CROWD_RECEIVE),
-            Program::Crowd => (shaders::CROWD_VERT, shaders::CROWD_FRAG),
+            Program::Crowd { refined: true, fade } => (shaders::CROWD_REFINED,
+                if fade { shaders::CROWD_RECEIVE } else { shaders::CROWD_OPAQUE_RECEIVE }),
+            Program::Crowd { refined: false, fade } => (shaders::CROWD_VERT,
+                if fade { shaders::CROWD_FRAG } else { shaders::CROWD_OPAQUE }),
             Program::Resolve => (shaders::CROWD_RESOLVE_VERT, shaders::CROWD_RESOLVE_FRAG),
             Program::LiveGround => (shaders::CROWD_GROUND_VERT, shaders::CROWD_LIVE_GROUND),
             Program::Distant if samples == coverage::SAMPLES => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_COVERAGE),
@@ -279,7 +281,7 @@ impl BodyRenderer {
             let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             if triangles {
                 vertex_input = vertex_input.vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
-            } else if matches!(program,Program::Crowd | Program::CrowdReceive | Program::CrowdCast) {
+            } else if matches!(program,Program::Crowd { .. } | Program::CrowdCast) {
                 vertex_input = vertex_input.vertex_binding_descriptions(&crowd_binding).vertex_attribute_descriptions(&crowd_attributes);
             }
             let topology = if matches!(program, Program::Distant | Program::Footprint | Program::LiveGround) {
@@ -289,7 +291,7 @@ impl BodyRenderer {
             let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(if matches!(program, Program::Crowd | Program::CrowdReceive) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
+                .cull_mode(if matches!(program, Program::Crowd { .. }) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let multisample =
@@ -836,7 +838,7 @@ impl BodyRenderer {
         if count == 0 && !self.has_meshes(parity) && !self.has_crowd(parity) {
             return false;
         }
-        self.record_formation_light(d, cb, frame_set, parity);
+        self.record_formation_light(d, cb, frame_set, parity, None);
         if count != 0 {
             self.record_lighting(d, cb, frame_set, parity);
         }
@@ -869,6 +871,7 @@ impl BodyRenderer {
         if (count == 0 && !self.has_meshes(parity) && !self.has_crowd(parity)) || !fits {
             return false;
         }
+        self.record_formation_light(d, cb, frame_set, parity, Some(area.extent));
         let first = parity * MAX_BODIES;
         unsafe {
             let mem = [vk::MemoryBarrier2::default()

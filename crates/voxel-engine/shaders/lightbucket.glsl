@@ -6,8 +6,10 @@
 // a pending point-light update (bit 31).
 struct LightBucket {
     uvec4 key;
-    uvec2 value[4];
-    uvec4 local;
+    // Put the most common slot (0) and all four keys in the first
+    // 32-byte sector. Words 1..4 hold the visibility and state pairs.
+    // Words 0 and 5 hold local irradiance for slots 0/1 and 2/3.
+    uvec2 words[6];
 };
 #ifdef LC_READONLY
 layout(std430, binding = 10) readonly buffer LightCache { LightBucket lc[]; };
@@ -17,7 +19,7 @@ layout(std430, binding = 10) buffer LightCache { LightBucket lc[]; };
 
 const uint LC_NONE = 0xFFFFFFFFu;
 #define LC_KEY(slot) lc[(slot) >> 2].key[(slot) & 3u]
-#define LC_X(slot) lc[(slot) >> 2].value[(slot) & 3u].x
-#define LC_Y(slot) lc[(slot) >> 2].value[(slot) & 3u].y
-#define LC_LOCAL(slot) lc[(slot) >> 2].local[(slot) & 3u]
-uvec2 lcValue(uint slot) { return lc[slot >> 2].value[slot & 3u]; }
+#define LC_X(slot) lc[(slot) >> 2].words[1u + ((slot) & 3u)].x
+#define LC_Y(slot) lc[(slot) >> 2].words[1u + ((slot) & 3u)].y
+#define LC_LOCAL(slot) lc[(slot) >> 2].words[((slot) & 2u) == 0u ? 0u : 5u][(slot) & 1u]
+uvec2 lcValue(uint slot) { return lc[slot >> 2].words[1u + (slot & 3u)]; }

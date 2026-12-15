@@ -5,9 +5,9 @@ struct Node {
     uint base;
     uint meta;
 };
-#ifdef PRIMARY_TRACE
+#if defined(PRIMARY_TRACE) || defined(LIGHTING_TRACE)
 // GpuNode already occupies four consecutive words. Loading them together
-// gives the primary walk one aligned vector read per dependent tree fetch.
+// gives these walks one aligned vector read per dependent tree fetch.
 layout(std430, binding = 1) readonly buffer Nodes { uvec4 nodeWords[]; };
 Node readNode(uint index) {
     uvec4 fields = nodeWords[index];
@@ -584,6 +584,14 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 // (A walk of its own, and not a branch in traceSVO: every value that
 // loop carries from one step to the next costs every ray, and only rays
 // that meet water should pay for what water needs.)
+#ifdef LIGHTING_TRACE
+// Light requests launch several non-overlapping walks. Consecutive
+// calls by a lane can safely reuse its 12-word stack, including calls
+// to traceOcc in local_sample.glsl.
+#define RAY_PARENT(level) groupStack[level][gl_LocalInvocationIndex]
+#else
+#define RAY_PARENT(level) stk[level]
+#endif
 Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
                  float tLimit, float unitM, out float clearT, out float clearLen,
                  out uint clearMat, out bool clearTop) {
@@ -637,7 +645,11 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     ivec3 omI = mix(localVoxel, ivec3(S) - 1 - localVoxel, flip);
     vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
+#ifdef LIGHTING_TRACE
+    vec3 inv = -abs(invT);
+#else
     vec3 inv = 1.0 / dm;
+#endif
     uint mirror = (flip.x ? 3u : 0u) | (flip.y ? 12u : 0u) | (flip.z ? 48u : 0u);
     ivec3 mirror1 = ivec3(flip);
     ivec3 top = ivec3(S) - 1;
@@ -648,11 +660,50 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     bool oct = false;
     uint nodeIdx = rootIdx;
     Node node = readNode(nodeIdx);
+#ifndef LIGHTING_TRACE
     uint stk[MAX_LEVELS];
+#endif
 
     for (uint iter = 0u; iter < 2048u; iter++) {
         h.iters = iter + 1u;
         if (t > tLimit) return h; // caller continues in a coarser tree
+#ifdef LIGHTING_TRACE
+        // Every indirect sample in light.comp uses lodK = 0.
+        // The walk reaches a material, never an octant or average.
+        // Defer face distance arithmetic until the last descent.
+        int ae = e;
+        ivec3 c3 = (ip >> e) & 3;
+        uint bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
+        uint word = bit < 32u ? node.mask.x : node.mask.y;
+        bool occupied = ((word >> (bit & 31u)) & 1u) != 0u;
+        if (occupied) {
+            bool isHomog = (node.meta & META_HOMOG) != 0u;
+            uint matId;
+            if (isHomog) {
+                matId = node.base;
+            } else if ((node.meta & META_LEAF) != 0u) {
+                matId = leafMaterial(node.base, node.meta, popBelow(node.mask, bit));
+            } else {
+                uint child = node.base + popBelow(node.mask, bit);
+                Node ch = readNode(child);
+                // A transparent homogeneous node is crossed as a whole.
+                if ((ch.meta & META_HOMOG) == 0u || (materials[ch.base].flags & MAT_TRANSPARENT) == 0u) {
+                    RAY_PARENT(e >> 1) = nodeIdx;
+                    nodeIdx = child;
+                    node = ch;
+                    e -= 2;
+                    continue;
+                }
+                matId = ch.base;
+            }
+            uint mflags = materials[matId].flags;
+            bool clear = (mflags & MAT_TRANSPARENT) != 0u;
+            ivec3 cI = ip & -(1 << e);
+            float cV = uintBitsToFloat(uint(e + 127) << 23);
+            vec3 te = (cV - (vec3(omI - cI) + omF)) * inv;
+            float tc = max(max(te.x, te.y), max(te.z, 0.0));
+            int axis = tc == 0.0 ? 1 : (te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2));
+#else
         int ae = e + int(oct);
         bool occupied;
         uint bit = 0u;
@@ -707,7 +758,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                     }
                     inner = !one || (materials[matId].flags & MAT_TRANSPARENT) == 0u;
                     if (inner) {
-                        stk[e >> 1] = nodeIdx;
+                        RAY_PARENT(e >> 1) = nodeIdx;
                         nodeIdx = nIdx;
                         node = ch;
                         e -= 2;
@@ -718,6 +769,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             }
             uint mflags = one ? materials[matId].flags : 0u;
             bool clear = one ? (mflags & MAT_TRANSPARENT) != 0u : (cm & META_CLEAR) != 0u;
+#endif
             if (!clear) {
                 h.valid = true;
                 h.t = tc;
@@ -725,6 +777,12 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 h.normal[axis] = flip[axis] ? -1.0 : 1.0;
                 h.cellSize = cV;
                 h.cellPos = vec3(rootLow) + mix(vec3(cI), vec3(S) - vec3(cI) - cV, flip);
+#ifdef LIGHTING_TRACE
+                h.normalIdx = nodeIdx;
+                h.matId = matId;
+                h.color = materials[matId].albedo;
+                h.foliage = (mflags & MAT_FOLIAGE) != 0u;
+#else
                 h.normalIdx = nIdx;
                 if (one) {
                     h.matId = matId;
@@ -734,6 +792,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                     h.color = metaColor(cm);
                     h.foliage = ((cm >> 24) & 1u) != 0u;
                 }
+#endif
                 return h;
             }
             // Transparent: note where the ray first met any, and walk on
@@ -760,6 +819,13 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             // (in a node that is one transparent material through and
             // through, the whole node is left at once)
             if (isHomog) ae = e + 2;
+#ifdef LIGHTING_TRACE
+        } else if ((word & (0x00330033u << (bit & 10u))) == 0u) {
+            ae = e + 1;
+        }
+        int cell = 1 << ae;
+        ivec3 cminI = ip & -cell;
+#else
         } else if (!oct) {
             // an empty 2x2x2 group of cells is left in one step
             uint g = bit & 42u;
@@ -768,6 +834,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
         }
         // on, out through the low sides of this cell
         ivec3 cminI = (ip >> ae) << ae;
+#endif
         vec3 rel = vec3(omI - cminI) + omF;
         vec3 sd = -rel * inv;
         t = min(min(sd.x, sd.y), sd.z);
@@ -778,6 +845,15 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             if (clearLen > maxLen) return h;
         }
         bvec3 crossed = equal(sd, vec3(t));
+#ifdef LIGHTING_TRACE
+        ivec3 q = clamp(ivec3(rel + dm * t), ivec3(0), ivec3(cell - 1));
+        ip = mix(cminI + q, cminI - 1, crossed);
+        ivec3 df = ip ^ cminI;
+        int changed = df.x | df.y | df.z;
+        if (changed < 0) return h;
+        int de = findMSB(uint(changed)) & ~1;
+        if (de > e) {
+#else
         ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
         ip = mix(cminI + q, cminI - 1, crossed);
         if (any(lessThan(ip, ivec3(0)))) return h; // out of the tree
@@ -785,9 +861,10 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
         int de = findMSB(uint(df.x | df.y | df.z)) & ~1;
         if (de > e) {
             if (de > rootExp) return h;
+#endif
             e = de;
             oct = false;
-            nodeIdx = stk[e >> 1];
+            nodeIdx = RAY_PARENT(e >> 1);
             node = readNode(nodeIdx);
         }
     }
@@ -814,11 +891,11 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
 // further out it was a third brighter, and the change lay across every
 // hillside. (For the sky's rays they stay in the way: it is dimmer down
 // between the blades, as it is.)
-float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-               float tCap, float fFloor, bool pastSlight) {
+float traceOccFrom(ivec3 baseVoxel, uint rootIdx, float S, vec3 ro, vec3 rd,
+                   float lodK, float tStart, float tCap, float fFloor, bool pastSlight) {
     vec3 rdz = mix(rd, vec3(1e-7), lessThan(abs(rd), vec3(1e-7)));
     vec3 invT = 1.0 / rdz;
-    ivec3 rootLow = rootIdx == 0u ? pc.nearRoot.xyz : ivec3(0);
+    ivec3 rootLow = (rootIdx == 0u ? pc.nearRoot.xyz : ivec3(0)) - baseVoxel;
     vec3 tA = (vec3(rootLow) - ro) * invT;
     vec3 tB = (vec3(rootLow) + vec3(S) - ro) * invT;
     vec3 tMin3 = min(tA, tB);
@@ -826,7 +903,11 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
     float t0 = max(max(tMin3.x, tMin3.y), tMin3.z);
     float t1 = min(min(tMax3.x, tMax3.y), tMax3.z);
     float t = max(max(t0, 0.0), tStart);
+#ifdef LIGHTING_TRACE
+    if (t1 <= t || t > tCap) return 1.0;
+#else
     if (t1 <= t) return 1.0;
+#endif
 
     bvec3 flip = greaterThan(rdz, vec3(0.0));
     // The eye, mirrored: the voxel it is in and where in that voxel. Kept
@@ -838,20 +919,45 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
     ivec3 omI = mix(localVoxel, ivec3(S) - 1 - localVoxel, flip);
     vec3 omF = mix(ro - roFloor, 1.0 - (ro - roFloor), flip);
     vec3 dm = -abs(rdz);
+#ifdef LIGHTING_TRACE
+    vec3 inv = -abs(invT);
+#else
     vec3 inv = 1.0 / dm;
+#endif
     uint mirror = (flip.x ? 3u : 0u) | (flip.y ? 12u : 0u) | (flip.z ? 48u : 0u);
     ivec3 mirror1 = ivec3(flip);
     ivec3 top = ivec3(S) - 1;
     int rootExp = findMSB(uint(S)) - 2;
 
     ivec3 ip = clamp(omI + ivec3(floor(omF + dm * t)), ivec3(0), top);
+#ifdef LIGHTING_TRACE
+    // A point light's exact ray cannot select an octant or
+    // averaged node. The smallest interior cell is 4 voxels wide.
+    bool local = lodK == 0. && fFloor == 1.;
+#endif
     int e = rootExp;
     bool oct = false;
     uint nodeIdx = rootIdx;
     Node node = readNode(nodeIdx);
+#ifndef LIGHTING_TRACE
     uint stk[MAX_LEVELS];
+#endif
 
     for (uint iter = 0u; iter < 640u; iter++) {
+#ifdef LIGHTING_TRACE
+        // Same two-bit child address and empty-octant skip as the
+        // primary walk. Bit five determines the 32-bit half.
+        ivec3 c3 = (ip >> e) & 3;
+        uint bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
+        uint word = bit < 32u ? node.mask.x : node.mask.y;
+        bool wholeOctantEmpty = (word & (0x00330033u << (bit & 10u))) == 0u;
+        bool occupied = oct ? !wholeOctantEmpty : ((word >> (bit & 31u)) & 1u) != 0u;
+        int ae = e + int(oct || wholeOctantEmpty);
+        if (occupied) {
+            bool atom = (node.meta & (META_LEAF | META_HOMOG)) != 0u;
+            float F = max(t * lodK, fFloor);
+            float cV = uintBitsToFloat(uint(ae + 127) << 23);
+#else
         if (t > tCap) return 1.0;
         int ae = e + int(oct);
         bool occupied;
@@ -867,13 +973,22 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
             bool atom = (node.meta & (META_LEAF | META_HOMOG)) != 0u;
             float F = max(t * lodK, fFloor);
             float cV = float(1 << ae);
+#endif
+#ifdef LIGHTING_TRACE
+            if (!oct && !atom && (local || cV > F)) {
+#else
             if (!oct && !atom && cV > F) {
-                stk[e >> 1] = nodeIdx;
+#endif
+                RAY_PARENT(e >> 1) = nodeIdx;
                 nodeIdx = node.base + popBelow(node.mask, bit);
                 node = readNode(nodeIdx);
                 OCC_PAST_SLIGHT
                 e -= 2;
+#ifdef LIGHTING_TRACE
+                oct = !local && cV * 0.5 <= F;
+#else
                 oct = cV * 0.5 <= F;
+#endif
                 continue;
             }
             // blocked - unless what is in the way lets light through
@@ -882,9 +997,17 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
                 clear = (materials[node.base].flags & MAT_TRANSPARENT) != 0u;
             } else if (oct) {
                 clear = (node.meta & META_CLEAR) != 0u;
+#ifdef LIGHTING_TRACE
+            } else if (local || (node.meta & META_LEAF) != 0u) {
+#else
             } else if ((node.meta & META_LEAF) != 0u) {
+#endif
                 // (the materials are counted by the mask as it is stored)
+#ifdef LIGHTING_TRACE
+                uint rank = popBelow(pastSlight && (node.meta & META_SWAYED) != 0u
+#else
                 uint rank = popBelow((node.meta & META_SWAYED) != 0u
+#endif
                                                ? readNode(nodeIdx).mask : node.mask, bit);
                 uint m = leafMaterial(node.base, node.meta, rank);
                 clear = (materials[m].flags & MAT_TRANSPARENT) != 0u;
@@ -892,6 +1015,11 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
                 clear = (readNode(node.base + popBelow(node.mask, bit)).meta & META_CLEAR) != 0u;
             }
             if (!clear) return 0.0;
+#ifdef LIGHTING_TRACE
+        }
+        int cell = 1 << ae;
+        ivec3 cminI = ip & -cell;
+#else
         } else if (!oct) {
             // an empty 2x2x2 group of cells is left in one step
             uint g = bit & 42u;
@@ -899,10 +1027,20 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
             if ((w & 0x00330033u) == 0u) ae = e + 1;
         }
         ivec3 cminI = (ip >> ae) << ae;
+#endif
         vec3 rel = vec3(omI - cminI) + omF;
         vec3 sd = -rel * inv;
         t = min(min(sd.x, sd.y), sd.z);
         bvec3 crossed = equal(sd, vec3(t));
+#ifdef LIGHTING_TRACE
+        ivec3 q = clamp(ivec3(rel + dm * t), ivec3(0), ivec3(cell - 1));
+        ip = mix(cminI + q, cminI - 1, crossed);
+        ivec3 df = ip ^ cminI;
+        int changed = df.x | df.y | df.z;
+        if (changed < 0 || t > tCap) return 1.0;
+        int de = findMSB(uint(changed)) & ~1;
+        if (de > e) {
+#else
         ivec3 q = clamp(ivec3(floor(rel + dm * t)), ivec3(0), ivec3((1 << ae) - 1));
         ip = mix(cminI + q, cminI - 1, crossed);
         if (any(lessThan(ip, ivec3(0)))) return 1.0;
@@ -910,9 +1048,10 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
         int de = findMSB(uint(df.x | df.y | df.z)) & ~1;
         if (de > e) {
             if (de > rootExp) return 1.0;
+#endif
             e = de;
             oct = false;
-            nodeIdx = stk[e >> 1];
+            nodeIdx = RAY_PARENT(e >> 1);
             node = readNode(nodeIdx);
         }
     }
@@ -924,6 +1063,12 @@ float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart
 #endif
 }
 #undef OCC_PAST_SLIGHT
+#undef RAY_PARENT
+
+float traceOcc(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
+               float tCap, float fFloor, bool pastSlight) {
+    return traceOccFrom(ivec3(0), rootIdx, S, ro, rd, lodK, tStart, tCap, fFloor, pastSlight);
+}
 
 // 2D value noise in [0,1], smooth-interpolated lattice hashes.
 //

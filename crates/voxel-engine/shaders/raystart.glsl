@@ -241,6 +241,18 @@ void rayStart(uvec2 pix, uvec2 res, bool wide, out float tStart, out float tGap0
         }
     }
 
+    // A probe or a finer leaf may have occupied an empty cell in
+    // front of what history saw. Only shorten a skip that can reach
+    // one. The depth map covers the current pose and all jitter offsets.
+    if (pc.addedScale.x > 0.) {
+        float cap = addedStart(pix);
+        tStart = min(tStart, cap);
+        if (tGap0 < 1e29) {
+            if (cap <= tGap0) tGap0 = tGap1 = 1e30;
+            else tGap1 = min(tGap1, cap);
+        }
+    }
+
     // The previous frame's surface can be behind a newly placed object.
     // Discard temporal skips only if they could skip changed geometry.
     if (pc.hotLo[0].w > 0.5) {

@@ -1,0 +1,39 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+layout(local_size_x=32) in;
+#include "frame.glsl"
+#include "body_depth.glsl"
+#define CROWD_LIGHT
+#include "crowd.glsl"
+#include "crowd_sun.glsl"
+#include "crowd_pose.glsl"
+
+// An arbitrary subgroup size must give the same 32-bit mask. Each
+// group owns one word at job.w and makes at most 32 world queries.
+shared uint hit[32];
+
+void main() {
+    uint id = gl_LocalInvocationIndex;
+    // Pose, xyz word, remaining positions, output word.
+    uvec4 job = floatBitsToUint(live[cp.first+gl_WorkGroupID.x]);
+    uint flag = 0u;
+    if (id<job.z && pc.sun.y>0.) {
+        uint i = job.y+3u*id;
+        vec3 p = uintBitsToFloat(uvec3(views[i],views[i+1u],views[i+2u]));
+        uvec4 slot = floatBitsToUint(live[job.x]);
+        uint profile = (slot.x>>31u)!=0u ? slot.y : ~0u;
+        Unit u = units[slot.x&65535u];
+        vec3 shape = vec3(0.), n = vec3(0.), at;
+        livePlacement(p,job.x,profile,true,0u,u,shape,n,at);
+        vec3 relative = u.position + worldTurn(at,unpackSnorm2x16(u.direction))*u.scale;
+        // The opaque world tracer returns exactly 0 or 1.
+        flag = uint(sunVisibility(relative))<<id;
+    }
+    hit[id] = flag;
+    barrier();
+    if (id==0u) {
+        uint mask = 0u;
+        for(uint k=0;k<32u;k++) mask |= hit[k];
+        sunlight[job.w] = mask;
+    }
+}

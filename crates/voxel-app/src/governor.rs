@@ -87,6 +87,8 @@ pub struct Governor {
     slowest: usize,
     /// Moving average for the rate in use, based on completed frames.
     work_ms: Option<f32>,
+    /// Fraction of the configured limit for additional light cache samples.
+    refinement: f32,
     /// Keep the window in wall seconds even when vsync limits presents.
     recent: VecDeque<Sample>,
     span_s: f32,
@@ -115,6 +117,7 @@ impl Governor {
             rate: EIGHTH,
             slowest: RATES - 1,
             work_ms: None,
+            refinement: 1.0,
             recent: VecDeque::new(),
             span_s: 0.0,
             since_switch_s: 0.0,
@@ -154,6 +157,30 @@ impl Governor {
         if self.recent.len() >= 8 && ms.is_finite() && ms > 0. {
             self.work_ms = Some(self.work_ms.map_or(ms, |avg| avg + (ms - avg) / 32.));
         }
+    }
+
+    /// Reserve time for the other passes before improving light texels
+    /// which already have an estimate. New surfaces still get their first
+    /// sample immediately, even during rapid travel. The GPU distributes
+    /// this budget across the picture using its existing request lottery.
+    pub fn light_budget(&mut self, limit: u32, light_ms: f32, gpu_ms: f32) -> u32 {
+        if gpu_ms.is_finite() && light_ms > 0. && gpu_ms >= light_ms {
+            let other = gpu_ms - light_ms;
+            // Leave headroom for expensive views and the presentation tail.
+            // Never starve refinement when the other passes run over.
+            let goal = (0.78 * self.floor_ms - other)
+                .clamp(0.10 * self.floor_ms, 0.32 * self.floor_ms);
+            if light_ms > 1.15 * goal {
+                self.refinement *= (goal / light_ms).max(0.5);
+            } else if light_ms < 0.78 * goal {
+                // Completed draws can lag the budget decision by a few
+                // frames. Increase gradually to avoid repeated bursts.
+                self.refinement = (self.refinement * 1.06).min(1.);
+            }
+        }
+        let floor = limit.min(8192);
+        self.refinement = self.refinement.max(floor as f32 / limit.max(1) as f32);
+        ((limit as f32 * self.refinement) as u32).clamp(floor, limit)
     }
 
     fn next_cost(&self) -> f32 {
@@ -317,6 +344,26 @@ impl Governor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lighting_sheds_extra_samples_then_recovers_with_headroom() {
+        let mut g = Governor::new(180.);
+        let limit = 1 << 17;
+        assert_eq!(g.light_budget(limit, 1., 2.), limit);
+        for _ in 0..8 {
+            g.light_budget(limit, 3., 9.);
+        }
+        assert_eq!(g.light_budget(limit, 3., 9.), 8192);
+        assert_eq!(g.light_budget(limit, f32::NAN, 0.), 8192);
+        let recovering = g.light_budget(limit, 0.2, 3.);
+        assert!((8192..9000).contains(&recovering));
+        for _ in 0..80 {
+            g.light_budget(limit, 0.3, 3.);
+        }
+        assert_eq!(g.light_budget(limit, 0.3, 3.), limit);
+        assert_eq!(g.light_budget(1024, 3., 9.), 1024);
+        assert_eq!(g.light_budget(0, 1., 4.), 0);
+    }
 
     #[test]
     fn adaptive_floor_survives_startup_overload_and_recovery() {

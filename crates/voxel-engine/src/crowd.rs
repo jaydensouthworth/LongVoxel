@@ -5,7 +5,7 @@
 mod atlas;
 mod components;
 pub use components::{Assembly, Bend, Crossbar, Section};
-pub(crate) use components::{Parts, Sections};
+pub(crate) use components::{Parts, Sections, SunPoints};
 mod fine;
 mod surface;
 use crate::types::Camera;
@@ -373,6 +373,37 @@ impl Model {
         self.radius
     }
 
+    // Include the space swept between baked samples as well as the
+    // caller's envelope for live poses. Calculated once at upload.
+    pub(crate) fn cull_radius(&self) -> f32 {
+        let radius = self.fine.as_ref().map_or(self.radius, |l| l.radius);
+        if !self.sections.is_empty() {
+            return radius; // the silhouette owns the bound for assembled units
+        }
+        let mut reach2 = [0.0_f32; MAX_PARTS];
+        for v in &self.vertices {
+            let i = ((v.face >> 16) & 255) as usize;
+            reach2[i] = reach2[i].max(Vec3::from(v.position).length_squared());
+        }
+        let parts = self.part_count();
+        let mut margin = self.pose_margin;
+        for (i, a) in self.joints.iter().enumerate() {
+            let b = self.joints[(i + parts) % self.joints.len()];
+            if a.rotation == b.rotation {
+                continue; // translation alone stays inside the convex bound
+            }
+            // In the nearest half-interval, nlerp through an angle θ
+            // can displace a point by at most 2 r sin(θ/4), and the
+            // joint translates by at most half the key separation.
+            let q = Quat::from_array(a.rotation);
+            let dot = q.dot(Quat::from_array(b.rotation)).abs().min(1.);
+            let arc = ((2. - 2. * dot) * reach2[i % parts]).sqrt();
+            let shift = Vec3::from_slice(&a.translation) - Vec3::from_slice(&b.translation);
+            margin = margin.max(arc + 0.5 * shift.length());
+        }
+        radius + margin
+    }
+
     /// Actual number of animation steps in the directional image atlas.
     pub fn view_phases(&self) -> usize {
         self.phases
@@ -516,6 +547,40 @@ impl Frame {
 
     pub(crate) fn pose_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.poses)
+    }
+
+    // The fragment mask can only change for a root projected inside
+    // this horizontal segment. Ignore height and pad the capsule so
+    // borderline candidates use the original shader calculation.
+    fn may_fade(&self, unit: &DrawUnit) -> bool {
+        let [_, x, _, z, radius] = self.sight;
+        let [px, _, pz] = unit.position;
+        if radius <= 0. || (x == px && z == pz) {
+            return false;
+        }
+        let reach = radius + 0.0001 * (1. + x.abs() + z.abs());
+        if px < x.min(0.) - reach || px > x.max(0.) + reach
+            || pz < z.min(0.) - reach || pz > z.max(0.) + reach
+        {
+            return false;
+        }
+        let area = px * z - pz * x;
+        area * area <= reach * reach * (x * x + z * z)
+    }
+
+    pub(crate) fn regular_fade(&self, model: usize) -> bool {
+        let batch = &self.batches[model];
+        self.sight[4] > 0.
+            && batch
+                .geometry
+                .iter()
+                .chain(&batch.refined)
+                .any(|unit| self.may_fade(unit))
+    }
+
+    #[inline]
+    pub(crate) fn component_fade(&self, source: usize, actor: u32) -> bool {
+        self.may_fade(&self.batches[source].assembled[actor as usize])
     }
 
     pub(crate) fn components(&self) -> impl ExactSizeIterator<Item = &[Parts]> {
@@ -899,6 +964,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn occlusion_bounds_cover_midstep_and_cycle_wrap() -> Result<()> {
+        // A long part on a displaced joint swings further forward
+        // between the endpoints than it does at either baked sample.
+        let part = Part {
+            dims: [8, 1, 1],
+            cells: &[2; 8],
+            voxel_size_m: 0.125,
+        };
+        let mut poses = [Pose {
+            translation: Vec3::X,
+            rotation: Quat::from_rotation_y(1.4),
+        }; SAMPLES];
+        poses[0].rotation = Quat::from_rotation_y(-1.4);
+        let mut model = Model::bake_parts_with_phases(&[part], &poses, 1)?;
+        let outer = Vec3::new(2., 0., 0.125) - Vec3::Y * model.center_y;
+        assert!(outer.length() > model.radius());
+        assert!(model.cull_radius() >= outer.length());
+        model.reserve_poses(1, 2.)?;
+        assert!(model.cull_radius() >= model.radius() + 2.);
+        Ok(())
+    }
+
+    #[test]
     fn pose_budget_only_spent_on_visible_geometry() -> Result<()> {
         assert_eq!(std::mem::size_of::<DrawUnit>(), 32);
         assert_eq!(std::mem::size_of::<PartTransform>(), 48);
@@ -970,6 +1058,27 @@ mod tests {
             assert_eq!(visible[2].motion, visible[3].motion);
         }
         Ok(())
+    }
+
+    #[test]
+    fn sight_bound_keeps_overlapping_roots_and_releases_the_subject() {
+        let mut f = Frame::default();
+        f.sight = [1.27, 3., -1.62, 4., 0.5];
+        let root = |x, z| DrawUnit {
+            position: [x, -1.66, z],
+            ..DrawUnit::zeroed()
+        };
+        assert!(!f.may_fade(&root(3., 4.)));
+        assert!(!f.may_fade(&root(9., 12.)));
+        assert!(!f.may_fade(&root(1., 3.)));
+        for t in 0..101 {
+            let t = t as f32 * 0.01;
+            for side in [-0.5, 0.5] {
+                assert!(f.may_fade(&root(3.*t + 0.8*side, 4.*t - 0.6*side)));
+            }
+        }
+        f.sight[4] = 0.;
+        assert!(!f.may_fade(&root(1.5, 2.)));
     }
 
     #[test]

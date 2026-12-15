@@ -40,10 +40,18 @@ void main() {
                 if (q.x < res.x && q.y < res.y) m = min(m, nearDepth(imageLoad(tNearPrev, q).r));
             }
         }
-        part[gl_LocalInvocationIndex] = m;
+        // Reduce columns in parallel before combining their minima. Every
+        // invocation reaches both barriers, including a partial edge tile.
+        uint lane = gl_LocalInvocationIndex;
+        part[lane] = m;
         barrier();
-        if (gl_LocalInvocationIndex == 0u) {
-            for (int i = 1; i < 64; i++) m = min(m, part[i]);
+        if (lane < 8u) {
+            for (uint i = 8u; i < 64u; i += 8u) m = min(m, part[i + lane]);
+            part[lane] = m;
+        }
+        barrier();
+        if (lane == 0u) {
+            for (int i = 1; i < 8; i++) m = min(m, part[i]);
             ivec2 size = pyrSize(4);
             if (block.x < size.x && block.y < size.y) {
                 pyr[pyrOffset(4, false) + block.y * size.x + block.x] = m;

@@ -520,7 +520,12 @@ void main() {
     // every distance. An edited wall can sit on a block with an up
     // normal. Turning towards it as the voxel approaches a pixel also
     // puts the wall's light probe inside the wall.
-    if (planar) faceness = 0.;
+    // The vertical slivers of a shallow paved slope alternate between
+    // X and Z faces. Lighting each axis independently put a checker of
+    // bright squares across a single stone. Use the same surveyed slope
+    // as the course above, retaining the actual geometry and shadows.
+    if (planar || (finished && !hard && reliefPattern(flags) == SETTS &&
+                   hit.normal.y == 0. && nodeN.y > 0.68)) faceness = 0.;
     else if (finished && hard) faceness = 1.;
     vec3 n = hard
         ? normalize(mix(nodeN, hit.normal, faceness))

@@ -1,0 +1,35 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "frame.glsl"
+#include "scene_depth.glsl"
+
+// One maximum in metres per 16 by 16 tile. Read the exact terrain
+// depths used by shadeUnit. One missing sample keeps the tile open.
+// Level one of the ray-start pyramid is scratch after the trace.
+layout(local_size_x=64) in;
+layout(push_constant) uniform Viewport { vec2 target; } cp;
+layout(std430,binding=15) writeonly buffer Tiles { float farthest[]; };
+shared float depths[64];
+void main() {
+    if (any(notEqual(cp.target,pc.params.zw))) return;
+    uint i = gl_LocalInvocationIndex;
+    ivec2 p = ivec2(gl_WorkGroupID.xy)*16 + ivec2(i&15u,i>>4u);
+    float d = 0.;
+    for (int y=0;y<16;y+=4) {
+        ivec2 pixel = min(p+ivec2(0,y),ivec2(cp.target)-1);
+        float terrain = sceneDepth(pixel);
+        d = max(d,terrain>0. ? terrain : 1e30);
+    }
+    depths[i] = d;
+    barrier();
+    // Reduce in two stages without assuming a device subgroup width.
+    if (i<8u) {
+        for (uint j=8u;j<64u;j+=8u) d = max(d,depths[i+j]);
+        depths[i] = d;
+    }
+    barrier();
+    if (i==0u) {
+        for (int j=1;j<8;++j) d = max(d,depths[j]);
+        farthest[gl_WorkGroupID.y*gl_NumWorkGroups.x + gl_WorkGroupID.x] = d*VOXEL_M;
+    }
+}

@@ -230,7 +230,7 @@ fn new_near_detail_displaces_a_coarse_silhouette_in_a_few_visits() -> Result<()>
             }
         }
         packet.regions[0].push((0, 0, 16));
-        view.render_streamed(&gpu, &mut buffers, &[packet], &frame)?;
+        view.render_streamed(&gpu, &mut buffers, std::slice::from_ref(&packet), &frame)?;
         for _ in 1..20 {
             view.render(&gpu, &frame)?;
         }
@@ -239,23 +239,38 @@ fn new_near_detail_displaces_a_coarse_silhouette_in_a_few_visits() -> Result<()>
         frame.quarter = false;
         view.inner.discard_camera_history();
         view.render(&gpu, &frame)?;
-        Ok((before, after, view.read_pixels(&gpu)?, worst))
+        let sky = view.read_pixels(&gpu)?;
+        // Reverse the change with no intervening motion. All previous
+        // depths now reach the sky. A new page must be able to insert
+        // a surface in front of that history, even on late rest tiles.
+        frame.checkerboard = true;
+        frame.quarter = true;
+        for _ in 0..32 { view.render(&gpu, &frame)?; }
+        packet.blob.copy_from_slice(bytemuck::bytes_of(&world.nodes[0]));
+        packet.added_cells = std::sync::Arc::from([packet.refined.unwrap()]);
+        view.render_streamed(&gpu, &mut buffers, &[packet], &frame)?;
+        for _ in 1..20 { view.render(&gpu, &frame)?; }
+        Ok((before, after, sky, worst, view.read_pixels(&gpu)?))
     })();
     view.destroy(&mut gpu);
     buffers.destroy(&mut gpu);
-    let (before, after, expected, worst) = result?;
+    let (before, after, expected, worst, restored) = result?;
     assert!(worst.iter().all(|&v| v <= 2), "stationary edge changed by {worst:?}");
     let mut count = 0;
     let mut error = 0;
-    for ((a, b), e) in before.iter().zip(&after).zip(&expected) {
+    let mut missed = 0;
+    for (((a, b), e), r) in before.iter().zip(&after).zip(&expected).zip(&restored) {
         if e.abs_diff(*a) > 45 {
             count += 1;
             error += u32::from(e.abs_diff(*b));
+            missed += u32::from(r.abs_diff(*a));
         }
     }
     assert!(count > WIDTH * HEIGHT / 3, "only {count} channels changed");
     let mean = error as f32 / count as f32;
     eprintln!("{count} changed channels, mean residual after five samples {mean:.3}");
     assert!(mean < 12.);
+    let missed = missed as f32 / count as f32;
+    assert!(missed < 12., "restored foreground residual after five visits {missed:.3}");
     Ok(())
 }

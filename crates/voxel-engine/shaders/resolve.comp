@@ -96,124 +96,56 @@ layout(std430, binding = 20) buffer HolesOut {
     uint holesOut[];
 };
 
-const float MAX_SAMPLES = 48.0;
+// Reprojection and validity always use the true, unshifted depth grid.
+// Move only the location at which the selected colour history is read.
+vec2 phaseNow() { return unpackSnorm2x16(pc.colorShift.x); }
+vec2 phasePrior() { return unpackSnorm2x16(pc.colorShift.y); }
 
-// The history image keeps 11 significant bits per channel. A blend that
-// moves a value by less than half of its last bit would round straight
-// back, and with a blend weight of 0.04 that happens once history is
-// within 1.5/255 of the truth: it stops converging and whatever the pixel
-// showed before stays as a faint ghost. Rounding up or down at random in
-// proportion to the remainder is right on average, so the mean keeps
-// moving however small the steps. The rounding is done here, onto values
-// the image can hold exactly: how a driver rounds on store is its own
-// business (truncation, as it turns out, which on its own drags every
-// pixel 1.5/255 dark).
-vec3 unbiasedHalf(vec3 c, uvec2 pix) {
-    uint h = pcgHash(pix.x + pix.y * 8192u + uint(pc.misc2.z) * 67108864u);
-    vec3 rnd = vec3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u))
-        * (1.0 / 1024.0);
-    vec3 stepSize = exp2(floor(log2(max(c, vec3(1e-4)))) - 10.0);
-    return floor(c / stepSize + rnd) * stepSize;
-}
-
-// History for a pixel whose content is assumed to be at depth t along dir.
-// Returns colour (rgb) and sample count (a); a < 0 means no valid history.
-vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion) {
-    const vec4 NONE = vec4(0.0, 0.0, 0.0, -1.0);
-    motion = 0.0;
-    vec2 pp;
-    float dist;
-    vec3 dv = camDelta();
-    if (!toPrev(dv + dir * min(t, 5e8), res, pp, dist)) return NONE;
-    motion = length(pp - pixCenter);
-    // History ends where the image does. (Not half a pixel inside it,
-    // where the four pixels around the point stop all being in the
-    // image: the outermost row and column then never have a history,
-    // and show one sample or a guess, in turn, for ever.) A tap beyond
-    // the edge is the edge pixel.
-    if (any(lessThan(pp, vec2(0.0))) || any(greaterThanEqual(pp, res))) return NONE;
-    vec2 fpos = pp - 0.5;
-    ivec2 ip0 = ivec2(floor(fpos));
+vec4 historyAt(vec2 pp, vec2 res, float motion, float trust, bool sky) {
     ivec2 hi = ivec2(res) - 1;
-    ivec2 nearest = clamp(ivec2(pp), ivec2(0), hi);
-    float tp = imageLoad(tPrev, nearest).r;
-    bool sameSurface = (tp > 1e29 && t > 1e29) || abs(tp - dist) < 0.06 * dist + 4.0;
-    float trust = 1.0;
-    if (!sameSurface) {
-        // History shows another surface than the one assumed. Does it
-        // still cover this pixel? (sky has no parallax, so any far point
-        // along its direction will do)
-        vec3 pr = prevRay(vec2(nearest) + 0.5, res);
-        vec2 back;
-        if (!toCur(pr * min(tp, 4e8) - dv, res, back) || length(back - pixCenter) > 1.0) {
-            return NONE;
-        }
-        // ... and has it stayed put against the assumed one? With the
-        // camera at rest or only turning, the two surfaces of a silhouette
-        // pixel keep their places and its history is what anti-aliases
-        // the edge. Once the camera travels they slide apart, and history
-        // of the one that is leaving is a ghost in the making: trusted
-        // less the further it has slid this frame, not at all past a
-        // quarter of a pixel.
-        vec2 backT;
-        if (toCur(pr * min(dist, 4e8) - dv, res, backT)) {
-            float slid = length(back - backT) * 4.0;
-            if (slid > 1.0) return NONE;
-            trust = (1.0 - slid) * (1.0 - slid);
-        }
-    }
-    // history that lands on a pixel centre is that pixel, not a blend of
-    // four that happens to weigh one of them 0.999
-    if (all(lessThan(abs(pp - (vec2(nearest) + 0.5)), vec2(0.02)))) {
+    pp = clamp(pp, vec2(0.), res - .0005);
+    ivec2 nearest = min(ivec2(pp), hi);
+    // Only allow projection round-off. Even a .02 pixel snap can leave
+    // a skyline pinned to the screen for several pixels of movement.
+    if (all(lessThan(abs(pp - (vec2(nearest) + .5)), vec2(.00075)))) {
         vec4 hc = imageLoad(colorPrev, nearest);
         return vec4(hc.rgb, hc.a * trust);
     }
-    vec2 f = fpos - vec2(ip0);
-    if (t > 1e29 && tp > 1e29) {
-        // Sky then and sky now: nothing in it is fine enough to be worn
-        // down by resampling, and four taps are a quarter of the reads.
-        ivec2 q0 = max(ip0, ivec2(0));
-        ivec2 q1 = min(ip0 + 1, hi);
-        vec4 a = imageLoad(colorPrev, q0);
-        vec4 b = imageLoad(colorPrev, ivec2(q1.x, q0.y));
-        vec4 c = imageLoad(colorPrev, ivec2(q0.x, q1.y));
-        vec4 d = imageLoad(colorPrev, q1);
-        vec3 col = mix(mix(a.rgb, b.rgb, f.x), mix(c.rgb, d.rgb, f.x), f.y);
-        return vec4(col, imageLoad(colorPrev, nearest).a * trust);
+    if (sky) {
+        vec3 c = textureLod(colorPrevLin, min(pp, res - .5), 0.).rgb;
+        return vec4(c, imageLoad(colorPrev, nearest).a * trust);
     }
-    // (What the moving image loses, by how much of it is traced a frame:
-    // mean error against the converged still, summed over the eight
-    // paths of tools/measure's motion and ground tests, is 18.3 with
-    // every pixel traced, 20.8 with half, 24.1 with a quarter, 30.1 with
-    // an eighth. It is the samples that are missing, not how history is
-    // kept, 2026-12-07: letting a fresh sample keep more or less of the
-    // history at an eighth changes nothing (28.8-30.9 from 0.86 to 0.93
-    // a frame); history read from the nearest pixel alone, 33.3 at a
-    // quarter and 46.0 at an eighth; and history carried by the nearest
-    // pixel with where it lies in the pixel kept beside it, so that it
-    // is never filtered at all, 28.2-30.3 and 36.7 - sharp, and half a
-    // pixel out of place. The filter below blurs, and a blur is nearer
-    // the still than a sample in the wrong place.)
-    //
-    // Catmull-Rom over the 4x4 history pixels around the point. History is
-    // resampled again every frame the camera moves; bilinear, applied that
-    // often, wears fine detail down to mush, and the less often a pixel
-    // gets a fresh sample the further it wears. The cubic keeps it, held
-    // to the range of the four nearest so it cannot ring.
-    // (Keys' cubic: -0.5 is Catmull-Rom. With an eighth or a sixteenth
-    // of the image traced a frame a pixel's history is resampled eight
-    // or sixteen times between its samples, and a little more of the
-    // negative lobes keeps what that wears off: see FRESH_MOST.)
-    float KA = traceMode() >= 3 ? -0.65 : -0.5;
-    vec2 g = 1.0 - f;
-    vec4 wx = vec4(KA * f.x * g.x * g.x,
-                   ((KA + 2.0) * f.x - (KA + 3.0)) * f.x * f.x + 1.0,
-                   ((KA + 2.0) * g.x - (KA + 3.0)) * g.x * g.x + 1.0,
-                   KA * f.x * f.x * g.x);
-    vec4 wy = vec4(KA * f.y * g.y * g.y,
-                   ((KA + 2.0) * f.y - (KA + 3.0)) * f.y * f.y + 1.0,
-                   ((KA + 2.0) * g.y - (KA + 3.0)) * g.y * g.y + 1.0,
-                   KA * f.y * f.y * g.y);
+    vec2 position = pp - 0.5;
+    ivec2 ip0 = ivec2(floor(position));
+    vec2 f = position - vec2(ip0);
+    // For taps at -1, 0, 1 and 2 let the two outside weights be -a and
+    // -b. Fixing both the sum and first moment leaves two free parameters,
+    // the sum and difference of a and b. Tune contrast independently of
+    // position. A phase error would accumulate on every resampling.
+    vec2 m = f * (1. - f);
+    vec2 u = 1. - 2. * f;
+    float k = traceMode() >= 3 ? .65 : .5;
+    float skew = k;
+    vec2 bias = m * u * (2. * k - 1.);
+    if (pc.colorShift.x == 0u && pc.colorShift.y != 0u) {
+        // Leave a shifted grid through the same cubic as the display
+        // pass. Bilinear here produces a visible flash on stopping.
+        k = .690;
+        skew = k;
+        bias = m * u * (2. * k - 1.);
+    } else if (traceMode() == 2) {
+        float moving = smoothstep(.035, .49, motion);
+        k = mix(.5, pc.colorShift.x != 0u ? .646 : .728, moving);
+        skew = mix(.5, .200, moving);
+        bias = vec2(0.);
+    }
+    vec2 w = m * k;
+    vec2 v = m * u * skew;
+    vec2 a = .5 * (w + v), b = .5 * (w - v);
+    vec2 inner = f - a + 2. * b + bias;
+    vec2 left = 1. + w - inner;
+    vec4 wx = vec4(-a.x, left.x, inner.x, -b.x);
+    vec4 wy = vec4(-a.y, left.y, inner.y, -b.y);
     // Eight reads, not seventeen: a read of the history costs this pass
     // 0.01-0.02 ms a frame whatever it reads. The four nearest are read
     // as they are, since their range is wanted (and the pixel count comes
@@ -266,6 +198,86 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion)
     return vec4(clamp(sum, lo, top), n * trust);
 }
 
+vec4 stillColor(ivec2 ip, vec2 res) {
+    if (pc.colorShift.y == 0u) return imageLoad(colorPrev, ip);
+    return historyAt(vec2(ip) + .5 - phasePrior(), res, 0., 1., false);
+}
+
+const float MAX_SAMPLES = 48.0;
+
+// The history image keeps 11 significant bits per channel. A blend that
+// moves a value by less than half of its last bit would round straight
+// back, and with a blend weight of 0.04 that happens once history is
+// within 1.5/255 of the truth: it stops converging and whatever the pixel
+// showed before stays as a faint ghost. Rounding up or down at random in
+// proportion to the remainder is right on average, so the mean keeps
+// moving however small the steps. The rounding is done here, onto values
+// the image can hold exactly: how a driver rounds on store is its own
+// business (truncation, as it turns out, which on its own drags every
+// pixel 1.5/255 dark).
+vec3 unbiasedHalf(vec3 c, uvec2 pix) {
+    uint h = pcgHash(pix.x + pix.y * 8192u + uint(pc.misc2.z) * 67108864u);
+    vec3 rnd = vec3(float(h & 1023u), float((h >> 10) & 1023u), float((h >> 20) & 1023u))
+        * (1.0 / 1024.0);
+    vec3 stepSize = exp2(floor(log2(max(c, vec3(1e-4)))) - 10.0);
+    return floor(c / stepSize + rnd) * stepSize;
+}
+
+// History for a pixel whose content is assumed to be at depth t along dir.
+// Return the confidence, negative for no usable history. A missing ray
+// can test up to three different depths. Filter the colour only once.
+float checkHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion, out vec2 pp, out bool sky) {
+    const float NONE = -1.;
+    motion = 0.0;
+    float dist;
+    vec3 dv = camDelta();
+    if (!toPrev(dv + dir * min(t, 5e8), res, pp, dist)) return NONE;
+    motion = length(pp - pixCenter);
+    // History ends where the image does. (Not half a pixel inside it,
+    // where the four pixels around the point stop all being in the
+    // image: the outermost row and column then never have a history,
+    // and show one sample or a guess, in turn, for ever.) A tap beyond
+    // the edge is the edge pixel.
+    if (any(lessThan(pp, vec2(0.0))) || any(greaterThanEqual(pp, res))) return NONE;
+    ivec2 nearest = ivec2(pp);
+    float tp = imageLoad(tPrev, nearest).r;
+    bool sameSurface = (tp > 1e29 && t > 1e29) || abs(tp - dist) < 0.06 * dist + 4.0;
+    float trust = 1.0;
+    if (!sameSurface) {
+        // History shows another surface than the one assumed. Does it
+        // still cover this pixel? (sky has no parallax, so any far point
+        // along its direction will do)
+        vec3 pr = prevRay(vec2(nearest) + 0.5, res);
+        vec2 back;
+        if (!toCur(pr * min(tp, 4e8) - dv, res, back) || length(back - pixCenter) > 1.0) {
+            return NONE;
+        }
+        // ... and has it stayed put against the assumed one? With the
+        // camera at rest or only turning, the two surfaces of a silhouette
+        // pixel keep their places and its history is what anti-aliases
+        // the edge. Once the camera travels they slide apart, and history
+        // of the one that is leaving is a ghost in the making: trusted
+        // less the further it has slid this frame, not at all past a
+        // quarter of a pixel.
+        vec2 backT;
+        if (toCur(pr * min(dist, 4e8) - dv, res, backT)) {
+            float slid = length(back - backT) * 4.0;
+            if (slid > 1.0) return NONE;
+            trust = (1.0 - slid) * (1.0 - slid);
+        }
+    }
+    pp += phaseNow() - phasePrior();
+    sky = t > 1e29 && tp > 1e29;
+    return trust;
+}
+
+vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion, out vec2 pp) {
+    const vec4 NONE = vec4(0.0, 0.0, 0.0, -1.0);
+    bool sky;
+    float trust = checkHistory(dir, t, pixCenter, res, motion, pp, sky);
+    return trust >= 0. ? historyAt(pp, res, motion, trust, sky) : NONE;
+}
+
 // History of a pixel that shows a mirror image `tImage` away, in a level
 // surface at depth t. What a mirror shows moves across the screen as
 // things at that distance do, not as the mirror's own surface does: its
@@ -285,8 +297,6 @@ vec4 fetchMirror(vec3 dir, float t, float tImage, float room, vec2 pixCenter, ve
     if (!toPrev(dv + dir * min(tImage, 5e8), res, pp, dist)) return NONE;
     motion = length(pp - pixCenter);
     if (any(lessThan(pp, vec2(0.0))) || any(greaterThanEqual(pp, res))) return NONE;
-    vec2 fpos = pp - 0.5;
-    ivec2 ip0 = ivec2(floor(fpos));
     ivec2 hi = ivec2(res) - 1;
     ivec2 nearest = clamp(ivec2(pp), ivec2(0), hi);
     // The pixel found must have been looking at something at the
@@ -299,6 +309,11 @@ vec4 fetchMirror(vec3 dir, float t, float tImage, float room, vec2 pixCenter, ve
     float level = dir.y * t + dv.y;
     vec3 pr = prevRay(vec2(nearest) + 0.5, res);
     if (tp > 1e29 || abs(pr.y * tp - level) > room + 0.0006 * (t + tp)) return NONE;
+    pp += phaseNow() - phasePrior();
+    pp = clamp(pp, vec2(0.), res - .0005);
+    nearest = min(ivec2(pp), hi);
+    vec2 fpos = pp - 0.5;
+    ivec2 ip0 = ivec2(floor(fpos));
     if (all(lessThan(abs(pp - (vec2(nearest) + 0.5)), vec2(0.02)))) {
         return imageLoad(colorPrev, nearest);
     }
@@ -388,6 +403,27 @@ vec3 stationary(ivec2 p, vec3 cur, vec4 history, vec3 preview, float interval, b
     return first ? mean : mix(history.rgb, mean, response);
 }
 
+// The same moving quarter-rate sample contributes to up to four
+// native pixels. Estimate its colour at the actual subpixel location
+// before applying the residual to their individual histories. Directly
+// blending in a neighbouring ray would widen every wall edge in motion.
+float movingWeight(float motion, float interval, bool share) {
+    float retain = share ? (pc.colorShift.x != 0u ? .919 : .906) : .80;
+    float moving = min(1. - pow(retain, interval), FRESH_MOST);
+    return mix(0.04, moving, smoothstep(0., 0.44, motion * interval));
+}
+
+vec3 movingSample(vec3 history, vec3 sampleColor, vec2 previous, vec2 offset,
+                  vec2 res, float weight, float motion) {
+    vec2 delta = frameJitter() + offset - phaseNow();
+    vec2 at = clamp(previous + delta, vec2(0.5), res - 0.5);
+    vec3 prediction = textureLod(colorPrevLin, at, 0.).rgb;
+    vec3 residual = sampleColor - mix(history, prediction, .8);
+    vec2 tent = 1. - abs(delta);
+    float gain = weight * tent.x * tent.y * mix(0.87, 1., smoothstep(0.12, 0.88, motion));
+    return clamp(history + residual * gain, min(history, sampleColor), max(history, sampleColor));
+}
+
 void main() {
     uvec2 pix = gl_GlobalInvocationID.xy;
     if (traceMode() == 2) {
@@ -427,6 +463,7 @@ void main() {
     float count;
     float tEst;
     float motion = 0.0;
+    vec2 previous;
 
     if (traced) {
         vec4 ray = pattern ? imageLoad(rayColor, gbufCell(pix)) : imageLoad(shaded, ip);
@@ -457,8 +494,8 @@ void main() {
                     motion = max(motion, length(sp - pixCenter));
                 }
             } else {
-                h = fixedView ? imageLoad(colorPrev, ip)
-                              : fetchHistory(dir, tEst, pixCenter, res, motion);
+                h = fixedView ? stillColor(ip, res)
+                              : fetchHistory(dir, tEst, pixCenter, res, motion, previous);
             }
         }
         // (what the sample says of itself beside its colour, as bits of a
@@ -475,6 +512,13 @@ void main() {
         // built on, water run off (renderer.rs, `note_changed_box`): its
         // history is of what was there, however still the camera stands.
         if (pc.hotLo[0].w > 0.5 && throughChange(ro, dir, tEst + 256.0, discardHeld)) motion = max(motion, 1.0);
+        // A new silhouette can arrive before the first complete jitter
+        // cycle has measured this pixel's colour range. If it is closer
+        // than even the nearest held depth, start that pixel over. A
+        // pre-existing thin edge in the same tile keeps its history.
+        if (fixedView && pc.addedScale.x > 0. && addedStart(pix) <= tEst &&
+            tEst + 2. < nearDepth(imageLoad(tNearPrev,ip).r))
+            h.a = -1.;
         if (h.a >= 0.0) {
             // running mean while young; a floor keeps it responsive, raised
             // while the image is moving so resampled history cannot smear
@@ -488,13 +532,19 @@ void main() {
             // moving frame is 3-7% closer and visibly sharper than at
             // 0.88, which kept more of a history that every resampling
             // had worn; lower still and single samples start to show)
-            float moving = min(1.0 - pow(0.80, interval), FRESH_MOST);
+            bool share = traceMode() == 2 && !fixedView && pattern && tImage == 0.
+                && ray.a == 0. && h.a >= 1. && !discardHeld && pc.ambUp.w <= 0.16;
             // A rotating sun moves shadows across a still view. Blending
             // 4% of each fresh sample can lag by 400 frames at 1/16.
             // Ease out of the stationary regime. With wide, stratified
             // jitter a slow pan was already close to the moving weight,
             // making adjacent trim flash as the footprint crossed it.
-            float aMin = max(pc.ambUp.w, mix(0.04, moving, smoothstep(0.0, 0.44, motion * interval)));
+            float aMin = max(pc.ambUp.w, movingWeight(motion, interval, share));
+            // A strafe can uncover sky even when the sky ray itself
+            // reprojects with zero motion. Let the new sample replace
+            // the former silhouette. Preserve the full cycle at rest.
+            if (!fixedView && tEst > 1e29)
+                aMin = max(aMin, 0.80 * (1. - smoothstep(0.025,0.18,motion)));
             // (Tried, while the gases were laid over the samples
             // themselves: what was seen through gas taking a third of
             // each sample at the least, however still the camera stood -
@@ -526,7 +576,9 @@ void main() {
             // new detail replaces a coarse silhouette that can leave its
             // outline on screen for hundreds of frames at sparse rates.
             bool streamed = false;
-            if (pc.refined[0].w > 0.5 && tEst + 2.0 >= pc.refined[1].w && aMin < 0.52) {
+            // During continuous travel the box can enclose most of the
+            // city. Use the per-pixel reprojection test for shared rays.
+            if (!share && pc.refined[0].w > 0.5 && tEst + 2.0 >= pc.refined[1].w && aMin < 0.52) {
                 vec3 inv = 1.0 / (dir + vec3(equal(dir, vec3(0.0))) * 1e-9);
                 vec3 v = (pc.refined[0].xyz - ro) * inv;
                 vec3 w = (pc.refined[1].xyz - ro) * inv;
@@ -537,10 +589,12 @@ void main() {
                 if (streamed && !fixedView) aMin = 0.52;
             }
             float a = max(1.0 / (h.a + 1.0), aMin);
-            col = unbiasedHalf(mix(h.rgb, cur, a), pix);
+            col = unbiasedHalf(share
+                ? movingSample(h.rgb, cur, previous, vec2(0.), res, a, motion)
+                : mix(h.rgb, cur, a), pix);
             count = min(h.a + 1.0, MAX_SAMPLES);
             if (fixedView && pattern) {
-                if (ray.a == 0. && tImage == 0. && motion == 0. && pc.ambUp.w == 0.) {
+                if (ray.a == 0. && tImage == 0. && motion == 0. && pc.ambUp.w <= 0.16) {
                     col = stationary(ip, cur, h, col, interval, streamed);
                 } else {
                     imageStore(shaded,ip,vec4(0.));
@@ -558,7 +612,7 @@ void main() {
     } else if (fixedView && tImage == 0. && pc.sheetN.x <= .25) {
         // Reprojecting a static pixel is the identity. Keep its own
         // depth between visits, even at a narrow opening.
-        vec4 h = imageLoad(colorPrev,ip);
+        vec4 h = stillColor(ip, res);
         col = h.rgb;
         count = h.a;
         tEst = imageLoad(tPrev,ip).r;
@@ -629,6 +683,8 @@ void main() {
         tEst = tFirst;
         vec4 h = vec4(0.0, 0.0, 0.0, -1.0);
         if (haveHistory) {
+            float trust = -1.;
+            bool sky = false;
             if (tImage > 0.0) {
                 // A pixel that shows an image shows it in a level surface,
                 // and at a flat look its depth is nothing like that of
@@ -696,13 +752,13 @@ void main() {
                     h.rgb = clamp(h.rgb, min(min(c1, c2), min(c3, c4)), max(max(c1, c2), max(c3, c4)));
                 }
             } else {
-                h = fetchHistory(dir, tFirst, pixCenter, res, motion);
-                if (h.a < 0.0 && tFar4 > tNear4 * 1.06 + 4.0) {
-                    h = fetchHistory(dir, tFar4, pixCenter, res, motion);
-                    if (h.a >= 0.0) tEst = tFar4;
+                trust = checkHistory(dir, tFirst, pixCenter, res, motion, previous, sky);
+                if (trust < 0.0 && tFar4 > tNear4 * 1.06 + 4.0) {
+                    trust = checkHistory(dir, tFar4, pixCenter, res, motion, previous, sky);
+                    if (trust >= 0.0) tEst = tFar4;
                 }
             }
-            if (h.a < 0.0) {
+            if (h.a < 0.0 && trust < 0.0) {
                 // neither: something its neighbours do not show (a thin
                 // thing between them). What this pixel itself showed last
                 // frame is the next best guess at its depth.
@@ -715,16 +771,31 @@ void main() {
                         if (tOwn < 1e29 && tOwn > 0.0
                             && (tOwn < tNear4 * 0.94 - 4.0 || tOwn > tFar4 * 1.06 + 4.0
                                 || (tOwn > tNear4 * 1.06 + 4.0 && tOwn < tFar4 * 0.94 - 4.0))) {
-                            h = fetchHistory(dir, tOwn, pixCenter, res, motion);
-                            if (h.a >= 0.0) tEst = tOwn;
+                            trust = checkHistory(dir, tOwn, pixCenter, res, motion, previous, sky);
+                            if (trust >= 0.0) tEst = tOwn;
                         }
                     }
                 }
             }
+            if (trust >= 0.) h = historyAt(previous, res, motion, trust, sky);
         }
         if (h.a >= 0.0) {
             col = h.rgb;
             count = h.a;
+            if (traceMode() == 2 && !fixedView && tImage == 0. && h.a >= 1. && pc.ambUp.w <= 0.16) {
+                // The ray on the side toward the jitter is more than a
+                // pixel away. Only its opposite neighbour can contribute.
+                ivec2 stepToRay = mix(ivec2(-1), ivec2(1), lessThan(frameJitter(), phaseNow()));
+                ivec2 offset = stepToRay * ivec2(notEqual(pix & 1u, quadOffset()));
+                ivec2 source = ip + offset;
+                if (all(greaterThanEqual(source, ivec2(0))) && all(lessThanEqual(source, hi))) {
+                    vec4 ray = imageLoad(rayColor, gbufCell(uvec2(source)));
+                    if (ray.a == 0. && mirrorDepth(imageLoad(stampImg, source).r) == 0.) {
+                        float a = max(1. / (h.a + 1.), movingWeight(motion, 4., true));
+                        col = movingSample(h.rgb, ray.rgb, previous, vec2(offset), res, a, motion);
+                    }
+                }
+            }
             // (... or are of liquid in a sheet that is changing, or of the
             // ground it lies on: sheet.comp sets the lowest bit of such a
             // sample's depth - with the bit above it, from when the gases

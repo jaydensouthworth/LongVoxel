@@ -1,4 +1,6 @@
 #version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "frame.glsl"
 // Display only. The resolved world is already tone mapped. Keep this
 // reconstruction out of the foreground, UI and the next frame's history.
 layout(binding = 0, rgba16f) uniform readonly image2D resolved;
@@ -18,7 +20,7 @@ vec3 tap(ivec2 p) {
 // over a wider footprint when reducing the image. The four central
 // samples bound the result, even at a sunlit edge against deep shade.
 vec4 kernel(float f, float scale) {
-    float k = -.5 - .46 * amount;
+    float k = -.5 - (pc.colorShift.x != 0u ? .345 : .46) * amount;
     float g = 1. - f;
     vec4 w = vec4(k*f*g*g, ((k+2.)*f-(k+3.))*f*f+1.,
                   ((k+2.)*g-(k+3.))*g*g+1., k*f*f*g);
@@ -32,7 +34,9 @@ vec4 kernel(float f, float scale) {
 
 vec3 resample(vec2 p) {
     vec2 scale = vec2(source) / vec2(destination);
-    vec2 at = p * scale - .5;
+    // Undo the colour grid's offset here, before drawing the actors
+    // and UI. The filtered result never feeds the next frame.
+    vec2 at = p * scale - .5 - unpackSnorm2x16(pc.colorShift.x);
     ivec2 base = ivec2(floor(at));
     vec2 f = fract(at);
     vec4 wx = kernel(f.x,scale.x), wy = kernel(f.y,scale.y);
@@ -54,7 +58,7 @@ vec3 resample(vec2 p) {
 }
 
 void main() {
-    if (source != destination) {
+    if (source != destination || pc.colorShift.x != 0u) {
         outColor = vec4(resample(gl_FragCoord.xy - vec2(origin)),1.);
         return;
     }

@@ -1,7 +1,10 @@
 // Visibility and the horizontal sky moment measured below the waist
 // and above the shoulders. Far views use the same representation.
-layout(location=7) out vec3 sky;
-layout(std430,set=1,binding=3) readonly buffer Lighting {uint sunlight[];};
+layout(location=7) centroid out vec3 sky;
+bool hiddenUnit(uint instance) {
+    if (!hasPaint()) return false;
+    return (sunlight[units.length() + instance] & 0x80000000u)!=0u;
+}
 vec3 unpackSky(uint bits) {
     return vec3((uvec3(bits)>>uvec3(0u,5u,10u)) & 31u);
 }

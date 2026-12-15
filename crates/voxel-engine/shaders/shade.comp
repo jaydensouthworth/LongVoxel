@@ -214,6 +214,17 @@ void emit(vec3 col, float code) {
 
 #include "finish.glsl"
 
+// Most samples of a finished surface reach into this tile. Reuse
+// the visibility and irradiance the shading invocation already fetched.
+shared uvec3 tileLight[gl_WorkGroupSize.x * gl_WorkGroupSize.y];
+uvec3 readLight(uint slot) { return uvec3(lcValue(slot), LC_LOCAL(slot)); }
+uvec3 peerLight(ivec2 q, uint slot) {
+    uvec2 delta = uvec2(q) - gl_WorkGroupID.xy * gl_WorkGroupSize.xy;
+    if (pp.list == 0u && all(lessThan(delta, gl_WorkGroupSize.xy)))
+        return tileLight[delta.y * gl_WorkGroupSize.x + delta.x];
+    return readLight(slot);
+}
+
 // Resolve lighting where the neighbouring rays agree on the surface.
 // A one-cell bevel catches light at a joint. Only mix irradiance within
 // the same plane, never across a doorway or a projecting course.
@@ -286,10 +297,10 @@ void gatherDiffuse(ivec2 centre, vec3 ray, float t, inout vec3 normal,
         uint word = peer.b;
         if ((peer.a & GBUF_LIGHT_INLINE) == 0u) {
             if (word == LC_NONE) continue;
-            uvec2 v = lcValue(word);
+            uvec3 v = peerLight(q, word);
             if ((v.y & 0x10000FFu) == 0u) continue;
             w *= 1. + noise * smoothstep(1., 14., float(v.y & 255u));
-            vec3 e = localUnpack(LC_LOCAL(word));
+            vec3 e = localUnpack(v.z);
             vec3 limit = indirect * 0.65 + pc.ambSide.rgb * 0.44;
             energy += w * clamp(e, indirect - limit, indirect + limit);
             word = v.x;
@@ -326,10 +337,17 @@ void main() {
         gAt = ivec2(gl_GlobalInvocationID.xy);
     }
     uvec2 res = uvec2(pc.params.zw);
-    if (pix.x >= res.x || pix.y >= res.y) return;
+    bool activePixel = pix.x < res.x && pix.y < res.y;
     ip = ivec2(pix);
 
-    uvec4 g = imageLoad(gbuf, gAt);
+    uvec4 g = activePixel ? imageLoad(gbuf, gAt) : uvec4(0u, 0u, LC_NONE, 0u);
+    uvec3 texel = (g.a & GBUF_LIGHT_INLINE) == 0u && g.b != LC_NONE
+        ? readLight(g.b) : uvec3(0u);
+    if (pp.list == 0u) {
+        tileLight[gl_LocalInvocationIndex] = texel;
+        barrier();
+    }
+    if (!activePixel) return;
     uint kind = g.r >> 30;
     sways = float(g.a & GBUF_SWAYS);
     // (liquid lying in a sheet that is changing - sheet.comp - is to the
@@ -396,7 +414,7 @@ void main() {
             sunVis = float(g.b & 0xFFFFu) * (1.0 / 65535.0);
             skyVis = float(g.b >> 16) * (1.0 / 65535.0);
         } else if (g.b != LC_NONE) {
-            uvec2 v = lcValue(g.b);
+            uvec2 v = texel.xy;
             cnt = v.y & 0xFFu;
             if (cnt > 0u || (v.y & (1u << 24)) != 0u) {
                 sunVis = float(v.x & 0xFFFFu) * (1.0 / 65535.0);
@@ -405,7 +423,7 @@ void main() {
         }
         float t = pp.list != 0u ? imageLoad(tImg, ip).r : imageLoad(tRay, gAt).r;
         bool cached = usesLocalIrradiance() && g.b != LC_NONE && (g.a & GBUF_LIGHT_INLINE) == 0u;
-        vec3 incoming = cached ? localUnpack(LC_LOCAL(g.b)) : vec3(0.);
+        vec3 incoming = cached ? localUnpack(texel.z) : vec3(0.);
         float contact = 1.;
         bool finished = kind == 3u && (materials[g.g >> 24].flags & MAT_FINISH) != 0u;
         if (finished && !clear && t < 3400.) {

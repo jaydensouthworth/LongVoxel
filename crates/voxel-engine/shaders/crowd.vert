@@ -11,34 +11,61 @@
 layout(location=0) in vec3 position;
 layout(location=1) in uint face;
 
+// Share centroid components and flat IDs. Keep all pixel-centre
+// derivatives in their own locations for the finish.
 layout(location=0) centroid out vec3 relative;
 layout(location=1) centroid out vec3 normal;
 layout(location=2) flat out uint material;
-layout(location=3) flat out uint style;
-layout(location=4) out float occlusion;
+layout(location=2,component=1) flat out uint style;
+layout(location=1,component=3) centroid out float occlusion;
 layout(location=5) flat out float coverage;
-layout(location=6) out float visibility;
+layout(location=2,component=2) flat out uint actorIndex;
+layout(location=11) centroid out vec3 lampUV;
+layout(location=0,component=3) centroid out float visibility;
 #include "crowd_cover.glsl"
 #ifdef NEAR_RECEIVE
 layout(location=8) out vec3 localPoint;
 layout(location=9) out vec2 cornerUV;
+layout(location=12) out vec3 centrePoint;
 #endif
-layout(std430, set=1,binding=4) readonly buffer LivePoses {vec4 live[];};
+#include "crowd_pose.glsl"
 
-float layer(uint bits, vec2 at) {
-    vec4 v = vec4((uvec4(bits) >> uvec4(0,1,2,3)) & 1u);
-    vec2 x = mix(v.xz,v.yw,at.x);
-    return mix(x.x,x.y,at.y);
+float exactSun(uint actor, uint batch) {
+#ifdef NEAR_RECEIVE
+    if (batch!=0u) {
+        // Reverse ranks at the end of Views, then one bit per distinct
+        // position within this placed part. See RayJobs in formations.rs.
+        const uint words = 16384u;
+        uint rank = views[views.length()-1-gl_VertexIndex];
+        uint base = uint(sunlight.length()) - (actor < uint(units.length())/2u ? 2u*words : words);
+        uint mask = sunlight[base+batch+(rank>>5u)];
+        return float((mask>>(rank&31u))&1u);
+    }
+#endif
+    return sunVisibility(relative);
 }
 
-float unitSun(vec3 center, vec2 extent, uint actor) {
+float unitSun(vec3 center, vec2 extent, uint actor, uint gradient, uint batch) {
     if (pc.sun.y<=0. || (!hasPaint() && dot(normal,pc.sun.xyz)<=0.)) return 0.;
-    if (vertexSun(center,extent)) return sunVisibility(relative);
-    vec3 t = clamp((relative-center)/sunExtent(extent) * 0.5 + 0.5,0.,1.);
-    float y = t.y*7.;
-    uint low = min(uint(y),6u);
-    uint bits = sunlight[actor] >> (low*4u);
-    return mix(layer(bits,t.xz),layer(bits>>4u,t.xz),y-float(low));
+    float size = sunFootprint(center,extent);
+    if (size > SUN_GRID) {
+#ifdef NEAR_RECEIVE
+        // With no space for separate projection samples, the extra
+        // clear-cone proof can still save a direct vertex trace.
+        vec3 local = (relative-center)/max(sunExtent(extent),vec3(.001))*.5+.5;
+        if (!directCaster() && size >= SUN_EXACT + 2.*SUN_GUARD && (gradient&1u)!=0u &&
+            all(lessThanEqual(abs(local-.5),vec3(.5)))) {
+            uvec3 cell = min(uvec3(local*vec3(2.,8.,2.)),uvec3(1u,7u,1u));
+            uint k = cell.x + 2u*cell.z + 4u*cell.y;
+            if ((sunlight[actor] & (1u<<k))!=0u) return 1.;
+        }
+#endif
+        float exact = exactSun(actor,batch);
+        if (size >= SUN_EXACT) return exact;
+        float grid = unitWindowSun(actor,relative,center,extent);
+        return mix(grid,exact,smoothstep(SUN_GRID,SUN_EXACT,size));
+    }
+    return unitWindowSun(actor,relative,center,extent);
 }
 
 vec3 rotate(vec4 q, vec3 v) {
@@ -67,8 +94,8 @@ void main() {
     // One draw per chosen component. A placement refers back to the
     // figure's shared root, palette and sun samples. Ordinary poses
     // remain three vec4s, with no indirection.
-    vec3 point = position;
     uint profile = 0xffffffffu;
+    uint batch = 0u;
     bool component = cp.phases==0u;
     uint index = uint(gl_InstanceIndex);
     uint offset = cp.first + index*4u;
@@ -81,81 +108,31 @@ void main() {
             index &= 0x7fffffffu;
             profile = floatBitsToUint(record.y);
         }
+        if (units.length() <= 65536) {
+            batch = index>>16u;
+            index &= 65535u;
+        }
     }
+#ifndef NEAR_CAST
+    if (hiddenUnit(index)) {
+        gl_Position = vec4(0.,0.,-1.,1.);
+        return;
+    }
+#endif
     Unit u = units[index];
     uint part = (face>>16u)&255u;
-    vec3 n = vec3(0), at;
-    uint axis = (face>>9u)&3u;
-    n[axis] = (face&256u) != 0u ? 1. : -1.;
+    vec3 at;
+    // Decode once in cyclic order. Rotate by swizzling whole vectors,
+    // avoiding three dynamically indexed writes for each normal.
+    vec3 n = vec3((face & 256u)!=0u ? 1. : -1., 0., 0.);
     if ((face>>24u)!=0u) {
-        // Tangent components in eighths, in cyclic axis order.
         vec2 uv = vec2(bitfieldExtract(int(face),24,4),bitfieldExtract(int(face),28,4)) * 0.125;
-        n[axis] *= sqrt(max(0., 1. - dot(uv,uv)));
-        n[(axis+1u)%3u] = uv.x;
-        n[(axis+2u)%3u] = uv.y;
+        n = vec3(n.x * sqrt(max(0.,1.-dot(uv,uv))), uv);
     }
+    uint axis = (face>>9u)&3u;
+    n = axis==0u ? n : (axis==1u ? n.zxy : n.yzx);
     if (component || (u.motion & 0x80000000u) != 0u) {
-        if (profile != 0xffffffffu) {
-            // Three cross sections before the ordinary rigid transform.
-            // Derivative of XZ with respect to Y supplies the shear
-            // terms in the inverse-transpose normal matrix.
-            vec4 row = live[profile];
-            shape.x = row.x;
-            if (row.z==row.w) {
-                // Rigid attachments can share one palette override.
-                u.style = (u.style & 65536u) | (uint(row.y)<<17u) | uint(row.z);
-            } else if (row.z>row.w) {
-                // Smooth two-pose blend. The derivative of the weight
-                // contributes to the Y column. Cofactors transform the
-                // normal even through the joint's transition region.
-                vec4 a = live[profile+1u], b = live[profile+2u], c = live[profile+3u];
-                mat3 delta = mat3(a.xyz,b.xyz,c.xyz);
-                vec3 movement = delta*point + vec3(a.w,b.w,c.w);
-                float t = clamp((row.z-point.y)*row.y,0.,1.);
-                float weight = t*t*(3.-2.*t);
-                point += weight*movement;
-                mat3 J = mat3(1.) + weight*delta;
-                J[1] -= (6.*row.y*t*(1.-t))*movement;
-                n = mat3(cross(J[1],J[2]),cross(J[2],J[0]),cross(J[0],J[1]))*n;
-            } else if (row.y>row.w) {
-                // Tilted sections, ordered bottom/middle/top in Z/W/Y.
-                // Columns of the local Jacobian are the interpolated bar
-                // vector and the change along the sweep at this X.
-                bool upper = point.y>=row.w;
-                vec2 span = upper ? row.wy : row.zw;
-                uint first = profile+(upper ? 2u : 1u);
-                vec4 a = live[first], b = live[first+1u];
-                float invH = 1.0/(span.y-span.x);
-                float t = (point.y-span.x)*invH;
-                vec2 u = mix(a.zw,b.zw,t);
-                vec2 p = a.xy + point.x*a.zw;
-                vec2 v = (b.xy + point.x*b.zw - p)*invH;
-                point.xy = p+v*(point.y-span.x);
-                n = vec3(v.y*n.x-u.y*n.y, u.x*n.y-v.x*n.x, (u.x*v.y-u.y*v.x)*n.z);
-            } else {
-                bool upper = point.y>=row.z;
-                vec2 span = upper ? row.zw : row.yz;
-                uint first = profile+(upper ? 2u : 1u);
-                vec4 a = live[first], b = live[first+1u];
-                float dy = span.y-span.x;
-                float t = clamp((point.y-span.x)/dy,0.,1.);
-                vec4 xz = mix(a,b,t);
-                vec4 delta = (b-a)/dy;
-                n.xz /= xz.xy;
-                if (point.y>=row.y && point.y<=row.w)
-                    n.y -= dot(n.xz,point.xz*delta.xy+delta.zw);
-                point.xz = point.xz*xz.xy+xz.zw;
-            }
-        }
-        uint k = component ? offset+1u : cp.first + ((u.motion & 0xffffffu) + part)*3u;
-        mat3x4 pose = mat3x4(live[k],live[k+1u],live[k+2u]);
-        mat3 axes = mat3(pose);
-        at = axes * point + vec3(pose[0].w, pose[1].w, pose[2].w);
-        // Inverse transpose for scaled orthogonal axes. A hidden
-        // piece has a zero transform, including its normal.
-        vec3 lens = vec3(dot(axes[0],axes[0]),dot(axes[1],axes[1]),dot(axes[2],axes[2]));
-        n = axes * (n / max(lens,vec3(1.e-10)));
-        n *= inversesqrt(max(dot(n,n), 1e-15));
+        livePlacement(position,offset,profile,component,part,u,shape,n,at);
     } else {
         float t = fract(uintBitsToFloat(u.motion))*64.;
         uint a = uint(t), b = (a+1u)&63u;
@@ -179,7 +156,13 @@ void main() {
     float depth = dot(relative,pc.forward.xyz);
     float fade = 1. - smoothstep(projected/128.,projected/38.,depth);
     occlusion = float((face>>11u)&31u)*(0.72/31.)*fade;
-    visibility = unitSun(u.position+vec3(0.,shape.x,0.),shape.yz,index);
+    actorIndex = index;
+    visibility = unitSun(u.position+vec3(0.,shape.x,0.),shape.yz,index,u.gradient,batch);
+    if (pc.localLights.x>0u) {
+        float freq = lampFrequency(shape.y);
+        lampUV.xz = (relative.xz-u.position.xz)*freq + lampAnchor(pc.pos.xz+u.position.xz,freq);
+        lampUV.y = (relative.y-u.position.y-shape.x)/max(shape.z*LAMP_HEIGHT,.001)+1.;
+    }
     sky = skyAt((relative.y-u.position.y-shape.x) / shape.z,index);
     gl_Position = projectPoint(relative);
     material = face&255u;
@@ -187,6 +170,7 @@ void main() {
     coverage = sightCoverage(u.position);
 #ifdef NEAR_RECEIVE
     localPoint = position;
+    centrePoint = relative;
     // Four successive corners share one facet. Keep any small
     // difference in dye on that facet as the geometry deforms.
     material |= (uint(gl_VertexIndex)>>2u)<<8u;

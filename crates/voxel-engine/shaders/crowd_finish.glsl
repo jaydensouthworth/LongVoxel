@@ -2,6 +2,7 @@
 // through a moving pose, including at a seam between two oriented cells.
 layout(location=8) in vec3 localPoint;
 layout(location=9) in vec2 cornerUV;
+layout(location=12) in vec3 centrePoint;
 
 vec4 fibre(uvec4 h) {
     h ^= h>>16u;
@@ -30,7 +31,9 @@ struct Grain {
 Grain footprint(vec3 relative) {
     vec2 ux = dFdx(cornerUV);
     vec2 uy = dFdy(cornerUV);
-    vec3 x = dFdx(relative), y = dFdy(relative);
+    // Match all three derivatives at the pixel centre. The centroid
+    // used for shading can jump between sample positions at an edge.
+    vec3 x = dFdx(centrePoint), y = dFdy(centrePoint);
     vec3 dx = dFdx(localPoint), dy = dFdy(localPoint);
     float diameter = sqrt(max(dot(dx,dx),dot(dy,dy)));
 

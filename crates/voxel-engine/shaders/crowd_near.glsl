@@ -1,6 +1,7 @@
 // A small metric window around the viewer. Snap its light-space origin
 // to whole samples as the eye moves. The receiving surface and caster
 // use exactly the same live joint matrices, including hidden pieces.
+const float nearReach = 9.;
 const float nearSpan = 9.0;
 const float nearSide = 1536.;
 mat3 sunAxes() {
@@ -53,7 +54,7 @@ float nearOcclusion(vec3 relative, vec3 normal, float beyond) {
         shade += dot(weight,smoothstep(vec4(-penumbra), vec4(penumbra), reference-depths));
         total += dot(weight,vec4(1.));
     }
-    float fade = (1.-smoothstep(0.76,1.,edge)) * (1.-smoothstep(6.,9.,length(relative)));
+    float fade = (1.-smoothstep(0.76,1.,edge)) * (1.-smoothstep(6.,nearReach,length(relative)));
     return mix(beyond,1.-shade/max(total,1e-4),fade);
 }
 #endif

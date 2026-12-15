@@ -7,13 +7,13 @@
 
 layout(std140, binding = 12) uniform Frame {
     vec4 pos;         // xyz = camera position (meters, from the near drawing origin), w = how high it is over the world's datum (m)
-    vec4 right;
+    vec4 right;       // w = sunlight grid phase across the sun
     vec4 up;          // xyz = camera up, w = tan(fovy/2)
-    vec4 forward;
-    vec4 prevPos;     // previous frame's camera
-    vec4 prevRight;
+    vec4 forward;     // w = sunlight grid phase on the other axis
+    vec4 prevPos;     // previous camera xyz, w = previous sunlight blend weight
+    vec4 prevRight;   // w = previous sunlight stereographic x
     vec4 prevUp;      // w = tan(previous fovy/2), even when only zoom changed
-    vec4 prevForward;
+    vec4 prevForward; // w = previous sunlight stereographic z
     vec4 params;      // x = tan(fovy/2), y = aspect, z = width, w = height
     vec4 misc;        // x = frame index, y = near root size (voxels), z = lod bias, w = debug mode
     vec4 misc2;       // xy = beam workgroup dimensions (0 = off), z = frame index mod 16, w = trace mode (see traceMode)
@@ -64,6 +64,9 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 blockerAges[64]; // 32x32 horizontal sectors, packed bytes
     vec4 mist[2];     // eye from bank centre (m), extinction, then reciprocal radii
     vec4 skyTint;     // RGB gain for scattered light at the zenith
+    vec2 addedScale;  // pixels to start-depth tiles, zero if unchanged
+    uvec2 colorShift; // snorm2x16 location of each colour grid, now and last frame
+    uvec4 addedDepth[60]; // 48 x 20 packed bytes, steps of 8 voxels
 } pc;
 
 const uint MAT_FINISH = 32u;
@@ -244,6 +247,20 @@ vec2 frameJitter() {
     const ivec2 samples[8] = ivec2[8](
         ivec2(-7,1), ivec2(7,-1), ivec2(-1,-7), ivec2(1,7),
         ivec2(-5,-5), ivec2(5,5), ivec2(-3,3), ivec2(3,-3));
+    if (traceMode() == 2 && pc.misc3.y == 0.) {
+        // A moving quad gets one fresh ray. With a single jitter for
+        // all four frames, a thin edge can flash across the entire quad
+        // in turn. Stagger the phases and keep the moving footprint
+        // tighter. The stationary cycle still covers the full pixel.
+        // Each column is one phase of a 2x2 quad. Each visits all
+        // eight positions. Vary the order across phases to avoid
+        // periodic beats when moving by half a pixel per frame.
+        const uvec4 order = uvec4(0x16324546u, 0x71736467u, 0x37542300u, 0x52150021u);
+        uint frame = uint(pc.misc.x);
+        fi = (order[(frame >> 3u) & 3u] >> (4u * (frame & 7u))) & 7u;
+        float spread = pc.colorShift.x != 0u ? .558 : .740;
+        return vec2(samples[fi]) * (spread / 16.);
+    }
     return vec2(samples[fi]) * (1.26 / 16.);
 }
 
@@ -473,4 +490,13 @@ const uint NEAR_EXPIRED = NEAR_AGE_MASK;
 
 float nearDepth(float stored) {
     return uintBitsToFloat(floatBitsToUint(stored) & ~NEAR_AGE_MASK);
+}
+
+// Nearest newly occupied cell in this tile, rounded towards the eye.
+// Four byte-sized depth keys in each word, 48 tiles per row.
+float addedStart(uvec2 pix) {
+    uvec2 tile = uvec2((vec2(pix) + 0.5) * pc.addedScale.xy);
+    uint word = pc.addedDepth[3u * tile.y + (tile.x >> 4u)][(tile.x >> 2u) & 3u];
+    uint code = bitfieldExtract(word, int((tile.x & 3u) * 8u), 8);
+    return code == 255u ? 1e30 : 8. * float(code);
 }

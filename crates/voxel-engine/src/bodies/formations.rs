@@ -4,7 +4,7 @@ use super::coverage::{Layer, COLOR, SAMPLES};
 use super::sun::SunMap;
 use super::{BodyRenderer, LightingPipelines, Program, STAGES};
 use crate::{
-    crowd::{live_capacity, DrawUnit, Frame, Model, PartTransform},
+    crowd::{live_capacity, DrawUnit, Frame, Model, PartTransform, SunPoints},
     gpu::{Buffer, Gpu},
 };
 use anyhow::{ensure, Context, Result};
@@ -12,12 +12,57 @@ use ash::vk;
 use gpu_allocator::MemoryLocation;
 use std::mem::size_of;
 
+// A full gl_SampleMask has the same coverage as an unwritten mask,
+// but a shader that can change it inhibits early rejection on some
+// GPUs. Use programmable masks for potential sight blockers.
+struct CrowdPipelines {
+    opaque: Option<LightingPipelines>,
+    fade: LightingPipelines,
+}
+
+impl CrowdPipelines {
+    fn get(&self, lit: bool, fade: bool) -> vk::Pipeline {
+        match &self.opaque {
+            Some(pass) if !fade => pass.get(lit),
+            _ => self.fade.get(lit),
+        }
+    }
+
+    fn draw(
+        &self,
+        d: &ash::Device,
+        cb: vk::CommandBuffer,
+        lit: bool,
+        regular: Option<Slice>,
+        pieces: &[Slice],
+    ) {
+        let mut bound = vk::Pipeline::null();
+        for slice in regular.iter().chain(pieces) {
+            let pass = self.get(lit, slice.fade);
+            if pass != bound {
+                unsafe { d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pass) };
+                bound = pass;
+            }
+            slice.draw(d, cb);
+        }
+    }
+
+    fn destroy(self, d: &ash::Device) {
+        if let Some(opaque) = self.opaque {
+            opaque.destroy(d);
+        }
+        self.fade.destroy(d);
+    }
+}
+
 struct Pipelines {
-    detail: LightingPipelines,
+    detail: CrowdPipelines,
     distant: LightingPipelines,
     ground: vk::Pipeline,
     light: vk::Pipeline,
-    contact: Option<(vk::Pipeline, LightingPipelines, vk::Pipeline)>,
+    sample: Option<vk::Pipeline>,
+    depth: Option<vk::Pipeline>,
+    contact: Option<(vk::Pipeline, CrowdPipelines, vk::Pipeline)>,
     resolve: Option<vk::Pipeline>,
 }
 
@@ -48,7 +93,33 @@ impl Pipelines {
                 )
             })
         };
-        let detail = lit(Program::Crowd)?;
+        let mesh = |refined| -> Result<CrowdPipelines> {
+            // Only the coverage layer can discard terrain-hidden depth
+            // after an early test. Direct draws share the scene attachment.
+            let opaque = layer
+                .is_some()
+                .then(|| {
+                    lit(Program::Crowd {
+                        refined,
+                        fade: false,
+                    })
+                })
+                .transpose()?;
+            let fade = match lit(Program::Crowd {
+                refined,
+                fade: true,
+            }) {
+                Ok(p) => p,
+                Err(e) => {
+                    if let Some(opaque) = opaque {
+                        opaque.destroy(&gpu.device);
+                    }
+                    return Err(e);
+                }
+            };
+            Ok(CrowdPipelines { opaque, fade })
+        };
+        let detail = mesh(false)?;
         let distant = match lit(Program::Distant) {
             Ok(p) => p,
             Err(error) => {
@@ -89,10 +160,20 @@ impl Pipelines {
             distant,
             ground,
             light,
+            sample: None,
             contact: None,
+            depth: None,
             resolve: None,
         };
         if let Some(layer) = layer {
+            match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_DEPTH, None)
+            {
+                Ok(p) => out.depth = Some(p),
+                Err(e) => {
+                    out.destroy(&gpu.device);
+                    return Err(e);
+                }
+            }
             match BodyRenderer::surface(
                 &gpu.compiler(),
                 layer.layout,
@@ -109,6 +190,14 @@ impl Pipelines {
             }
         }
         if refined {
+            match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_SAMPLE, None)
+            {
+                Ok(p) => out.sample = Some(p),
+                Err(e) => {
+                    out.destroy(&gpu.device);
+                    return Err(e);
+                }
+            }
             let contact = (|| -> Result<_> {
                 let cast = BodyRenderer::surface(
                     &gpu.compiler(),
@@ -118,7 +207,7 @@ impl Pipelines {
                     Program::CrowdCast,
                     None,
                 )?;
-                let receive = lit(Program::CrowdReceive)
+                let receive = mesh(true)
                     .inspect_err(|_| unsafe { gpu.device.destroy_pipeline(cast, None) })?;
                 let ground = BodyRenderer::surface(
                     &gpu.compiler(),
@@ -156,6 +245,12 @@ impl Pipelines {
         unsafe {
             d.destroy_pipeline(self.ground, None);
             d.destroy_pipeline(self.light, None);
+            if let Some(sample) = self.sample {
+                d.destroy_pipeline(sample, None);
+            }
+            if let Some(depth) = self.depth {
+                d.destroy_pipeline(depth, None);
+            }
             if let Some(resolve) = self.resolve {
                 d.destroy_pipeline(resolve, None);
             }
@@ -175,12 +270,14 @@ struct Range {
     detail: u32,
     assembled: u32,
     distant: u32,
+    fade: bool,
 }
 
 struct Slice {
     indices: std::ops::Range<u32>,
     first: u32,
     count: u32,
+    fade: bool,
 }
 impl Slice {
     fn draw(&self, d: &ash::Device, cb: vk::CommandBuffer) {
@@ -197,7 +294,89 @@ impl Slice {
     }
 }
 
+// Each job tests 32 unique positions for a placed part and writes
+// one visibility mask. Reuse the gap between poses and profiles.
+// A full stream or oversized model takes the vertex shader fallback.
+const RAY_WORDS: u32 = 16384;
+const PROBE_WORDS: u64 = 1 + 2 * 8 + 1; // lamp count, eight leaf/mask pairs, previous sun
+const RAY_BYTES: u64 = RAY_WORDS as u64 * 4;
+
+struct RayJobs {
+    begin: usize,
+    first: u32,
+    slot: u32,
+    count: u32,
+    limit: u32,
+}
+
+impl RayJobs {
+    fn new(poses: usize, end: usize, spare: usize, slot: u64) -> Self {
+        let begin = end - spare * 64;
+        Self {
+            begin,
+            first: ((begin - poses) / 16) as u32,
+            slot: (slot / 4) as u32,
+            count: 0,
+            limit: ((spare * 4) as u32).min(RAY_WORDS - 1),
+        }
+    }
+
+    fn next(&self) -> u32 {
+        self.first + self.count
+    }
+
+    fn schedule(&mut self, dst: &mut [u8], pose: u32, points: SunPoints) -> u32 {
+        let waves = points.count.div_ceil(32);
+        if self.count + waves > self.limit {
+            return 0;
+        }
+        // The low 16 bits address the actor in either parity. Bit 31
+        // remains the profile flag. A zero batch means trace directly.
+        let first = self.count + 1;
+        for i in 0..waves {
+            let work = [
+                pose,
+                points.first + i * 3 * 32,
+                points.count - i * 32,
+                self.slot + first + i,
+            ];
+            let to = self.begin + self.count as usize * 16;
+            dst[to..to + 16].copy_from_slice(bytemuck::bytes_of(&work));
+            self.count += 1;
+        }
+        first << 16
+    }
+}
+
+#[test]
+fn packed_sun_jobs_keep_the_actor_profile_and_fit_the_unused_stream() {
+    let mut data = [0xff; 256];
+    let mut jobs = RayJobs::new(64, 192, 1, 512);
+    let one = SunPoints {
+        first: 500,
+        count: 53,
+    };
+    assert_eq!(jobs.next(), 4);
+    for (n, actor) in [0, 0x8000ffff].into_iter().enumerate() {
+        let key = actor | jobs.schedule(&mut data, 3, one);
+        assert_eq!(key & 0x8000ffff, actor);
+        assert_eq!((key >> 16) & 32767, 1 + 2 * n as u32);
+    }
+    assert_eq!(jobs.next(), 8);
+    assert_eq!(jobs.schedule(&mut data, 3, one), 0);
+    assert!(data[..128].iter().chain(&data[192..]).all(|&b| b == 255));
+    for (i, words) in data[128..192].chunks_exact(16).enumerate() {
+        let lane = i as u32 % 2;
+        assert_eq!(
+            bytemuck::pod_read_unaligned::<[u32; 4]>(words),
+            [3, 500 + 96 * lane, 53 - 32 * lane, 129 + i as u32]
+        );
+    }
+}
+
 struct Resident {
+    points: Vec<SunPoints>,
+    jobs: [std::ops::Range<u32>; 2],
     buffer: Buffer,
     set: vk::DescriptorSet,
     vertex_offset: u64,
@@ -206,6 +385,7 @@ struct Resident {
     fine_start: u32,
     center_y: f32,
     radius: f32,
+    cull_radius: f32,
     parts: u32,
     painted: bool,
     phases: u32,
@@ -235,11 +415,25 @@ impl Resident {
         sun: &Buffer,
         set: vk::DescriptorSet,
         source: &Model,
+        cache: bool,
     ) -> Result<Self> {
         let [pose, images, vertices, indices] = source.buffers();
         let vertex_offset = (pose.len() + images.len()) as u64;
         let index_offset = vertex_offset + vertices.len() as u64;
-        let bytes = source.bytes();
+        let (point_table, points) = if cache {
+            source.sun_points(gpu.props.limits.max_storage_buffer_range as usize)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let extra: &[u8] = bytemuck::cast_slice(&point_table);
+        // Views starts at the paint atlas. Extend it to the tail only
+        // for a component library with packed samples and vertex ranks.
+        let bytes = source.bytes() + extra.len();
+        let view_bytes = if extra.is_empty() {
+            images.len()
+        } else {
+            bytes - pose.len()
+        };
         ensure!(
             bytes <= gpu.props.limits.max_storage_buffer_range as usize,
             "crowd model exceeds device limits"
@@ -253,9 +447,11 @@ impl Resident {
                 | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
-        if let Err(error) =
-            gpu.upload_to_buffer(&buffer, 0, &[pose, images, vertices, indices].concat())
-        {
+        if let Err(error) = gpu.upload_to_buffer(
+            &buffer,
+            0,
+            &[pose, images, vertices, indices, extra].concat(),
+        ) {
             gpu.destroy_buffer(buffer);
             return Err(error);
         }
@@ -269,7 +465,7 @@ impl Resident {
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer.raw)
                 .offset(pose.len() as u64)
-                .range(images.len() as u64)],
+                .range(view_bytes as u64)],
             [vk::DescriptorBufferInfo::default()
                 .buffer(sun.raw)
                 .range(sun.size)],
@@ -303,12 +499,15 @@ impl Resident {
             fine_start: source.fine_start(),
             center_y: source.center_y(),
             radius: source.radius(),
+            cull_radius: source.cull_radius(),
             parts: source.part_count() as u32,
             painted: source.painted,
             phases: source.view_phases() as u32,
             extent: [source.half_size().x, source.half_size().y],
             ranges: Default::default(),
             sections: source.sections.clone(),
+            points,
+            jobs: Default::default(),
             slices: Default::default(),
         })
     }
@@ -323,12 +522,14 @@ pub(super) struct CrowdDraw {
     roots: Vec<[u32; 4]>,
     instances: Buffer,
     sun: Buffer,
+    sample_start: Option<u64>,
     contact: Option<SunMap>,
     pub(super) layer: Option<Layer>,
     pool: vk::DescriptorPool,
     models: Vec<Resident>,
     pipelines: Pipelines,
     visible: [bool; 2],
+    reduce_depth: [bool; 2],
     sight: [[f32; 5]; 2],
     span: [f32; 2],
 }
@@ -361,14 +562,35 @@ impl CrowdDraw {
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::CpuToGpu,
         )?;
+        // One visibility word per instance and frame slot. Painted models
+        // add sky and a small lamp visibility table (crowd_lamps.glsl).
+        // If that table would exceed the storage limit, use per-fragment
+        // lamp sampling. The original sun/sky ranges stay at the front.
+        let all = (2 * capacity) as u64;
+        let light_bytes = if sources.iter().any(|m| m.painted) {
+            let probes = all * (2 + PROBE_WORDS) * 4;
+            if probes <= gpu.props.limits.max_storage_buffer_range.into() {
+                probes
+            } else {
+                all * 8
+            }
+        } else {
+            all * 4
+        };
+        // Append two disjoint 32-bit visibility mask ranges after a
+        // complete lamp table. When either index field or buffer would
+        // overflow, keep direct vertex rays and the original layout.
+        let cache = all <= 65536
+            && light_bytes > all * 8
+            && sources
+                .iter()
+                .any(|m| !m.sections.is_empty() && m.painted && m.has_refinement())
+            && light_bytes + 2 * RAY_BYTES <= u64::from(gpu.props.limits.max_storage_buffer_range);
+        let sample_start = cache.then_some(light_bytes);
+        let light_bytes = light_bytes + if cache { 2 * RAY_BYTES } else { 0 };
         let sun = match gpu.create_buffer(
             "crowd-sun",
-            (2 * capacity
-                * if sources.iter().any(|m| m.painted) {
-                    8
-                } else {
-                    4
-                }) as u64,
+            light_bytes,
             vk::BufferUsageFlags::STORAGE_BUFFER,
             MemoryLocation::GpuOnly,
         ) {
@@ -444,6 +666,7 @@ impl CrowdDraw {
                     &sun,
                     set,
                     source,
+                    cache,
                 )?);
             }
             if sources.iter().any(|m| m.painted) {
@@ -467,12 +690,14 @@ impl CrowdDraw {
                 roots: vec![[0; 4]; sources.len()],
                 instances,
                 sun,
+                sample_start,
                 contact,
                 layer,
                 pool,
                 models,
                 pipelines,
                 visible: [false; 2],
+                reduce_depth: [false; 2],
                 sight: [[0.; 5]; 2],
                 span: [0.; 2],
             }),
@@ -536,6 +761,7 @@ impl CrowdDraw {
         );
         let bytes = size_of::<DrawUnit>();
         let mut first = self.capacity * parity;
+        let mut painted = 0;
         let dst = self
             .instances
             .mapped_slice_mut()
@@ -557,7 +783,11 @@ impl CrowdDraw {
                 detail: ((refined.len() + near.len() + assembled.len()) / bytes) as u32,
                 assembled: (assembled.len() / bytes) as u32,
                 distant: (far.len() / bytes) as u32,
+                fade: frame.regular_fade(i),
             };
+            if model.painted {
+                painted += model.ranges[parity].detail + model.ranges[parity].distant;
+            }
             self.roots[i] = [
                 (first + (refined.len() + near.len()) / bytes) as u32,
                 model.center_y.to_bits(),
@@ -583,8 +813,17 @@ impl CrowdDraw {
         // occupies one slot. Plain placements keep the same layout.
         let end = at + self.stride - frame.profiles.len() * 64;
         let profile_base = ((parity * self.stride + end - at) / 16) as u32;
+        let (spare, slot) = match self.sample_start {
+            Some(base) => (
+                self.live_parts - frame.posed_parts(),
+                base + parity as u64 * RAY_BYTES,
+            ),
+            None => (0, 0),
+        };
+        let mut jobs = RayJobs::new(2 * self.capacity * bytes, end, spare, slot);
         let mut n = 0;
         for (model, groups) in self.models.iter_mut().zip(frame.components()) {
+            model.jobs[parity] = jobs.next()..jobs.next();
             let lists = &mut model.slices[parity];
             for list in lists.iter_mut() {
                 list.clear();
@@ -596,19 +835,35 @@ impl CrowdDraw {
                 groups.len() == model.sections.len(),
                 "incompatible component library"
             );
-            for (parts, draws) in model.sections.iter().zip(groups) {
+            for (section, (parts, draws)) in model.sections.iter().zip(groups).enumerate() {
                 for level in 0..2 {
                     let placements = &draws[level];
                     if placements.is_empty() {
                         continue;
                     }
                     ensure!(!parts[level].is_empty(), "missing component geometry");
-                    lists[level].push(Slice {
-                        indices: parts[level].clone(),
-                        first: n,
-                        count: placements.len() as u32,
-                    });
+                    // Preserve the original instance order and each shadow
+                    // caster. Only runs which might cross the sight line
+                    // need the expensive programmable mask.
+                    let mut first = n;
+                    let mut fade = false;
+                    let mut push = |first: u32, end: u32, fade| {
+                        lists[level].push(Slice {
+                            indices: parts[level].clone(),
+                            first,
+                            count: end - first,
+                            fade,
+                        });
+                    };
                     for selected in placements {
+                        if frame.sight[4] > 0. {
+                            let active = frame.component_fade(selected.source, selected.instance);
+                            if n != first && active != fade {
+                                push(first, n, fade);
+                                first = n;
+                            }
+                            fade = active;
+                        }
                         let offset = start + n as usize * 64;
                         let mut data = self.roots[selected.source];
                         data[0] += selected.instance;
@@ -620,15 +875,27 @@ impl CrowdDraw {
                             data[0] |= 1 << 31;
                             data[1] = profile_base + i * 4;
                         }
+                        if level == 1 && selected.probe && !model.points.is_empty() {
+                            data[0] |= jobs.schedule(
+                                dst,
+                                self.offset[parity] + 4 * n,
+                                model.points[section],
+                            );
+                        }
                         dst[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&data));
                         dst[offset + 16..offset + 64]
                             .copy_from_slice(bytemuck::bytes_of(&selected.transform));
                         n += 1;
                     }
+                    push(first, n, fade);
                 }
             }
+            model.jobs[parity].end = jobs.next();
         }
-        debug_assert!(start + n as usize * 64 <= end);
+        debug_assert!(start + n as usize * 64 <= jobs.begin);
+        // At small counts the full-screen reduction costs more than
+        // it saves. Only painted units have a sky visibility record.
+        self.reduce_depth[parity] = painted >= 64;
         self.visible[parity] = true;
         self.sight[parity] = frame.sight;
         self.span[parity] = frame.span;
@@ -744,6 +1011,7 @@ impl CrowdDraw {
                     detail,
                     assembled,
                     distant,
+                    fade,
                 } = m.ranges[parity];
                 let slices = &m.slices[parity];
                 if detail + distant == 0 && slices.iter().all(Vec::is_empty) {
@@ -774,7 +1042,7 @@ impl CrowdDraw {
                 }
                 let regular = detail - assembled;
                 if regular > 0 || !m.sections.is_empty() {
-                    let ordinary = self.pipelines.detail.get(lit);
+                    let ordinary = &self.pipelines.detail;
                     d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
                     d.cmd_bind_index_buffer(
                         cb,
@@ -782,40 +1050,29 @@ impl CrowdDraw {
                         m.index_offset,
                         vk::IndexType::UINT32,
                     );
-                    if refined != 0 || !slices[1].is_empty() {
-                        let receive = match &self.pipelines.contact {
-                            Some((_, lit_pass, _)) => lit_pass.get(lit),
-                            _ => ordinary,
-                        };
-                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, receive);
-                        if refined != 0 {
-                            d.cmd_draw_indexed(
-                                cb,
-                                m.count - m.fine_start,
-                                refined,
-                                m.fine_start,
-                                0,
-                                first,
-                            );
-                        }
-                        for draw in &slices[1] {
-                            draw.draw(d, cb);
-                        }
-                    }
-                    if regular > refined || !slices[0].is_empty() {
-                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, ordinary);
-                        let base = if m.fine_start == 0 {
+                    let receive = self
+                        .pipelines
+                        .contact
+                        .as_ref()
+                        .map_or(ordinary, |(_, pass, _)| pass);
+                    let fine = (refined != 0).then(|| Slice {
+                        indices: m.fine_start..m.count,
+                        first,
+                        count: refined,
+                        fade,
+                    });
+                    receive.draw(d, cb, lit, fine, &slices[1]);
+                    let coarse = (regular > refined).then(|| Slice {
+                        indices: 0..if m.fine_start == 0 {
                             m.count
                         } else {
                             m.fine_start
-                        };
-                        if regular > refined {
-                            d.cmd_draw_indexed(cb, base, regular - refined, 0, 0, first + refined);
-                        }
-                        for draw in &slices[0] {
-                            draw.draw(d, cb);
-                        }
-                    }
+                        },
+                        first: first + refined,
+                        count: regular - refined,
+                        fade,
+                    });
+                    ordinary.draw(d, cb, lit, coarse, &slices[0]);
                 }
                 if distant > 0 {
                     d.cmd_bind_pipeline(
@@ -920,19 +1177,52 @@ impl BodyRenderer {
         }
     }
 
-    // Runs alongside the main ray pass. No dependencies on its images.
+    // Small groups are lit alongside the trace. For a crowd, defer until
+    // final depths are available to reject hidden primary draws. The sun
+    // map and ground projections keep every caster in either case.
     pub(crate) fn record_formation_light(
         &self,
         d: &ash::Device,
         cb: vk::CommandBuffer,
         frame_set: vk::DescriptorSet,
         parity: usize,
+        area: Option<vk::Extent2D>,
     ) {
         let Some(draw) = self.crowd.as_ref().filter(|draw| draw.visible(parity)) else {
             return;
         };
+        let depth = draw.pipelines.depth.filter(|_| draw.reduce_depth[parity]);
+        if depth.is_some() != area.is_some() {
+            return;
+        }
+        let area = area.unwrap_or_default();
+        let target = [area.width as f32, area.height as f32];
         let mut any = false;
         unsafe {
+            d.cmd_push_constants(cb, self.layout, STAGES, 0, bytemuck::bytes_of(&target));
+            if let Some(depth) = depth {
+                let barrier = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(
+                        vk::AccessFlags2::SHADER_STORAGE_READ
+                            | vk::AccessFlags2::SHADER_STORAGE_WRITE,
+                    )];
+                let sync = vk::DependencyInfo::default().memory_barriers(&barrier);
+                d.cmd_pipeline_barrier2(cb, &sync);
+                d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, depth);
+                d.cmd_bind_descriptor_sets(
+                    cb,
+                    vk::PipelineBindPoint::COMPUTE,
+                    self.layout,
+                    0,
+                    &[frame_set],
+                    &[],
+                );
+                d.cmd_dispatch(cb, area.width.div_ceil(16), area.height.div_ceil(16), 1);
+                d.cmd_pipeline_barrier2(cb, &sync);
+            }
             for m in &draw.models {
                 let range = m.ranges[parity];
                 let samples = if m.painted {
@@ -957,17 +1247,49 @@ impl BodyRenderer {
                 );
                 let mut start = 0;
                 while start < samples {
-                    // The view path tests sunlight in its vertex stage.
-                    // Share one workgroup among four distant sky probes.
+                    // Four distant figures share one group. Each uses
+                    // eight lanes for its sky and filtered sun samples.
                     let distant = start >= range.detail;
                     let per_group = if distant { 4 } else { 1 };
                     let limit = if distant { samples } else { range.detail };
                     let count = (limit - start).min(65535 * per_group);
                     let mut params = m.params(range.first + start);
+                    // The atlas radius still sets the relief range. Meshes
+                    // need the larger bound for refinement and live poses.
+                    if !distant {
+                        params[1] = m.cull_radius.to_bits();
+                    }
                     params[6] = if distant { count } else { 0 };
                     d.cmd_push_constants(cb, self.layout, STAGES, 16, bytemuck::bytes_of(&params));
                     d.cmd_dispatch(cb, count.div_ceil(per_group), 1, 1);
                     start += count;
+                }
+            }
+            // Each dispatch writes separate words. Neither it nor the
+            // vertex fallback needs any other actor lighting as input.
+            if let Some(sample) = draw.pipelines.sample {
+                for m in &draw.models {
+                    let jobs = &m.jobs[parity];
+                    if jobs.is_empty() {
+                        continue;
+                    }
+                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, sample);
+                    d.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.layout,
+                        0,
+                        &[frame_set, m.set],
+                        &[],
+                    );
+                    d.cmd_push_constants(
+                        cb,
+                        self.layout,
+                        STAGES,
+                        16,
+                        bytemuck::bytes_of(&m.params(jobs.start)),
+                    );
+                    d.cmd_dispatch(cb, jobs.len() as u32, 1, 1);
                 }
             }
             if any {
@@ -981,15 +1303,27 @@ impl BodyRenderer {
                     .buffer(draw.sun.raw)
                     .offset((parity * draw.capacity * 4) as u64)
                     .size((draw.capacity * 4) as u64);
-                // Same frame slot in both streams. Other parity may
-                // still be reading its sunlight and sky samples.
-                let mut barriers = [barrier; 2];
-                let count = if draw.sun.size > (draw.capacity * 8) as u64 {
-                    barriers[1].offset += draw.sun.size / 2;
-                    2
-                } else {
-                    1
-                };
+                // Fence only this frame slot. The other parity may still
+                // be reading its own sun, sky and lamp samples.
+                let words = (draw.capacity * 4) as u64;
+                let mut barriers = [barrier; 4];
+                let mut count = 1;
+                if draw.sun.size > 2 * words {
+                    barriers[1].offset += 2 * words;
+                    count = 2;
+                }
+                if draw.sun.size > 4 * words {
+                    let slot = words * PROBE_WORDS;
+                    barriers[2].offset = 4 * words + parity as u64 * slot;
+                    barriers[2].size = slot;
+                    barriers[2].dst_stage_mask |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
+                    count = 3;
+                }
+                if let Some(base) = draw.sample_start {
+                    barriers[3].offset = base + parity as u64 * RAY_BYTES;
+                    barriers[3].size = RAY_BYTES;
+                    count = 4;
+                }
                 d.cmd_pipeline_barrier2(
                     cb,
                     &vk::DependencyInfo::default().buffer_memory_barriers(&barriers[..count]),

@@ -43,6 +43,62 @@ impl Model {
     }
 }
 
+/// Address of packed xyz samples in the model's Views buffer.
+#[derive(Clone, Copy)]
+pub(crate) struct SunPoints {
+    pub first: u32,
+    pub count: u32,
+}
+
+impl Model {
+    /// Adjacent faces and material seams repeat positions. Within one
+    /// placement every copy undergoes the same deformation. Only the
+    /// position is shared here. Normals, UVs and paint stay per vertex.
+    pub(crate) fn sun_points(&self, limit: usize) -> (Vec<u32>, Vec<SunPoints>) {
+        use std::collections::HashMap;
+
+        if self.sections.is_empty() || !self.painted || !self.has_refinement() {
+            return Default::default();
+        }
+        if self.bytes() + 4 * self.vertices.len() > limit {
+            return Default::default();
+        }
+        let bytes = self.bytes() - self.buffers()[0].len();
+        let mut samples = Vec::new();
+        let mut sections = Vec::with_capacity(self.sections.len());
+        let mut ranks = vec![u32::MAX; self.vertices.len()];
+        let mut known = HashMap::new();
+        for spans in &self.sections {
+            known.clear();
+            let first = (bytes / 4 + samples.len()) as u32;
+            for &i in &self.indices[spans[1].start as usize..spans[1].end as usize] {
+                let point = self.vertices[i as usize].position.map(f32::to_bits);
+                let next = known.len() as u32;
+                let rank = *known.entry(point).or_insert_with(|| {
+                    samples.extend(point);
+                    next
+                });
+                let slot = &mut ranks[i as usize];
+                if *slot != u32::MAX && *slot != rank {
+                    return Default::default();
+                }
+                *slot = rank;
+            }
+            sections.push(SunPoints {
+                first,
+                count: known.len() as u32,
+            });
+        }
+        if self.bytes() + 4 * (samples.len() + ranks.len()) > limit {
+            return Default::default();
+        }
+        // Walk backwards from the end of Views by vertex index. The paint
+        // offsets stay fixed and no extra draw parameter is needed.
+        samples.extend(ranks.into_iter().rev());
+        (samples, sections)
+    }
+}
+
 /// An XZ section of a part in its original grid frame (metres).
 /// Stretch around the low corner, then offset. The transform of the
 /// whole part is applied last.
@@ -175,6 +231,7 @@ pub struct Assembly<'a> {
     source: usize,
     instance: u32,
     level: usize,
+    probe: bool,
     left: usize,
 }
 
@@ -265,6 +322,7 @@ impl Assembly<'_> {
         self.draws[part][self.level].push(Choice {
             source: self.source,
             instance: self.instance,
+            probe: self.probe,
             profile,
             transform,
         });
@@ -277,6 +335,7 @@ pub(crate) struct Choice {
     pub instance: u32,
     pub transform: PartTransform,
     pub profile: Option<u32>,
+    pub probe: bool,
 }
 pub(crate) type Parts = [Vec<Choice>; 2];
 pub(crate) type Sections = [Range<u32>; 2];
@@ -359,6 +418,10 @@ impl Collector<'_> {
             source: silhouette,
             instance,
             level: usize::from(near),
+            // Schedule slightly before crowd_sun.glsl starts tracing at
+            // 440 * 0.96 px. This only chooses where to evaluate a ray.
+            // The transition and the direct fallback stay in the shader.
+            probe: near && m.painted && depth * 410. < m.half_size().y * 64. * self.detail * scale,
             left: limit,
         };
         place(&mut writer);
@@ -470,6 +533,51 @@ mod tests {
             voxel_size_m: 0.5,
         };
         Model::bake_parts_with_phases(&vec![one; n], &vec![p; SAMPLES * n], 1)
+    }
+
+    #[test]
+    fn one_world_ray_per_distinct_component_position() -> Result<()> {
+        let one = Part {
+            dims: [1; 3],
+            cells: &[2],
+            voxel_size_m: 0.125,
+        };
+        let mut model = figure(2)?;
+        model.refine(0.01, |fine| {
+            for i in [1, 0, 1] {
+                fine.stamp(i, one, 0.3, [&[]; 3], |q| {
+                    Vec3::from(q.map(|v| v as f32)) * 0.125
+                })?;
+            }
+            Ok(())
+        })?;
+        model.set_paint(
+            2,
+            Paint {
+                albedo: Vec3::splat(0.65),
+                roughness: 0.5,
+                f0: 0.03,
+                wrap: 0.,
+            },
+        )?;
+        let model = model.into_components()?;
+        assert!(model.sun_points(model.bytes()).1.is_empty());
+        let (extra, spans) = model.sun_points(usize::MAX);
+        let [_, images, vertices, indices] = model.buffers();
+        let vertices: &[[u32; 4]] = bytemuck::cast_slice(vertices);
+        let indices: &[u32] = bytemuck::cast_slice(indices);
+        let first = images.len() / 4 + vertices.len() * 4 + indices.len();
+        assert_eq!(spans.len(), 2);
+        for (part, p) in model.sections.iter().zip(spans) {
+            assert_eq!(p.count, 8);
+            for &i in &indices[part[1].start as usize..part[1].end as usize] {
+                let rank = extra[extra.len() - 1 - i as usize];
+                assert!(rank < p.count);
+                let words = (p.first + 3 * rank) as usize - first;
+                assert_eq!(&extra[words..words + 3], &vertices[i as usize][..3]);
+            }
+        }
+        Ok(())
     }
 
     #[test]

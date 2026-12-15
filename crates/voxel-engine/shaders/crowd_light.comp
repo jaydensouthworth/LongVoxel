@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : enable
 #include "frame.glsl"
 #include "body_depth.glsl"
+#define CROWD_LIGHT
 #include "crowd.glsl"
 #include "crowd_sun.glsl"
 
@@ -9,13 +10,72 @@
 // No subgroup size assumptions. During lighting, cp.phases stores the
 // distant unit count of this dispatch (zero for the detailed path).
 layout(local_size_x=32) in;
-layout(std430,set=1,binding=3) writeonly buffer Lighting {uint sunlight[];};
+#include "local_sample.glsl"
+#define COMPUTE_LAMPS
+#include "crowd_lamps.glsl"
 shared uint lit[32];
+shared uint earlier[32];
 shared ivec3 visibleSky[32];
 
-// Fixed world-space sky quadrature. A sub-32-pixel silhouette covers
-// fewer than four pixels per vertical sun layer. Its view shader already
-// tests the sun at both ends, so only the overhead probes are needed.
+// The upper sky bit is free. Only visible primary geometry uses the sky
+// record. Never cull the sun silhouette or its projection onto the ground.
+const uint HIDDEN = 0x80000000u;
+layout(std430,binding=15) readonly buffer Tiles { float farthest[]; };
+shared uint keep[4];
+
+// Exact perspective silhouette of the sphere enclosing this actor,
+// expanded for raster sample positions, projection error and the
+// animation budget. The view rectangle is orthogonal to the vector
+// from its centre to the eye. Use the diagonal of its square for its screen
+// bounds, but the relief alone for the minimum possible distance.
+bool maySee(vec3 center, float radius, bool atlas, uint lane, uint stride) {
+    float z = dot(center,pc.forward.xyz);
+    float distanceM = length(center);
+    float pad = 0.01 + 2e-5 * distanceM;
+    float r = (atlas ? 1.415 : 1.) * radius + pad;
+    if (!(z > 1.1*r)) return true;
+    vec2 a = vec2(dot(center,pc.right.xyz),-dot(center,pc.up.xyz));
+    float q = z*z-r*r;
+    vec2 spread = r*sqrt(a*a+q);
+    vec2 inv = .5*cp.target/(q*pc.params.x*vec2(pc.params.y,1.));
+    vec2 mid = .5*cp.target + inv*(a*z);
+    vec2 halfSize = inv*spread + 2.;
+    ivec2 lo = ivec2(clamp(mid-halfSize,vec2(0.),cp.target-1.)) >> 4;
+    ivec2 hi = ivec2(clamp(mid+halfSize,vec2(0.),cp.target-1.)) >> 4;
+    uint width = uint(hi.x-lo.x+1);
+    uint total = width*uint(hi.y-lo.y+1);
+    if (total>1024u || total==0u) return true;
+    int pitch = (int(cp.target.x)+15)>>4;
+    float nearest = distanceM-radius-pad;
+    for (uint i=lane;i<total;i+=stride) {
+        int row = int(i/width);
+        int col = int(i%width);
+        if (!(farthest[(lo.y+row)*pitch+lo.x+col]<nearest)) return true;
+    }
+    return false;
+}
+
+// Any one sky or far sample keeps the entire actor. Workgroups cover
+// four atlas views (eight probes each) or one articulated mesh.
+bool hidden(uint index, uint id, bool valid, bool atlas) {
+    if (any(notEqual(cp.target,pc.params.zw))) return false;
+    uint group = atlas ? id>>3u : 0u;
+    uint lane = atlas ? id&7u : id;
+    if (lane==0u) keep[group]=0u;
+    barrier();
+    if (valid) {
+        float scale = units[index].scale;
+        vec3 center = units[index].position + vec3(0.,cp.centerY*scale,0.);
+        if (maySee(center,cp.radius*scale,atlas,lane,atlas ? 8u : 32u))
+            atomicOr(keep[group],1u);
+    }
+    barrier();
+    return keep[group]==0u;
+}
+
+
+// Fixed world-space sky quadrature. Detailed meshes use 16 directions
+// at each height and distant views use four.
 // Pair opposite azimuths so an unobstructed sky has exactly zero
 // horizontal moment. Include the low directions that light a vertical
 // face through an opening, even when the overhead rays hit the roof.
@@ -25,9 +85,10 @@ ivec3 openSky(vec3 center, uint id, uint levels, float height) {
     float y = (2.*ring+1.) / float(levels);
     float radius = sqrt(max(0.,1.-y*y)) * ((id & 1u)==0u ? 1. : -1.);
     vec3 dir = vec3(radius*cos(angle),y,radius*sin(angle));
-    vec3 point = pc.pos.xyz + center;
-    point.y += (id<levels ? -0.7 : 0.7)*height;
-    float v = traceOcc(0u,pc.misc.y,point/VOXEL_M,dir,0.15,0.25,288.,1.,false);
+    vec3 eye = pc.pos.xyz / VOXEL_M;
+    center.y += (id<levels ? -0.7 : 0.7)*height;
+    float v = traceOccFrom(ivec3(floor(eye)),0u,pc.misc.y,fract(eye)+center/VOXEL_M,
+                           dir,0.15,0.25,288.,1.,false);
     return v > 0.5 ? ivec3(round(3. * dir.x),1,round(3. * dir.z)) : ivec3(0);
 }
 
@@ -40,21 +101,149 @@ uint skylight(uint start, uint levels) {
     return q.x | (q.y<<5u) | (q.z<<10u);
 }
 
+// A sub-32-pixel actor still needs continuous light. Each group of
+// four lanes filters one height on the same world grid used by meshes.
+// Evaluate at the central axis so the view and ground projections agree.
+float atlasSun(uint i) {
+    return uintBitsToFloat(lit[i]) + uintBitsToFloat(lit[i+1u]) +
+           uintBitsToFloat(lit[i+2u]) + uintBitsToFloat(lit[i+3u]);
+}
+
+// Hidden units and those using exact rays have no interpolated lattice.
+// Keep both caster heights in the two unused lighting words. All four
+// shadow vertices previously traced each height in identical pairs.
+void directProjection(uint index, vec3 center, uint id) {
+    if (id<8u) {
+        float scale = units[index].scale;
+        vec2 extent = cp.extent * scale;
+        float height = clamp(.8 * cp.centerY * scale, 0., .90 * extent.y);
+        lit[id] = floatBitsToUint(atlasSunTap(center,extent,height,id));
+    }
+    barrier();
+    if (id==0u) {
+        sunlight[index] = floatBitsToUint(atlasSun(0u));
+        sunlight[priorSunIndex(index)] = floatBitsToUint(atlasSun(4u));
+    }
+}
+
 void distantSky(uint id) {
     uint offset = gl_WorkGroupID.x*4u + (id>>3u);
     uint index = cp.first + offset;
     uint ray = id & 7u;
     ivec3 sampleMask = ivec3(0);
+    bool clipped = hidden(index,id,offset < cp.phases,true);
+    // Even an actor hidden by architecture may cast onto visible ground.
     if (offset < cp.phases) {
-        vec3 center = units[index].position + vec3(0.,cp.centerY*units[index].scale,0.);
-        sampleMask = openSky(center,ray,4u,cp.extent.y*units[index].scale);
+        Unit u = units[index];
+        vec3 center = u.position + vec3(0.,cp.centerY*u.scale,0.);
+        vec2 extent = cp.extent * u.scale;
+        if (!clipped) sampleMask = openSky(center,ray,4u,extent.y);
+        // Keep both heights inside the window with a full row to spare.
+        float height = clamp(.8*cp.centerY*u.scale,0.,.90*extent.y);
+        lit[id] = floatBitsToUint(atlasSunTap(center,extent,height,ray));
     }
     visibleSky[id] = sampleMask;
     barrier();
     if (offset < cp.phases && ray==0u) {
         uint mask = skylight(id,4u) | (skylight(id+4u,4u)<<16u);
-        sunlight[sunlight.length()/2 + index] = mask;
+        sunlight[index] = packUnorm2x16(vec2(atlasSun(id),atlasSun(id+4u)));
+        sunlight[units.length() + index] = (clipped ? HIDDEN : mask) | ATLAS_SUN;
     }
+}
+
+
+// Restrict a node's bitmask to the child range crossed by the bundle.
+// X repeats every four bits, Y every sixteen. Z chooses the half-word.
+uvec2 potential(uvec2 mask, vec3 delta, float size, vec3 a, vec3 b, vec3 radius) {
+    ivec3 k0 = clamp(ivec3(floor((min(a,b)-delta-radius)/size)),ivec3(0),ivec3(3));
+    ivec3 k1 = clamp(ivec3(floor((max(a,b)-delta+radius)/size)),ivec3(0),ivec3(3));
+    uint x = ((2u<<k1.x)-(1u<<k0.x))*0x11111111u;
+    uint y = ((16u<<(4*k1.y))-(1u<<(4*k0.y)))*0x00010001u;
+    uint z = (2u<<k1.z)-(1u<<k0.z);
+    uvec2 pair = uvec2(z,z>>2u);
+    uvec2 slices = (pair&1u)*0xffffu | ((pair>>1u)&1u)*0xffff0000u;
+    return mask & (x&y) & slices;
+}
+
+// Test the entire bundle of parallel sunlight rays starting inside one
+// close-up box. A possible hit, coarse cone stop or traversal budget
+// limit keeps the original ray per vertex.
+bool clearBundle(vec3 origin, vec3 halfWidth) {
+    vec3 d = mix(pc.sun.xyz,vec3(1e-7),lessThan(abs(pc.sun.xyz),vec3(1e-7)));
+    vec3 inv = 1./d;
+    float cap = min(4800.,(pc.tops.x-origin.y+halfWidth.y)/max(pc.sun.y,.001));
+    float lod = max(pc.sun.w,.004);
+    uint ancestor[MAX_LEVELS];
+    uvec2 pending[MAX_LEVELS];
+    int depth = 0;
+    uint index = 0u;
+    Node node = readNode(index);
+    ivec3 low = pc.nearRoot.xyz;
+    int size = int(pc.misc.y) >> 2;
+    uvec2 remaining = potential(node.mask,vec3(low)-origin,float(size),d*.25,d*cap,halfWidth+.125);
+    for (uint i=0u;i<160u;i++) {
+        if ((remaining.x | remaining.y)==0u) {
+            if (depth==0) return true;
+            depth--;
+            size *= 4;
+            low = pc.nearRoot.xyz + ((low-pc.nearRoot.xyz) & ivec3(-4*size));
+            index = ancestor[depth];
+            node = readNode(index);
+            remaining = pending[depth];
+            continue;
+        }
+        uint bit;
+        if (remaining.x!=0u) {
+            bit = uint(findLSB(remaining.x));
+            remaining.x &= remaining.x-1u;
+        } else {
+            bit = 32u+uint(findLSB(remaining.y));
+            remaining.y &= remaining.y-1u;
+        }
+        ivec3 child = low + (ivec3(uvec3(bit)>>uvec3(0u,2u,4u)) & 3)*size;
+        vec3 delta = vec3(child)-origin;
+        vec3 a = (delta-halfWidth)*inv;
+        vec3 b = (delta+float(size)+halfWidth)*inv;
+        vec3 entry = min(a,b), leave = max(a,b);
+        float start = max(.25,max(entry.x,max(entry.y,entry.z)));
+        float end = min(cap,min(leave.x,min(leave.y,leave.z)));
+        if (start>end) continue;
+        // An octant may already count as occupied before the ray
+        // reaches the actual voxel. Never look through that footprint.
+        if ((node.meta & (META_LEAF|META_HOMOG))!=0u || size<=1 ||
+            end*lod>=float(size)*.5 || depth>=MAX_LEVELS) return false;
+        ancestor[depth] = index;
+        pending[depth] = remaining;
+        depth++;
+        index = node.base + popBelow(node.mask,bit);
+        node = readNode(index);
+        low = child;
+        size >>= 2;
+        remaining = potential(node.mask,delta,float(size),d*start,d*end,halfWidth+.125);
+    }
+    return false;
+}
+
+void classifySun(uint actor, vec3 center, vec2 extent, uint id) {
+    vec3 dims = vec3(2.,8.,2.);
+    vec3 cell = vec3(id&1u,id>>2u,(id>>1u)&1u);
+    vec3 halfCell = sunExtent(extent)/dims;
+    vec3 relative = center + (2.*cell+1.-dims)*halfCell;
+    vec3 origin = (pc.pos.xyz+relative)/VOXEL_M;
+    // Include cell boundaries and roundoff in the bundle.
+    bool open = clearBundle(origin,halfCell/VOXEL_M+.25);
+    lit[id] = uint(open) << id;
+    barrier();
+    if (id==0u) {
+        uint mask = 0u;
+        for (int i=0;i<32;i++) mask |= lit[i];
+        sunlight[actor] = mask;
+    }
+}
+
+uint latticeRay(vec3 center, vec2 extent, uint id, vec3 d) {
+    vec3 p = sampleOrigin(sunWindow(center,extent,d),center,extent,id,d);
+    return uint(sunVisibility(p,d))<<id;
 }
 
 void main() {
@@ -69,22 +258,41 @@ void main() {
     // model under a lintel. The samples stay fixed in world directions
     // as the actor or camera turns and need no per-frame history.
     if (hasPaint()) {
+        if (hidden(index,id,true,false)) {
+            if (id==0u) sunlight[units.length() + index] = HIDDEN;
+            if (directCaster()) directProjection(index,center,id);
+            return;
+        }
         visibleSky[id] = openSky(center,id,16u,cp.extent.y*units[index].scale);
         barrier();
         if (id==0u) {
             uint mask = skylight(0u,16u) | (skylight(16u,16u)<<16u);
-            sunlight[sunlight.length()/2 + index] = mask;
+            sunlight[units.length() + index] = mask;
         }
     }
-    if (pc.sun.y<=0. || vertexSun(center,cp.extent*units[index].scale)) return;
-
-    vec3 uvw = vec3(id&1u, float(id>>2u)/7., (id>>1u)&1u);
-    float v = sunVisibility(center + (uvw*2.-1.)*sunExtent(cp.extent*units[index].scale));
-    lit[id] = uint(v)<<id;
+    if (pc.localLights.x != 0u && haveLampLists())
+        probeLamps(index,center,cp.extent*units[index].scale);
+    if (pc.sun.y<=0.) return;
+    if (sunFootprint(center,cp.extent*units[index].scale) >= SUN_EXACT + SUN_GUARD) {
+        if (directCaster())
+            directProjection(index,center,id);
+        else if ((units[index].gradient&1u)!=0u)
+            classifySun(index,center,cp.extent*units[index].scale,id);
+        return;
+    }
+    vec2 extent = cp.extent*units[index].scale;
+    bool blend = pc.prevPos.w>0. && hasPaint() && haveLampLists();
+    lit[id] = latticeRay(center,extent,id,pc.sun.xyz);
+    if (blend) earlier[id] = latticeRay(center,extent,id,previousSun());
     barrier();
     if (id==0u) {
         uint mask = 0;
         for (int i=0;i<32;i++) mask |= lit[i];
         sunlight[index] = mask;
+        if (blend) {
+            uint old = 0u;
+            for (int i=0;i<32;i++) old |= earlier[i];
+            sunlight[priorSunIndex(index)] = old;
+        }
     }
 }

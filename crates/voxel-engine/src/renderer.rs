@@ -19,6 +19,8 @@
 mod cloud;
 mod pipelines;
 mod refine;
+mod sun_grid;
+mod reconstruction;
 mod resize;
 use crate::atmosphere::{sky_terms, Environment};
 use crate::corner;
@@ -417,6 +419,8 @@ pub struct TraceRenderer {
     /// now, as this frame's is - the two are a camera that has moved or
     /// has not, and never one a shift cell from the other.
     last: Option<Last>,
+    sun_grid: sun_grid::Grid,
+    reconstruction: reconstruction::Reconstruction,
     /// Where each tree's window stands as it is drawn: its corner, in
     /// its own units (`[0]` the detailed tree, `[1]` the far one). As
     /// the trees were built (`bind_world`), and then as the last shift
@@ -460,6 +464,7 @@ pub struct TraceRenderer {
     /// One union per upload frame. A continuing stream does not keep
     /// the first frame's bounds alive after its own samples are fresh.
     refined: Vec<refine::Change>,
+    additions: Vec<refine::Additions>,
     /// Boxes of the world just changed (voxels of the world, both
     /// corners in), and the frames each is still to be told of to the
     /// shaders (see `note_changed_box`). Said from the detailed tree's
@@ -923,6 +928,8 @@ impl TraceRenderer {
                 projection_aspect: width as f32 / height as f32,
                 last_parity: 0,
                 last: None,
+                sun_grid: sun_grid::Grid::default(),
+                reconstruction: reconstruction::Reconstruction::default(),
                 corners: [[0; 3]; 2],
                 tops: [0; 2],
                 seen_corners: [[[0; 3]; 2]; 2],
@@ -937,6 +944,7 @@ impl TraceRenderer {
                 world_dirty: false,
                 changed_at: None,
                 refined: Vec::new(),
+                additions: Vec::new(),
                 hot: Vec::new(),
                 world: WorldInfo::default(),
                 env: Environment::default(),
@@ -1257,6 +1265,12 @@ impl TraceRenderer {
         self.dset_layout
     }
 
+    /// Enable subpixel pan compensation only when the frame will be presented
+    /// through [`crate::screen::Detail`]. Raw output defaults to centred samples.
+    pub fn set_reconstruction(&mut self, enabled: bool) {
+        self.reconstruction.enabled = enabled;
+    }
+
     pub fn frame_set(&self, parity: usize) -> vk::DescriptorSet {
         self.dsets[parity]
     }
@@ -1309,6 +1323,7 @@ impl TraceRenderer {
     pub fn discard_camera_history(&mut self) {
         self.last = None;
         self.refined.clear();
+        self.additions.clear();
         self.dry_frames = 0;
         self.note_world_changed();
     }
@@ -1488,6 +1503,7 @@ impl TraceRenderer {
             if let Some(b) = p.rebuilt {
                 self.note_changed_box(b.lo, b.hi);
             }
+            refine::insert(&mut self.additions, self.frame_index, &p.added_cells);
             if let Some(b) = p.refined {
                 refine::record(&mut self.refined, self.frame_index, b, p.refinement_clearance);
             }
@@ -1666,6 +1682,9 @@ impl TraceRenderer {
             lamp_sectors: self.lamp_motion.sectors(),
             lamp_motion: self.lamp_motion.params(self.frame_index, near_m.to_array()),
             refined: refine::params(&self.refined, near_vox, setup.camera.pos),
+            added_scale: [0.; 2],
+            color_shift: [0; 2],
+            added_depth: [[u8::MAX; 48]; 20],
             backdrop: if let Some(b) = self.env.backdrop {
                 b.color.extend(b.stars.max(0.)).into()
             } else if self.env.cirrus > 0. {
@@ -1920,6 +1939,9 @@ impl TraceRenderer {
         let visits = 5u64 << self.trace_mode(setup);
         self.refined.retain(|c| self.frame_index - c.frame < visits);
         let mut fp = self.frame_params(setup, ts, pose, prev_pose, origin);
+        self.reconstruction.write(&mut fp);
+        self.sun_grid.write(&mut fp, eye, setup.time_s);
+        refine::starts(&mut self.additions, self.frame_index, self.fixed_frames, eye, &mut fp);
         fp.local_lights[3] = u32::from(
             self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))
         ) | (u32::from(self.has_point_lights() && self.binned[parity]) << 1)

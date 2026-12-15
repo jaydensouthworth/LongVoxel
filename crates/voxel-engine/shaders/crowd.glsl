@@ -14,6 +14,13 @@ layout(push_constant) uniform CrowdPass {
     vec4 sight; // eye-relative actor anchor, radius in metres
 } cp;
 
+// Atlas units have no mesh-lighting lattice. Instead, store the two
+// filtered caster heights as unorm16s and tag the lower sky word.
+const uint ATLAS_SUN = 0x8000u;
+float casterY(float height, float scale) {
+    return mix(0.2,1.8,height)*cp.centerY*scale;
+}
+
 bool hasPaint() { return (cp.parts & 0x80000000u) != 0u; }
 uint partCount() { return cp.parts & 0xffffu; }
 
@@ -27,6 +34,28 @@ struct Unit {
 };
 struct PartPose { vec4 rotation; vec4 translation; };
 layout(std430, set = 1, binding = 0) readonly buffer Instances { Unit units[]; };
+#ifdef CROWD_LIGHT
+layout(std430,set=1,binding=3) writeonly buffer Lighting {uint sunlight[];};
+#else
+layout(std430,set=1,binding=3) readonly buffer Lighting {uint sunlight[];};
+#endif
+
+// The sun and sky planes each contain units.length() words. With a
+// large enough storage range they are followed by one list per actor.
+// Each light has its exact BVH leaf and a 3 x 3 x 3 visibility mask.
+// The final word holds the previous direction's sun mask on short
+// daylight transitions. Keep the stride in sync with formations.rs.
+const uint LAMP_SLOTS = 8u;
+uint lampBase(uint actor) {
+    return 2u * uint(units.length()) + (2u + 2u * LAMP_SLOTS) * actor;
+}
+bool haveLampLists() {
+    return sunlight.length() > 2 * units.length();
+}
+uint priorSunIndex(uint actor) {
+    return lampBase(actor) + 1u + 2u * LAMP_SLOTS;
+}
+
 layout(std430, set = 1, binding = 1) readonly buffer Poses { PartPose poses[]; };
 layout(std430, set = 1, binding = 2) readonly buffer Views { uint views[]; };
 
@@ -62,3 +91,15 @@ uint texelOf(uint offset, vec2 uv) {
     uvec2 p = uvec2(clamp(uv*32.0, vec2(0.), vec2(31.)));
     return views[offset + 4u + p.y*32u + p.x];
 }
+
+// Share a sliding lamp grid. Choose a whole number of cells every
+// 16 metres so a change of drawing origin preserves the phase.
+float lampFrequency(float radius) {
+    return max(1.,round(16./max(0.01,.91*radius))) * (1./16.);
+}
+
+vec2 lampAnchor(vec2 position, float frequency) {
+    return fract(position*frequency+.5)+.5;
+}
+
+const float LAMP_HEIGHT = .805;
