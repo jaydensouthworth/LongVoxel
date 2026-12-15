@@ -12,6 +12,7 @@ layout(local_size_x = 64) in;
 #include "frame.glsl"
 #include "depthpyr.glsl"
 #include "raystart.glsl"
+#include "lightcache.glsl"
 
 layout(std430, binding = 19) readonly buffer HolesIn {
     uint holeCountIn;
@@ -25,6 +26,19 @@ layout(std430, binding = 21) writeonly buffer HoleArgs { uint holeArgs[16]; };
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
+    // A texel revisited after the 16-bit stamp wraps must still look
+    // old. Otherwise a long-hidden lamp can shine again. Cover 64
+    // slots per clock count, including LampClock's eight possible
+    // extra counts. One circuit takes 32768 ticks. Cap the age well
+    // above the longest comparison (8192) with room for that circuit.
+    if (i < 9u * 64u) {
+        uint slot = (uint(pc.light.x) * 64u + i) & ((1u << LC_SLOTS_LOG2) - 1u);
+        uint state = LC_Y(slot);
+        if (state != 0u && lcAge(state, slot) > 16384u) {
+            uint old = (lcStamp(slot) - 16384u) & 0xFFFFu;
+            LC_Y(slot) = (state & 0xFF0000FFu) | (old << 8);
+        }
+    }
     uint n = min(holeCountIn, HOLE_CAP);
     if (i == 0u) {
         holeArgs[0] = (n + 63u) / 64u;

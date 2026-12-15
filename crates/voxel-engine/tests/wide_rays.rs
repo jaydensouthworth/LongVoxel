@@ -11,7 +11,7 @@ use voxel_engine::{
     renderer::WorldInfo,
     source::{RegionClass, VoxelSource},
     types::{Camera, FrameSetup},
-    world::{build_world, BuildParams},
+    world::{append_world, build_world, BuildParams, World},
 };
 
 struct RedGround;
@@ -115,20 +115,27 @@ fn with_world(
         },
         materials,
     );
+    let info = WorldInfo {
+        root_size_vox: world.root_size_vox as f32,
+        near_top_vox: world.top_vox() as f32,
+        ..WorldInfo::default()
+    };
+    with_trees(w, h, &world, info, materials, exercise)
+}
+
+fn with_trees(
+    w: u32,
+    h: u32,
+    world: &World,
+    info: WorldInfo,
+    materials: &MaterialRegistry,
+    exercise: impl FnOnce(&mut Gpu, &mut HeadlessRenderer, FrameSetup) -> Result<()>,
+) -> Result<()> {
     let mut gpu = Gpu::new(false)?;
-    let buffers = GpuWorld::new(&mut gpu, &world, 1, 4)?;
+    let buffers = GpuWorld::new(&mut gpu, world, 1, 4)?;
     let mut view = HeadlessRenderer::new(&mut gpu, w, h)?;
-    view.inner.bind_world(
-        &gpu,
-        &buffers.nodes,
-        &buffers.mats,
-        &buffers.normals,
-        WorldInfo {
-            root_size_vox: world.root_size_vox as f32,
-            near_top_vox: world.top_vox() as f32,
-            ..WorldInfo::default()
-        },
-    );
+    view.inner
+        .bind_world(&gpu, &buffers.nodes, &buffers.mats, &buffers.normals, info);
     let result = (|| -> Result<()> {
         view.inner.set_materials(&mut gpu, materials)?;
         view.inner.set_environment(Environment::default());
@@ -157,6 +164,97 @@ fn with_world(
     view.destroy(&mut gpu);
     buffers.destroy(&mut gpu);
     result
+}
+
+// A long line of sight under a one-voxel ledge. The old iteration
+// limit lost the back wall in the middle of this image. Off to the
+// sides the ray can skip the open interval in front of the wall.
+#[test]
+#[ignore = "requires Vulkan"]
+fn a_grazing_far_ray_finishes_under_a_ledge_and_across_empty_columns() -> Result<()> {
+    struct Ledge;
+    impl VoxelSource for Ledge {
+        fn classify(&self, [x, y, z]: [i64; 3], s: i64) -> RegionClass {
+            let ledge = y <= 8193 && y + s > 8193 && z < 8196 && z + s > 8188;
+            let wall =
+                x < 12292 && x + s > 12288 && y < 8256 && y + s > 8128 && z < 8256 && z + s > 8128;
+            if ledge || wall {
+                RegionClass::Mixed
+            } else {
+                RegionClass::Empty
+            }
+        }
+        fn sample_block(
+            &self,
+            p: [i64; 3],
+            d: i64,
+            mats: &mut [u8; 64],
+            normal: &mut [f32; 3],
+        ) -> u64 {
+            let mut mask = 0;
+            for i in 0..64 {
+                let at = std::array::from_fn(|a| p[a] + d * ((i >> (2 * a)) & 3));
+                if self.classify(at, d) != RegionClass::Empty {
+                    mask |= 1 << i;
+                }
+            }
+            mats.fill(1);
+            *normal = [-1., 0., 0.];
+            mask
+        }
+    }
+    let mut materials = MaterialRegistry::new();
+    materials.set(1, "red", Material::hard([0.9, 0.03, 0.01], 0., 0.));
+    let params = BuildParams {
+        depth: 4,
+        anchor_vox: [128., 272., 128.],
+        gen_angle: 0.,
+        prefabs: None,
+    };
+    let mut near = build_world(&RedGround, &params, &materials);
+    let far = build_world(&Ledge, &BuildParams { depth: 7, ..params }, &materials);
+    let top = near.top_vox();
+    let far_root = append_world(&mut near, &far);
+    let info = WorldInfo {
+        root_size_vox: near.root_size_vox as f32,
+        near_top_vox: top as f32,
+        far: [f32::from_bits(far_root), 0., 16., 1.],
+        far_origin: [56., 8175.5, 8184.],
+        far_top: far.top_vox() as f32,
+        far_size: far.root_size_vox as f32,
+        ..WorldInfo::default()
+    };
+    // Odd dimensions also exercise a partial workgroup in both axes.
+    const W: usize = 513;
+    with_trees(
+        W as u32,
+        W as u32,
+        &near,
+        info,
+        &materials,
+        |gpu, view, mut frame| {
+            frame.camera.pitch = 0.;
+            frame.camera.fov_y = 0.004;
+            frame.debug = 0.;
+            frame.temporal_start = true;
+            for i in 0..8 {
+                let step = i as f64 * 0.125;
+                frame.camera.pos.x = 8. + step;
+                view.render(gpu, &frame)?;
+                if i == 0 || i == 7 {
+                    let depths = view.read_world_depth(gpu)?;
+                    for (x, &depth) in depths[(W / 2) * W..(W / 2 + 1) * W].iter().enumerate() {
+                        let expected = 12288. - 64. - step as f32;
+                        assert!(
+                            (depth - expected).abs() < 0.1,
+                            "frame {i}, x {x}, depth {depth}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 #[test]

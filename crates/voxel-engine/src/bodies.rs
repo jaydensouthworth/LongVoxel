@@ -172,8 +172,9 @@ const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
         | vk::ShaderStageFlags::COMPUTE.as_raw(),
 );
 
-/// Separate pipelines keep the local-light BVH walk out of the instructions
-/// and register allocation of sunlight-only scenes.
+/// Lighting variants selected by boolean specialization constant 2.
+/// Keep the local-light BVH walk out of sunlight-only scenes and the
+/// detailed mesh probes out of distant crowd lighting.
 #[derive(Default)]
 struct LightingPipelines([vk::Pipeline; 2]);
 
@@ -183,22 +184,22 @@ impl LightingPipelines {
         mut create: impl FnMut(&vk::SpecializationInfo, bool) -> Result<vk::Pipeline>,
     ) -> Result<Self> {
         let entries = [vk::SpecializationMapEntry::default().constant_id(2).size(4)];
-        let mut variant = |lit: u32| {
-            let data = lit.to_ne_bytes();
-            create(&vk::SpecializationInfo::default().map_entries(&entries).data(&data), lit != 0)
+        let mut variant = |flag: u32| {
+            let data = flag.to_ne_bytes();
+            create(&vk::SpecializationInfo::default().map_entries(&entries).data(&data), flag != 0)
         };
-        let sun = variant(0)?;
+        let first = variant(0)?;
         match variant(1) {
-            Ok(point) => Ok(Self([sun, point])),
+            Ok(second) => Ok(Self([first, second])),
             Err(e) => {
-                unsafe { device.destroy_pipeline(sun, None); }
+                unsafe { device.destroy_pipeline(first, None); }
                 Err(e)
             }
         }
     }
 
-    fn get(&self, point_lights: bool) -> vk::Pipeline {
-        self.0[usize::from(point_lights)]
+    fn get(&self, flag: bool) -> vk::Pipeline {
+        self.0[usize::from(flag)]
     }
 
     fn destroy(self, device: &ash::Device) {

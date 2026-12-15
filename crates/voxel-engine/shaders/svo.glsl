@@ -148,7 +148,14 @@ vec3 metaColor(uint meta) {
     return c * c;
 }
 
+#if defined(PRIMARY_TRACE) && defined(SVO_GROUP_STACK) && !defined(SWAY_PASS) && !defined(TRACE_STATS)
+#define LOCAL_MATERIAL
+#endif
+
 struct Hit {
+#ifdef LOCAL_MATERIAL
+    int homeLevel;
+#endif
     float t;        // voxel units of the traced tree
     vec3 color;     // albedo of the hit element
     vec3 normal;    // face normal of first contact
@@ -320,11 +327,22 @@ float leanAt(vec2 pv) {
 #define SVO_WALK traceSVO
 #include "svo_walk.glsl"
 #undef SVO_WALK
+#ifdef LOCAL_MATERIAL
+Hit traceSVO(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
+             float tLimit, float tGap0, float tGap1) {
+    return traceSVO(rootIdx, S, ro, rd, lodK, tStart, tLimit, tGap0, tGap1,
+                    ivec3(0), -1, 0u, Node(uvec2(0),0u,0u));
+}
+#endif
 
 // An averaged hit has no palette byte. Look only inside the cell the eye
 // (or water ray) accepted. A homogeneous child already knows its material;
 // a genuinely mixed cell is refined along this ray through that cell alone.
-uint emissionMaterial(Hit h, vec3 ro, vec3 dir, uint tree) {
+uint emissionMaterial(Hit h, vec3 ro, vec3 dir, uint tree
+#ifdef LOCAL_MATERIAL
+                      , bool primaryPath
+#endif
+) {
     if (h.matId != 0u || h.cellSize < 2.) return h.matId;
     Node n = readNode(h.normalIdx);
     if ((n.meta & META_HOMOG) != 0u) return n.base;
@@ -335,7 +353,11 @@ uint emissionMaterial(Hit h, vec3 ro, vec3 dir, uint tree) {
     if (end <= h.t) return 0u;
     uint root = tree == 0u ? 0u : floatBitsToUint(pc.misc3.x);
     float size = tree == 0u ? pc.misc.y : pc.farAt.w;
-    Hit exact = traceSVO(root, size, ro, dir, 0., h.t, end, 1e30, 1e30);
+    Hit exact = traceSVO(root, size, ro, dir, 0., h.t, end, 1e30, 1e30
+#ifdef LOCAL_MATERIAL
+                         , ivec3(h.cellPos), primaryPath ? h.homeLevel : -1, h.normalIdx, n
+#endif
+    );
     return exact.valid && !exact.clear && exact.t < end ? exact.matId : 0u;
 }
 
@@ -584,7 +606,7 @@ Hit traceLean(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 // (A walk of its own, and not a branch in traceSVO: every value that
 // loop carries from one step to the next costs every ray, and only rays
 // that meet water should pay for what water needs.)
-#ifdef LIGHTING_TRACE
+#if defined(LIGHTING_TRACE) && defined(SVO_GROUP_STACK)
 // Light requests launch several non-overlapping walks. Consecutive
 // calls by a lane can safely reuse its 12-word stack, including calls
 // to traceOcc in local_sample.glsl.
@@ -660,7 +682,7 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
     bool oct = false;
     uint nodeIdx = rootIdx;
     Node node = readNode(nodeIdx);
-#ifndef LIGHTING_TRACE
+#if !defined(LIGHTING_TRACE) || !defined(SVO_GROUP_STACK)
     uint stk[MAX_LEVELS];
 #endif
 
@@ -679,15 +701,25 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
         if (occupied) {
             bool isHomog = (node.meta & META_HOMOG) != 0u;
             uint matId;
-            if (isHomog) {
-                matId = node.base;
-            } else if ((node.meta & META_LEAF) != 0u) {
-                matId = leafMaterial(node.base, node.meta, popBelow(node.mask, bit));
+            // World construction marks a leaf with both opaque and
+            // transparent cells. Otherwise META_CLEAR is exact on a
+            // terminal node, including a homogeneous block.
+            bool mixed = (node.meta & (META_LEAF | META_INTERFACE)) == (META_LEAF | META_INTERFACE);
+            if ((node.meta & (META_LEAF | META_HOMOG)) != 0u) {
+                if (!mixed && (node.meta & META_CLEAR) == 0u) {
+                    h.valid = true;
+                    break;
+                }
+                matId = isHomog ? node.base : leafMaterial(node.base, node.meta, popBelow(node.mask, bit));
+                if (mixed && (materials[matId].flags & MAT_TRANSPARENT) == 0u) {
+                    h.valid = true;
+                    break;
+                }
             } else {
                 uint child = node.base + popBelow(node.mask, bit);
                 Node ch = readNode(child);
                 // A transparent homogeneous node is crossed as a whole.
-                if ((ch.meta & META_HOMOG) == 0u || (materials[ch.base].flags & MAT_TRANSPARENT) == 0u) {
+                if ((ch.meta & (META_HOMOG | META_CLEAR)) != (META_HOMOG | META_CLEAR)) {
                     RAY_PARENT(e >> 1) = nodeIdx;
                     nodeIdx = child;
                     node = ch;
@@ -696,8 +728,6 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 }
                 matId = ch.base;
             }
-            uint mflags = materials[matId].flags;
-            bool clear = (mflags & MAT_TRANSPARENT) != 0u;
             ivec3 cI = ip & -(1 << e);
             float cV = uintBitsToFloat(uint(e + 127) << 23);
             vec3 te = (cV - (vec3(omI - cI) + omF)) * inv;
@@ -769,7 +799,6 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             }
             uint mflags = one ? materials[matId].flags : 0u;
             bool clear = one ? (mflags & MAT_TRANSPARENT) != 0u : (cm & META_CLEAR) != 0u;
-#endif
             if (!clear) {
                 h.valid = true;
                 h.t = tc;
@@ -777,12 +806,6 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                 h.normal[axis] = flip[axis] ? -1.0 : 1.0;
                 h.cellSize = cV;
                 h.cellPos = vec3(rootLow) + mix(vec3(cI), vec3(S) - vec3(cI) - cV, flip);
-#ifdef LIGHTING_TRACE
-                h.normalIdx = nodeIdx;
-                h.matId = matId;
-                h.color = materials[matId].albedo;
-                h.foliage = (mflags & MAT_FOLIAGE) != 0u;
-#else
                 h.normalIdx = nIdx;
                 if (one) {
                     h.matId = matId;
@@ -792,9 +815,9 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
                     h.color = metaColor(cm);
                     h.foliage = ((cm >> 24) & 1u) != 0u;
                 }
-#endif
                 return h;
             }
+#endif
             // Transparent: note where the ray first met any, and walk on
             // as through empty space. How far it goes inside is added up
             // as it leaves each such cell.
@@ -868,6 +891,33 @@ Hit traceThrough(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tSta
             node = readNode(nodeIdx);
         }
     }
+#ifdef LIGHTING_TRACE
+    // Decode opaque hits together after the walk, as for primary rays.
+    // Transparent cells still need their material and entry depth in
+    // the loop to accumulate the medium's optical thickness.
+    if (h.valid) {
+        ivec3 c3 = (ip >> e) & 3;
+        uint bit = uint(c3.x | (c3.y << 2) | (c3.z << 4)) ^ mirror;
+        uint matId = (node.meta & META_HOMOG) != 0u ? node.base :
+            leafMaterial(node.base, node.meta, popBelow(node.mask, bit));
+        uint mflags = materials[matId].flags;
+        ivec3 cI = ip & -(1 << e);
+        float cV = uintBitsToFloat(uint(e + 127) << 23);
+        vec3 te = (cV - (vec3(omI - cI) + omF)) * inv;
+        float tc = max(max(te.x, te.y), max(te.z, 0.0));
+        int axis = tc == 0.0 ? 1 : (te.x >= te.y && te.x >= te.z ? 0 : (te.y >= te.z ? 1 : 2));
+        h.t = tc;
+        h.normal = vec3(0.0);
+        h.normal[axis] = flip[axis] ? -1.0 : 1.0;
+        h.cellSize = cV;
+        h.cellPos = vec3(rootLow) + mix(vec3(cI), vec3(S) - vec3(cI) - cV, flip);
+        h.normalIdx = nodeIdx;
+        h.matId = matId;
+        h.color = materials[matId].albedo;
+        h.foliage = (mflags & MAT_FOLIAGE) != 0u;
+        return h;
+    }
+#endif
     h.iters = 0xFFFFFFFFu;
     return h;
 }
@@ -939,7 +989,7 @@ float traceOccFrom(ivec3 baseVoxel, uint rootIdx, float S, vec3 ro, vec3 rd,
     bool oct = false;
     uint nodeIdx = rootIdx;
     Node node = readNode(nodeIdx);
-#ifndef LIGHTING_TRACE
+#if !defined(LIGHTING_TRACE) || !defined(SVO_GROUP_STACK)
     uint stk[MAX_LEVELS];
 #endif
 
@@ -993,27 +1043,36 @@ float traceOccFrom(ivec3 baseVoxel, uint rootIdx, float S, vec3 ro, vec3 rd,
             }
             // blocked - unless what is in the way lets light through
             bool clear;
+#ifdef LIGHTING_TRACE
+            // Whole children and octants use their aggregate class.
+            // Within a leaf we need the material only for an interface.
+            // Removing wind-blown cells also marks a leaf as mixed, so
+            // use its stored mask when counting the material rank.
+            if (!atom && !oct) {
+                clear = (readNode(node.base + popBelow(node.mask, bit)).meta & META_CLEAR) != 0u;
+            } else if (!oct && (node.meta & (META_LEAF | META_INTERFACE)) == (META_LEAF | META_INTERFACE)) {
+                uint rank = popBelow(pastSlight && (node.meta & META_SWAY) != 0u
+                                               ? readNode(nodeIdx).mask : node.mask, bit);
+                uint m = leafMaterial(node.base, node.meta, rank);
+                clear = (materials[m].flags & MAT_TRANSPARENT) != 0u;
+            } else {
+                clear = (node.meta & META_CLEAR) != 0u;
+            }
+#else
             if ((node.meta & META_HOMOG) != 0u) {
                 clear = (materials[node.base].flags & MAT_TRANSPARENT) != 0u;
             } else if (oct) {
                 clear = (node.meta & META_CLEAR) != 0u;
-#ifdef LIGHTING_TRACE
-            } else if (local || (node.meta & META_LEAF) != 0u) {
-#else
             } else if ((node.meta & META_LEAF) != 0u) {
-#endif
                 // (the materials are counted by the mask as it is stored)
-#ifdef LIGHTING_TRACE
-                uint rank = popBelow(pastSlight && (node.meta & META_SWAYED) != 0u
-#else
                 uint rank = popBelow((node.meta & META_SWAYED) != 0u
-#endif
                                                ? readNode(nodeIdx).mask : node.mask, bit);
                 uint m = leafMaterial(node.base, node.meta, rank);
                 clear = (materials[m].flags & MAT_TRANSPARENT) != 0u;
             } else {
                 clear = (readNode(node.base + popBelow(node.mask, bit)).meta & META_CLEAR) != 0u;
             }
+#endif
             if (!clear) return 0.0;
 #ifdef LIGHTING_TRACE
         }

@@ -59,7 +59,7 @@ struct Pipelines {
     detail: CrowdPipelines,
     distant: LightingPipelines,
     ground: vk::Pipeline,
-    light: vk::Pipeline,
+    light: LightingPipelines,
     sample: Option<vk::Pipeline>,
     depth: Option<vk::Pipeline>,
     contact: Option<(vk::Pipeline, CrowdPipelines, vk::Pipeline)>,
@@ -142,19 +142,19 @@ impl Pipelines {
                 return Err(error);
             }
         };
-        let light =
-            match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_LIGHT, None)
-            {
-                Ok(p) => p,
-                Err(error) => {
-                    detail.destroy(&gpu.device);
-                    distant.destroy(&gpu.device);
-                    unsafe {
-                        gpu.device.destroy_pipeline(ground, None);
-                    }
-                    return Err(error);
+        let light = match LightingPipelines::new(&gpu.device, |spec, _| {
+            BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_LIGHT, Some(spec))
+        }) {
+            Ok(p) => p,
+            Err(error) => {
+                detail.destroy(&gpu.device);
+                distant.destroy(&gpu.device);
+                unsafe {
+                    gpu.device.destroy_pipeline(ground, None);
                 }
-            };
+                return Err(error);
+            }
+        };
         let mut out = Self {
             detail,
             distant,
@@ -242,9 +242,9 @@ impl Pipelines {
     fn destroy(self, d: &ash::Device) {
         self.detail.destroy(d);
         self.distant.destroy(d);
+        self.light.destroy(d);
         unsafe {
             d.destroy_pipeline(self.ground, None);
-            d.destroy_pipeline(self.light, None);
             if let Some(sample) = self.sample {
                 d.destroy_pipeline(sample, None);
             }
@@ -1223,46 +1223,51 @@ impl BodyRenderer {
                 d.cmd_dispatch(cb, area.width.div_ceil(16), area.height.div_ceil(16), 1);
                 d.cmd_pipeline_barrier2(cb, &sync);
             }
-            for m in &draw.models {
-                let range = m.ranges[parity];
-                let samples = if m.painted {
-                    range.detail + range.distant
-                } else {
-                    range.detail
-                };
-                if samples == 0 {
-                    continue;
-                }
-                if !any {
-                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, draw.pipelines.light);
-                    any = true;
-                }
-                d.cmd_bind_descriptor_sets(
-                    cb,
-                    vk::PipelineBindPoint::COMPUTE,
-                    self.layout,
-                    0,
-                    &[frame_set, m.set],
-                    &[],
-                );
-                let mut start = 0;
-                while start < samples {
-                    // Four distant figures share one group. Each uses
-                    // eight lanes for its sky and filtered sun samples.
-                    let distant = start >= range.detail;
-                    let per_group = if distant { 4 } else { 1 };
-                    let limit = if distant { samples } else { range.detail };
-                    let count = (limit - start).min(65535 * per_group);
-                    let mut params = m.params(range.first + start);
-                    // The atlas radius still sets the relief range. Meshes
-                    // need the larger bound for refinement and live poses.
-                    if !distant {
-                        params[1] = m.cull_radius.to_bits();
+            // Dispatch each class together. One group covers one mesh
+            // or four distant units with eight sky and sun samples each.
+            for distant in [false, true] {
+                let per_group = if distant { 4 } else { 1 };
+                let mut bound = false;
+                for m in &draw.models {
+                    let range = m.ranges[parity];
+                    let (mut first, mut left) = if distant {
+                        if !m.painted {
+                            continue;
+                        }
+                        (range.first + range.detail, range.distant)
+                    } else {
+                        (range.first, range.detail)
+                    };
+                    if left == 0 {
+                        continue;
                     }
-                    params[6] = if distant { count } else { 0 };
-                    d.cmd_push_constants(cb, self.layout, STAGES, 16, bytemuck::bytes_of(&params));
-                    d.cmd_dispatch(cb, count.div_ceil(per_group), 1, 1);
-                    start += count;
+                    if !bound {
+                        let pipeline = draw.pipelines.light.get(distant);
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
+                        bound = true;
+                        any = true;
+                    }
+                    d.cmd_bind_descriptor_sets(
+                        cb,
+                        vk::PipelineBindPoint::COMPUTE,
+                        self.layout,
+                        0,
+                        &[frame_set, m.set],
+                        &[],
+                    );
+                    while left > 0 {
+                        let count = left.min(65535 * per_group);
+                        let mut params = m.params(first);
+                        if !distant {
+                            // Include refinement and live pose margins.
+                            params[1] = m.cull_radius.to_bits();
+                        }
+                        params[6] = if distant { count } else { 0 };
+                        d.cmd_push_constants(cb, self.layout, STAGES, 16, bytemuck::bytes_of(&params));
+                        d.cmd_dispatch(cb, count.div_ceil(per_group), 1, 1);
+                        first += count;
+                        left -= count;
+                    }
                 }
             }
             // Each dispatch writes separate words. Neither it nor the

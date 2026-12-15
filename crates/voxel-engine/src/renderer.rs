@@ -33,6 +33,63 @@ use ash::vk;
 use glam::DVec3;
 use gpu_allocator::MemoryLocation;
 
+// Cache entries spread their timestamp changes across eight frames. A
+// single extra tick when the last lamp leaves puts all eight phases on
+// the far side of that change. An old local term can then be retired on
+// its next visit, even when new lamps arrive in the same frame.
+#[derive(Default)]
+struct LampClock {
+    skipped: u64,
+    dark: Option<u64>,
+}
+
+impl LampClock {
+    fn retire(&mut self, frame: u64) {
+        // Several edits can land between the same two draws. The cold
+        // slot scan in holes.comp relies on a step of at most nine.
+        if self.dark == Some(frame) { return; }
+        self.skipped += 8;
+        self.dark = Some(frame);
+    }
+
+    fn time(&self, frame: u64) -> f32 {
+        ((frame + self.skipped) & 0x7ffff) as f32
+    }
+
+    fn age(&self, frame: u64) -> u32 {
+        self.dark.map_or(0, |last| (frame - last + 1).min(65535) as u32)
+    }
+}
+
+#[test]
+fn last_lamp_separates_old_local_light_in_every_cache_phase() {
+    let mut clock = LampClock::default();
+    assert_eq!(clock.age(0), 0);
+    // lcStamp and lcBeforeDark in lightcache.glsl, including rollover.
+    let stamp = |f: u32, slot: u32| ((f + slot) >> 3) & 65535;
+    for dark in 524268..524292 {
+        let before = clock.time(dark - 1) as u32;
+        clock.retire(dark);
+        clock.retire(dark);
+        assert_eq!((clock.time(dark) as u32).wrapping_sub(before) & 0x7ffff, 9);
+        for visits in [0, 1, 7, 8, 9, 53, 128, 1023, 65534] {
+            let now = clock.time(dark + visits) as u32;
+            let elapsed = clock.age(dark + visits) - 1;
+            for slot in 0..8 {
+                let phase = (now + slot) & 7;
+                let old = |sample| {
+                    let age = stamp(now, slot).wrapping_sub(stamp(sample, slot)) & 65535;
+                    age > ((elapsed + 7 - phase) >> 3)
+                };
+                assert!(old(before));
+                assert!(!old(clock.time(dark) as u32));
+                assert!(!old(now));
+            }
+        }
+        assert_eq!(clock.age(dark + 65535), 65535);
+    }
+}
+
 /// Lighting-cache capacity in texels (must match LC_SLOTS_LOG2 in
 /// lightcache.glsl).
 const LC_SLOTS: u64 = 1 << 24;
@@ -349,15 +406,19 @@ pub struct TraceRenderer {
     lc_buf: Buffer,
     local_buffer: Buffer,
     emission_cache: Option<Buffer>,
+    initialize_emission: bool,
     local_tree: crate::local_light::LightTree,
     light_bins: crate::local_light::Bins,
     binned: [bool; 2],
     lamp_motion: crate::local_light::Motion,
+    lamp_clock: LampClock,
     blockers: crate::local_light::Blockers,
     local_generation: u32,
     /// Last frame that changed only the direction of the sun by a
     /// fraction of the apparent disc. Converged sky samples stay useful.
-    sun_changed: Option<u64>,
+    /// The flag marks a change fast enough to move one apparent radius
+    /// in a full refresh cycle. These shadows need every available visit.
+    sun_changed: Option<(u64, bool)>,
     bounce_drift: BounceDrift,
     /// Temporal resolve must also respond to changes under a still camera.
     environment_changed: Option<u64>,
@@ -881,11 +942,13 @@ impl TraceRenderer {
                 lc_buf,
                 local_buffer,
                 emission_cache: None,
+                initialize_emission: false,
                 local_tree: Default::default(),
                 light_bins: Default::default(),
                 binned: [false; 2],
                 local_generation: 0,
                 lamp_motion: Default::default(),
+                lamp_clock: Default::default(),
                 blockers: Default::default(),
                 sun_changed: None,
                 bounce_drift: BounceDrift::default(),
@@ -1056,7 +1119,7 @@ impl TraceRenderer {
         let buffer = gpu.create_buffer(
             "terrain emissive irradiance",
             EMISSION_CACHE_BYTES,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         )?;
         let info = [vk::DescriptorBufferInfo::default()
@@ -1071,6 +1134,7 @@ impl TraceRenderer {
             unsafe { gpu.device.update_descriptor_sets(&[write], &[]); }
         }
         self.emission_cache = Some(buffer);
+        self.initialize_emission = self.initialized;
         Ok(())
     }
 
@@ -1088,9 +1152,6 @@ impl TraceRenderer {
         let bytes = rows as u64 * size_of::<crate::local_light::GpuLightNode>() as u64;
         let max_range = u64::from(gpu.props.limits.max_storage_buffer_range);
         anyhow::ensure!(bytes <= max_range, "local lights exceed the device's storage buffer range");
-        if self.indirect_materials != 0 && node_count > 0 {
-            self.ensure_emission_cache(gpu)?;
-        }
         if bytes > self.local_buffer.size / 2 {
             let align = gpu.props.limits.min_storage_buffer_offset_alignment.max(1);
             let slot = bytes.next_power_of_two().min(max_range).div_ceil(align) * align;
@@ -1106,13 +1167,21 @@ impl TraceRenderer {
             gpu.destroy_buffer(std::mem::replace(&mut self.local_buffer, buffer));
             self.local_uploaded = [None; 2];
         }
-        // The first or last lamp changes the cache layout. Otherwise
-        // the same surface keys, sky and emissive samples stay useful.
-        let changed = if self.local_tree.len() == 0 || node_count == 0 {
+        // Keep the separate indirect channel through gaps in the lamp
+        // list. A new group can reuse the sun, sky and bounce samples.
+        if node_count != 0 && self.indirect_materials != 0 {
+            self.ensure_emission_cache(gpu)?;
+        }
+        let changed = if !self.initialized && (self.local_tree.len() == 0 || node_count == 0) {
+            // No surfaces to migrate. Preserve the original hash seed for
+            // scenes that start with their lamps already in place.
             self.local_generation = self.local_generation.wrapping_add(1).max(1);
             self.lamp_motion = Default::default();
             true
         } else {
+            if node_count == 0 {
+                self.lamp_clock.retire(self.frame_index);
+            }
             self.lamp_motion.record(self.frame_index, &self.local_tree, &update)
         };
         let writes = self.local_tree.apply(update);
@@ -1135,17 +1204,20 @@ impl TraceRenderer {
                 self.environment_changed = Some(self.frame_index);
             }
             let sun_moves = self.env.sun_dir != env.sun_dir;
+            let sun_step2 = self.env.sun_dir.distance_squared(env.sun_dir);
             if self.env.sun_radius != env.sun_radius
                 || (self.indirect_materials & 2 != 0
                     && (self.env.backdrop != env.backdrop || self.env.sun_intensity != env.sun_intensity))
-                || self.env.sun_dir.distance_squared(env.sun_dir) > (0.5 * env.sun_radius).powi(2)
+                || sun_step2 > (0.5 * env.sun_radius).powi(2)
             {
                 self.local_generation = self.local_generation.wrapping_add(1).max(1);
                 self.sun_changed = None;
                 self.bounce_drift = BounceDrift::default();
             } else {
                 if sun_moves {
-                    self.sun_changed = Some(self.frame_index);
+                    // Match lcRefreshDue's 13-frame schedule. The chord
+                    // approximates the angle for these small changes.
+                    self.sun_changed = Some((self.frame_index, sun_step2 * 169. > env.sun_radius.powi(2)));
                 }
                 if self.indirect_materials & 2 != 0 {
                     self.bounce_drift.record(self.frame_index, self.env, env, sun_moves);
@@ -1732,7 +1804,7 @@ impl TraceRenderer {
                 swash[1] as f32,
                 // One-based age in light-cache ticks. Zero until the first
                 // small change. Age beyond the eviction window is equivalent.
-                self.sun_changed.map_or(0., |at| (1 + (self.frame_index - at) / 8).min(97) as f32),
+                self.sun_changed.map_or(0., |(at, _)| (1 + (self.frame_index - at) / 8).min(97) as f32),
             ],
             atmo: [
                 sky.air_density,
@@ -1744,7 +1816,7 @@ impl TraceRenderer {
             amb_side: sky.amb_side.extend(f32::from_bits(self.env.backdrop.map_or(0, |b| b.seed))).to_array(),
             amb_down: sky.amb_down.extend(sky.secondary(&self.env)).to_array(),
             light: [
-                (self.frame_index & 0x7FFFF) as f32,
+                self.lamp_clock.time(self.frame_index),
                 REQ_CAPACITY as f32,
                 self.light_samples as f32,
                 if ts { 1.0 } else { 0.0 },
@@ -1945,7 +2017,10 @@ impl TraceRenderer {
         fp.local_lights[3] = u32::from(
             self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))
         ) | (u32::from(self.has_point_lights() && self.binned[parity]) << 1)
-            | (self.bounce_drift.age(self.frame_index) << 8);
+            | (u32::from(self.indirect_materials != 0 && self.emission_cache.is_some()) << 2)
+            | (u32::from(matches!(self.sun_changed, Some((at, true)) if self.frame_index - at < 8)) << 3)
+            | (self.bounce_drift.age(self.frame_index) << 8)
+            | (self.lamp_clock.age(self.frame_index) << 16);
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo
@@ -2027,6 +2102,14 @@ impl TraceRenderer {
                 d.cmd_fill_buffer(cb, self.seen_buf.raw, 0, vk::WHOLE_SIZE, 0);
                 d.cmd_fill_buffer(cb, self.hole_args.raw, 0, vk::WHOLE_SIZE, 0);
                 self.initialized = true;
+            }
+            if self.initialize_emission {
+                // The first lamp arrived after some surfaces already had
+                // indirect light. For these, LC_LOCAL remains its source
+                // until light.comp samples a lamp (LC_INDIRECT_IN_LOCAL).
+                let buffer = self.emission_cache.as_ref().unwrap();
+                d.cmd_fill_buffer(cb, buffer.raw, 0, vk::WHOLE_SIZE, 0x0800_0000);
+                self.initialize_emission = false;
             }
             // this frame's hole queue starts empty
             d.cmd_fill_buffer(cb, self.holes[parity].raw, 0, 16, 0);

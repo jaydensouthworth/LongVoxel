@@ -250,6 +250,14 @@ fn overview_changes_every_company_and_restores_the_ground() -> Result<()> {
     let terrain = world(&scene, &mut gpu, &mut r)?;
     r.set_crowd(&mut gpu, units.models(), units.len())?;
     let mut frame = Frame::default();
+    // Let the ground finish its first stationary footprint (eight
+    // samples in each of four phases). Otherwise frame 8 vs frame 32
+    // measures the same change on a completely empty field. Only warm
+    // before the reference, never between removing the crowd and
+    // checking for its imprint.
+    for _ in 0..32 {
+        r.render(&gpu, &setup(camera))?;
+    }
     let background = draw(&mut r, &gpu, camera, None, "empty")?;
     units.frame(camera, [2560, 1440], 1., &mut frame)?;
     assert_eq!(frame.counts().distant, 32768);

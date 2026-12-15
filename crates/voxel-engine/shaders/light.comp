@@ -146,7 +146,12 @@ void main() {
         if (lampMoved && float(cnt) >= want && !(relighting && scatter)) {
             // Lamp radiance is deterministic. Replace it in one visit
             // and retain the separately accumulated indirect term.
-            if (pc.localLights.z != 0u) incoming += localUnpack(lcEmission[r.slot]);
+            if (lcSplit()) {
+                uint stored = lcEmission[r.slot];
+                uint indirect = lcStoredIndirect(r.slot, stored);
+                if (stored == LC_INDIRECT_IN_LOCAL) lcEmission[r.slot] = indirect;
+                incoming += localUnpack(indirect);
+            }
             LC_LOCAL(r.slot) = localPack(incoming);
             if (!relighting) {
                 LC_Y(r.slot) = v.y;
@@ -314,9 +319,9 @@ void main() {
     }
     if (usesLocalIrradiance()) {
         if (pc.localLights.z != 0u) {
-            if (pc.localLights.x != 0u) {
+            if (lcSplit()) {
                 float localW = max(w, follow);
-                vec3 learned = mix(localUnpack(lcEmission[r.slot]), indirect, localW);
+                vec3 learned = mix(localUnpack(lcStoredIndirect(r.slot, lcEmission[r.slot])), indirect, localW);
                 lcEmission[r.slot] = localPack(learned);
                 if (lampMoved) incoming += learned;
                 else incoming = mix(localUnpack(LC_LOCAL(r.slot)), incoming + indirect, localW);

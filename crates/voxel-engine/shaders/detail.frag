@@ -57,7 +57,85 @@ vec3 resample(vec2 p) {
     return clamp(result,lo,hi);
 }
 
+// At native size the four by four footprints of adjacent pixels differ
+// by one column or row. Each lane loads nine samples and gets seven
+// from its two neighbours. No filtered value or derivative is passed
+// through another derivative. For display colours in [0,1], any two
+// half-floats and their difference are exact multiples of 2^-24 that
+// fit in a float, so adding the signed difference recovers the tap.
+vec3 rawAt(ivec2 p) { return imageLoad(resolved,p).rgb; }
+
+struct Row {
+    vec3 edge;
+    vec3 own;
+    vec3 middle;
+};
+
+vec3 combine(Row row, vec3 other, vec4 w, bool first) {
+    vec3 a = first ? row.edge : other;
+    vec3 b = first ? row.own : row.middle;
+    vec3 c = first ? row.middle : row.own;
+    vec3 d = first ? other : row.edge;
+    // Accumulate in the same order as the general filter.
+    return fma(d,vec3(w.w),fma(c,vec3(w.z),fma(b,vec3(w.y),a*w.x)));
+}
+
+vec3 across(Row row, vec4 w, bool first) {
+    vec3 other = row.own + (first ? 1. : -1.)*dFdxFine(row.own);
+    return combine(row,other,w,first);
+}
+
+// Ordered by the first lane, each row goes from its outside edge
+// through its own sample and the shared middle to the other lane's
+// sample. The second lane sees the same pattern in reverse.
+vec3 nativeAt(vec2 pixel, out bool aligned) {
+    vec2 at = pixel - .5 - unpackSnorm2x16(pc.colorShift.x);
+    ivec2 base = ivec2(floor(at));
+    vec2 f = fract(at);
+    vec4 wx = kernel(f.x,1.), wy = kernel(f.y,1.);
+    ivec2 lane = ivec2(floor(gl_FragCoord.xy)) & 1;
+    bvec2 first = equal(lane,ivec2(0));
+    ivec2 edge = clamp(base + 3*lane - 1,ivec2(0),source-1);
+    ivec2 own = clamp(base + lane,ivec2(0),source-1);
+    ivec2 middle = clamp(base + 1 - lane,ivec2(0),source-1);
+    ivec2 far = clamp(base + 2 - 3*lane,ivec2(0),source-1);
+
+    // The horizontal neighbours need both of these centre-column
+    // values. Each fetches one and gets the other in a single swap.
+    vec3 middleTap = rawAt(ivec2(middle.x, first.x ? edge.y : middle.y));
+    vec3 otherTap = middleTap + (first.x ? 1. : -1.)*dFdxFine(middleTap);
+    Row outer = Row(rawAt(edge),rawAt(ivec2(own.x,edge.y)),first.x ? middleTap : otherTap);
+    Row centre = Row(rawAt(ivec2(edge.x,middle.y)),rawAt(ivec2(own.x,middle.y)),first.x ? otherTap : middleTap);
+    Row here = Row(rawAt(ivec2(edge.x,own.y)),rawAt(own),rawAt(ivec2(middle.x,own.y)));
+    vec3 diagonal = rawAt(far);
+
+    float side = first.y ? 1. : -1.;
+    Row peer = Row(here.edge + side*dFdyFine(here.edge),
+                   here.own + side*dFdyFine(here.own),
+                   here.middle + side*dFdyFine(here.middle));
+    Row values = Row(across(outer,wx,first.x),across(here,wx,first.x),across(centre,wx,first.x));
+    vec3 result = combine(values,combine(peer,diagonal,wx,first.x),wy,first.y);
+
+    // At very small shifts, rounding near a power of two can move
+    // just one footprint to the next source pixel. Also check quad
+    // parity. Use the general path when an exchange was not valid.
+    vec2 alignedBase = vec2(base-lane);
+    vec2 delta = vec2(dFdxFine(alignedBase.x),dFdyFine(alignedBase.y));
+    aligned = all(equal(delta,vec2(0.)));
+    vec3 lo = min(min(here.own,here.middle),min(centre.own,centre.middle));
+    vec3 hi = max(max(here.own,here.middle),max(centre.own,centre.middle));
+    return clamp(result,min(lo,vec3(1.)),max(hi,vec3(0.)));
+}
+
 void main() {
+    if (source == destination && pc.colorShift.x != 0u) {
+        bool aligned;
+        vec3 color = nativeAt(gl_FragCoord.xy - vec2(origin), aligned);
+        if (aligned) {
+            outColor = vec4(color,1.);
+            return;
+        }
+    }
     if (source != destination || pc.colorShift.x != 0u) {
         outColor = vec4(resample(gl_FragCoord.xy - vec2(origin)),1.);
         return;

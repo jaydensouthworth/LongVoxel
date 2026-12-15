@@ -55,7 +55,7 @@ layout(std140, binding = 12) uniform Frame {
     uvec4 rippleK;    // ... and x, y, z = what to add to the still hashes
     uvec4 chopK;      // ... and to the moving hashes
     vec4 phase;       // x = blade tremble (turns), y,z = swash at the corner (radians), w = ticks since gradual sun change plus one, or zero
-    uvec4 localLights; // BVH node count, cache generation, indirect terms, flags (body bit 0, bins bit 1, bounce age >> 8)
+    uvec4 localLights; // BVH node count, cache generation, indirect terms, flags (body bit 0, bins bit 1, split bit 2, fast sun bit 3, bounce age bits 8..15, last lamp age bits 16..31)
     uvec4 holeRect;    // xy = G-buffer origin, z = stride, w = first recovery ray
     vec4 lampMotion[2]; // low/high swept bounds in metres, w = time since change + 1 / retained ticks
     uvec4 lampSectors[8]; // 32x32 sectors, 8m each

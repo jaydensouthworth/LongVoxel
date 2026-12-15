@@ -15,9 +15,16 @@
 // more. So the walk every ray takes knows nothing of sway.)
 
 Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
-             float tLimit, float tGap0, float tGap1) {
+             float tLimit, float tGap0, float tGap1
+#ifdef LOCAL_MATERIAL
+             , ivec3 coarse, int level, uint home, Node present
+#endif
+) {
     Hit h;
     h.valid = false;
+#ifdef LOCAL_MATERIAL
+    h.homeLevel = -1;
+#endif
     h.iters = 0u;
     h.t = 0.0;
     h.color = vec3(0.0);
@@ -86,7 +93,6 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
     int e = rootExp;       // bits [e, e+1] of ip index the cell in `node`
     bool oct = false;      // ... which is being walked as 2x2x2 octants
     uint nodeIdx = rootIdx;
-    Node node = readNode(nodeIdx);
 #ifdef SVO_GROUP_STACK
 #define ANCESTOR(level) groupStack[level][gl_LocalInvocationIndex]
 #else
@@ -94,18 +100,44 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
 #define ANCESTOR(level) stk[level]
 #endif
 
+#ifdef LOCAL_MATERIAL
+    // A second, exact walk inside an aggregate can reuse the ancestors
+    // of its first walk. Its starting voxel can fall across a face.
+    // Use only the deepest node containing both that voxel and the hit.
+    if (level >= 0) {
+        ivec3 start = ip ^ mix(ivec3(0), top, flip);
+        ivec3 delta = start ^ (coarse - rootLow);
+        int crossed = findMSB(uint(delta.x | delta.y | delta.z)) & ~1;
+        e = max(level, crossed);
+        nodeIdx = e == level ? home : ANCESTOR(e >> 1);
+    }
+    uint initial = uint((rootExp - e) >> 1);
+    Node node = e == level ? present : readNode(nodeIdx);
+#else
+    uint initial = 0u;
+    Node node = readNode(nodeIdx);
+#endif
+
 #ifdef SVO_WALK_CLEAR
     // (this walk is given so many turns and no more, and says how far it
     // got: its ray is taken up again from there another frame - svo.glsl)
     for (uint iter = 0u; iter < CLEAR_TURNS; iter++) {
+#elif defined(PRIMARY_TRACE) && !defined(SVO_WALK_SWAY)
+    // A grazing ray can cross more than 2048 cells over distant
+    // terrain. Give the far walk room to finish even without a skip.
+    // A line across a 16384 cube can cross at most 3 * 16384 grid
+    // planes at unit pitch, half that at twice the pitch, and so on.
+    uint turns = rootIdx != 0u && S == 16384. ? 131072u : 2048u;
+    for (uint iter = initial; iter < turns; iter++) {
 #else
     for (uint iter = 0u; iter < 2048u; iter++) {
 #endif
         h.iters = iter + 1u;
 #ifndef PRIMARY_STEP_LIMITS
         if (t > tLimit) return h; // caller continues in a coarser tree
-        if (t > tGap0) {
-            // the known-empty stretch: start again beyond it
+        if (t > tGap0 && (rootIdx == 0u || t < tGap1)) {
+            // Start again beyond the known-empty stretch. A step
+            // already past a far gap keeps its exact cell at a tie.
             t = max(t, tGap1);
             tGap0 = 1e30;
             if (t1 <= t || t > tLimit) return h;
@@ -262,7 +294,7 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         // Mirrored rays only leave through low faces. OR the sign bits
         // for the same exit decision as the distance bound.
         if ((ip.x | ip.y | ip.z) < 0 || t > tLimit) return h;
-        if (t > tGap0) {
+        if (t > tGap0 && (rootIdx == 0u || t < tGap1)) {
             // Restart from the root beyond the empty interval. The stack
             // for the old position cannot tell us which ancestors to pop.
             t = max(t, tGap1);
@@ -327,6 +359,9 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         h.foliage = (fl & MAT_FOLIAGE) != 0u;
         h.clear = (fl & MAT_TRANSPARENT) != 0u;
     } else if (oct) {
+#ifdef LOCAL_MATERIAL
+        h.homeLevel = e;
+#endif
         // an octant of mixed content: the node's own average
         h.color = metaColor(node.meta);
         h.foliage = ((node.meta >> 24) & 1u) != 0u;
@@ -374,6 +409,12 @@ Hit SVO_WALK(uint rootIdx, float S, vec3 ro, vec3 rd, float lodK, float tStart,
         h.clear = (cm & META_CLEAR) != 0u;
         if (h.clear) h.matId = mediumOf(child);
         h.normalIdx = childIdx;
+#ifdef LOCAL_MATERIAL
+        // Accepting a whole child did not descend into it, so this
+        // parent was the one ancestor absent from the stack.
+        ANCESTOR(e >> 1) = nodeIdx;
+        h.homeLevel = e - 2;
+#endif
     }
     return h;
 }

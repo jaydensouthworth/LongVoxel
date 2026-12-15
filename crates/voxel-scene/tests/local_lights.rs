@@ -585,6 +585,19 @@ fn carried_lamp_replaces_radiance_in_view_and_on_return() -> Result<()> {
     far.position[2] += 4.;
     sample(far, 6, false, &behind)?;
     let returned = sample(far, 16, true, &setup)?;
+    let warm_again = sample(warm, 64, true, &setup)?;
+
+    // The visible lamps can all leave and a new set arrive while this
+    // surface stays outside the view. Do that without a frame between
+    // the empty list and its replacement. One frame after a camera cut
+    // the receiver must already have lost the original lamp's colour.
+    view.inner.discard_camera_history();
+    view.render(&mut gpu, &behind)?;
+    view.inner.set_local_lights(&mut gpu, &[])?;
+    view.inner.set_local_lights(&mut gpu, &[far])?;
+    view.inner.discard_camera_history();
+    view.render(&mut gpu, &setup)?;
+    let replaced = patch(&view.read_pixels(&gpu)?, WIDTH / 2, HEIGHT / 2);
     let mut relit = [0.; 3];
     for i in 0..90 {
         env.sun_dir = glam::Vec3::new(1., 1., i as f32 * 0.001).normalize();
@@ -604,6 +617,8 @@ fn carried_lamp_replaces_radiance_in_view_and_on_return() -> Result<()> {
     assert!(awake[0] > awake[2] + 35.);
     assert!(blue[2] > blue[0] + 35.);
     assert!(away.iter().chain(&returned).all(|value| *value < 12.));
+    assert!(warm_again[0] > warm_again[2] + 35.);
+    assert!(replaced.iter().all(|value| *value < 12.), "retired lamp {replaced:?}");
     assert!((awake[0] - back[0]).abs() < 10.);
     assert!((awake[0] - relit[0]).abs() < 20.);
     Ok(())

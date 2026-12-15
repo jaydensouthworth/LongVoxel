@@ -123,8 +123,9 @@ pub struct FrameParams {
     /// particle.vert). w = ticks since a gradual sun change, plus one.
     pub phase: [f32; 4],
     /// Local-light BVH node count, cache generation, indirect lighting flags,
-    /// query flags (bits 0,1 for body shadows and spatial lists) and age of
-    /// a diffuse-only change in cache ticks plus one (bits 8..14).
+    /// query flags (0 body shadows, 1 spatial lists, 2 separate indirect
+    /// storage), age of a diffuse-only change in ticks plus one (bits 8..15)
+    /// and frames since the last lamp left plus one (bits 16..31).
     pub local_lights: [u32; 4],
     /// Geometry buffer origin and stride (xyz), first recovery ray (w).
     pub hole_rect: [u32; 4],

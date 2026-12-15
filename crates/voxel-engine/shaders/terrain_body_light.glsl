@@ -28,7 +28,7 @@ vec3 terrainBodyLighting(vec3 eyeRay, float t, vec3 normal, bool foliage, uint g
     // Resolve discards history on this sample and gives its replacement full
     // weight when the caster leaves; a stationary terrain cache stays valid.
     posedBodySample = true;
-    vec3 indirect = pc.localLights.z != 0u ? localUnpack(lcEmission[slot]) : vec3(0.);
+    vec3 indirect = pc.localLights.z != 0u ? localUnpack(lcStoredIndirect(slot, lcEmission[slot])) : vec3(0.);
     // Even a lone coloured lamp cannot remove light from a channel it never lit.
     if (pc.localLights.x == 1u)
         return mix(cached, indirect, greaterThan(lamps[0].b.rgb, vec3(0)));

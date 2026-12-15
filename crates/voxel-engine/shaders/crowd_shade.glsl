@@ -1,7 +1,11 @@
 #include "frame.glsl"
 #include "scene_depth.glsl"
 #include "atmo.glsl"
+// Use the same point-light walk as light.comp. Fragment invocations
+// keep their own stack and visit lamps in list order.
+#define LIGHTING_TRACE
 #include "svo.glsl"
+#undef LIGHTING_TRACE
 #include "body_depth.glsl"
 #include "crowd.glsl"
 #include "local_sample.glsl"
@@ -96,7 +100,9 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     float direct = max(0., dot(normal,pc.sun.xyz)+wrap)/(1.+wrap);
     float sunMask = visibility;
 #ifdef NEAR_RECEIVE
-    if (visibility>0. && distanceM<nearReach) {
+    // A zero wrapped cosine also rules out a direct highlight.
+    // Only the direct terms use the contact map.
+    if (direct>0. && visibility>0. && distanceM<nearReach) {
         float contact = nearOcclusion(relative,plane,1.);
         sunMask *= mix(contact,1.,wrap*0.20);
     }

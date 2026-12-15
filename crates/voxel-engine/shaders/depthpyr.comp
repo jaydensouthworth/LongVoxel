@@ -27,10 +27,84 @@ layout(push_constant) uniform PassParams {
     int level;
 } pp;
 
+layout(std430, binding = 1) readonly buffer SkyNodes { uvec4 skyNodes[]; };
+
+uint skyChild(uvec4 node, uint bit) {
+    uint word = bit < 32u ? node.x : node.y;
+    uint below = (1u << (bit & 31u)) - 1u;
+    return node.z + bitCount(word & below) + (bit < 32u ? 0u : bitCount(node.x));
+}
+
+int highestRow(uvec2 mask) {
+    uint rows = mask.x | mask.y;
+    return findMSB((rows | (rows >> 16u)) & 65535u) >> 2;
+}
+
+// Upper edge of any occupied cell over a 64-by-64 column of the
+// 16384-wide far tree. At each branch follow only the highest occupied
+// row. If its finer column is empty, its bottom bounds all lower rows.
+uint columnTop(uvec2 xz) {
+    uint index = floatBitsToUint(pc.misc3.x);
+    uint y = 0u;
+    for (int e = 12; e >= 6; e -= 2) {
+        uvec4 node = skyNodes[index];
+        uvec2 col = (xz >> e) & 3u;
+        uint xzBit = col.x | (col.y << 4u);
+        uint rows = ((xzBit < 32u ? node.x : node.y) >> (xzBit & 31u)) & 0x1111u;
+        if (rows == 0u) return y;
+        uint row = uint(findMSB(rows)) >> 2u;
+        y += row << e;
+        if ((node.w & 0xC0000000u) != 0u) return y + (1u << e);
+        index = skyChild(node, xzBit | (row << 2u));
+    }
+    uvec4 node = skyNodes[index];
+    int row = highestRow(node.xy);
+    if (row < 0) return y + 16u;
+    y += uint(row) * 16u;
+    if ((node.w & 0xC0000000u) != 0u) return y + 16u;
+    // The highest row has at most sixteen children. Inspect only their
+    // masks to bound their height to four voxels. Empty placeholders
+    // get four voxels too, since an LOD can take them whole.
+    uvec2 words = (node.xy >> (row * 4)) & 0x000F000Fu;
+    uint cells = words.x | (words.y << 4u);
+    int high = 0;
+    while (cells != 0u && high != 3) {
+        uint b = uint(findLSB(cells));
+        cells &= cells - 1u;
+        uint bit = (b & 19u) | ((b & 4u) << 3u) | (uint(row) << 2u);
+        high = max(high, highestRow(skyNodes[skyChild(node, bit)].xy));
+    }
+    return y + uint(high + 1) * 4u;
+}
+
+
+// The previous depth only says whether building a horizon is worth
+// trying. Test widely spaced points on the projected horizon. The
+// current tree still certifies every skipped interval.
+shared uint wantHorizon;
+
+bool distantHorizon(uint lane) {
+    if (abs(pc.prevUp.y) < .08 || pc.prevUp.w < .01) return true;
+    float x = (float(lane) + .5) / 32.;
+    float u = (2. * x - 1.) * pc.prevUp.w * pc.params.y;
+    float v = (.005 - pc.prevForward.y - u * pc.prevRight.y) / pc.prevUp.y;
+    float y = .5 - .5 * v / pc.prevUp.w;
+    if (y < -.02 || y > 1.02) return false;
+    ivec2 q = clamp(ivec2(vec2(x, y) * pc.params.zw), ivec2(0), ivec2(pc.params.zw) - 1);
+    float lod = 2. * pc.params.x / pc.params.w * (pc.misc.z > 0. ? pc.misc.z : 1.);
+    float range = min(pc.misc.y, pc.misc3.z / max(lod, 1e-7));
+    return nearDepth(imageLoad(tNearPrev, q).r) > .25 * range;
+}
+
 shared float part[64];
 
 void main() {
     if (pp.mode == 3) {
+        uint blockID = gl_WorkGroupID.x + gl_NumWorkGroups.x * gl_WorkGroupID.y;
+        uint column = blockID * 64u + gl_LocalInvocationIndex;
+        bool mapLane = column < 65536u && hasHorizon();
+        bool vote = false;
+        if (mapLane && gl_LocalInvocationIndex < 32u) vote = distantHorizon(gl_LocalInvocationIndex);
         ivec2 res = ivec2(pc.params.zw);
         ivec2 block = ivec2(gl_WorkGroupID.xy);
         float m = 1e30;
@@ -44,7 +118,9 @@ void main() {
         // invocation reaches both barriers, including a partial edge tile.
         uint lane = gl_LocalInvocationIndex;
         part[lane] = m;
+        if (lane == 0u) wantHorizon = 0u;
         barrier();
+        if (vote) atomicOr(wantHorizon, 1u);
         if (lane < 8u) {
             for (uint i = 8u; i < 64u; i += 8u) m = min(m, part[i + lane]);
             part[lane] = m;
@@ -56,6 +132,24 @@ void main() {
             if (block.x < size.x && block.y < size.y) {
                 pyr[pyrOffset(4, false) + block.y * size.x + block.x] = m;
             }
+        }
+        if (mapLane) {
+            uvec2 xz = uvec2(column & 255u, column >> 8u) << 6u;
+            // The forward wedge only limits the cost of building the
+            // map. Everything outside gets the root's full height, so
+            // even a refracted ray can safely consult the whole map.
+            vec2 eye = pc.pos.xz / (VOXEL_M * pc.misc3.z) + pc.farAt.xz;
+            vec2 v = vec2(xz) + 32. - eye;
+            vec2 forward = pc.forward.xz;
+            float bound = 16384.;
+            float spanY = pc.params.x * (abs(pc.right.y) * pc.params.y + abs(pc.up.y));
+            float lod = 2. * pc.params.x / pc.params.w * (pc.misc.z > 0. ? pc.misc.z : 1.);
+            if (wantHorizon != 0u && abs(pc.forward.y) < spanY + .12 && lod <= .0019 &&
+                dot(v, forward) + 128. > .52 * sqrt(dot(v, v) * dot(forward, forward)))
+                bound = float(columnTop(xz));
+            // The first word disables even the strip scan. Fill every
+            // other entry conservatively, including when the map is idle.
+            pyr[column] = column == 0u && wantHorizon == 0u ? -1. : bound;
         }
         return;
     }

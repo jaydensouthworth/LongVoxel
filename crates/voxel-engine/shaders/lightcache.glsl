@@ -70,9 +70,26 @@ uint lcAge(uint y, uint slot) {
     return (lcStamp(slot) - ((y >> 8) & 0xFFFFu)) & 0xFFFFu;
 }
 
+bool lcSplit() { return (pc.localLights.w & 4u) != 0u; }
+
+// LampClock adds one tick as the last lamp goes away. Count how many
+// boundaries this particular slot has crossed since that frame. No
+// old value can carry this frame's stamp, even across a clock wrap.
+bool lcBeforeDark(uint state, uint slot) {
+    uint elapsed = pc.localLights.w >> 16u;
+    uint phase = (uint(pc.light.x) + slot) & 7u;
+    return elapsed != 0u && lcAge(state, slot) > ((elapsed + 6u - phase) >> 3u);
+}
+
 void lcSeedLocal(uint slot, uint parent) {
-    if (usesLocalIrradiance()) LC_LOCAL(slot) = LC_LOCAL(parent);
-    if (pc.localLights.z != 0u && pc.localLights.x != 0u) lcEmission[slot] = lcEmission[parent];
+    uint indirect = 0u;
+    if (lcSplit()) {
+        indirect = lcStoredIndirect(parent, lcEmission[parent]);
+        lcEmission[slot] = indirect;
+    }
+    // The parent need not have been visited since the last lamp left.
+    LC_LOCAL(slot) = !usesLocalIrradiance() || lcBeforeDark(LC_Y(parent), parent)
+        ? indirect : LC_LOCAL(parent);
 }
 
 // An empty local contribution needs no second trip to this bucket
@@ -125,8 +142,9 @@ uint lcReserve(uint base, uvec4 keys, uint fp, inout bool claimed) {
         uint prev = atomicCompSwap(LC_KEY(base + i), k, fp);
         if (prev == k) {
             LC_X(base + i) = 0u;
-            if (usesLocalIrradiance()) LC_LOCAL(base + i) = 0u;
-            if (pc.localLights.z != 0u && pc.localLights.x != 0u) lcEmission[base + i] = 0u;
+            // A later frame may light this same surface with its first lamp.
+            LC_LOCAL(base + i) = 0u;
+            if (lcSplit()) lcEmission[base + i] = 0u;
             LC_Y(base + i) = lcStamp(base + i) << 8;
             claimed = true;
             return base + i;
@@ -182,10 +200,36 @@ uint lcBlockerAge(vec3 point, float width, bool farTree) {
     return (word >> (8u * (i & 3u))) & 255u;
 }
 
+// A clean frame only moves the usage stamp. Keep the same age test as
+// an edited frame so an older entry cannot overwrite a concurrent claim.
+uvec2 lcUpdated(uint slot, uvec2 v, uint y) {
+    if (y != v.y) {
+        if (lcAge(v.y, slot) >= LC_HOT) atomicCompSwap(LC_Y(slot), v.y, y);
+        else LC_Y(slot) = y;
+    }
+    v.y = y;
+    return v;
+}
+
 uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
+    if ((pc.localLights.w & 0xFFFFFF00u) == 0u && pc.phase.w == 0.
+            && pc.lampMotion[0].w == 0. && pc.nearRoot.w == 0) {
+        uvec2 seen = lcValue(slot);
+        return lcUpdated(slot, seen, (seen.y & 0xFF0000FFu) | (lcStamp(slot) << 8));
+    }
     uvec2 v = lcValue(slot);
     uint stamp = lcStamp(slot);
     uint y = (v.y & 0xFF0000FFu) | (stamp << 8);
+    if (lcBeforeDark(v.y, slot)) {
+        // Retire only direct light. Preserve the separate indirect
+        // estimate and let the swept bounds refresh any changed bounce.
+        uint incoming = LC_LOCAL(slot);
+        uint indirect = lcSplit() ? lcStoredIndirect(slot, lcEmission[slot]) : 0u;
+        if (incoming != indirect) {
+            atomicCompSwap(LC_LOCAL(slot), incoming, indirect);
+            if (pc.localLights.x != 0u) y |= LC_LAMP;
+        }
+    }
     // If the previous visit could predate this sun, include the texel
     // in the refinement lottery. The comparison includes the whole
     // eight-frame tick containing the last change. The flag persists
@@ -193,10 +237,11 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
     if (pc.phase.w > 0. && (v.y & 255u) != 0u && lcAge(v.y, slot) + 1u >= uint(pc.phase.w)) {
         y = (y & 0x81FFFFFFu) | LC_RELIGHT;
     }
-    uint ambient = pc.localLights.w >> 8u;
+    uint ambient = (pc.localLights.w >> 8u) & 255u;
     if (scatter && ambient != 0u && (v.y & 255u) != 0u && lcAge(v.y, slot) + 1u >= ambient)
         y = lcRefreshBounce(y);
-    if (pc.lampMotion[0].w > 0. && (v.y & (255u | LC_SEEDED)) != 0u) {
+    if (pc.lampMotion[0].w > 0. && (pc.localLights.x != 0u || lcSplit())
+        && (v.y & (255u | LC_SEEDED)) != 0u) {
         uint age = lcAge(v.y, slot);
         if (age + 1u >= uint(pc.lampMotion[0].w)) {
             // A cached texel can be shared by several surface points.
@@ -236,15 +281,7 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
                 y = (stamp << 8) | LC_SEEDED | (y & LC_LAMP);
         }
     }
-    // A different invocation can publish a new fingerprint while this
-    // invocation is reading the retired occupant's count. Never put a
-    // stale count back over the initial zero of a freshly claimed slot.
-    if (y != v.y) {
-        if (lcAge(v.y, slot) >= LC_HOT) atomicCompSwap(LC_Y(slot), v.y, y);
-        else LC_Y(slot) = y;
-    }
-    v.y = y;
-    return v;
+    return lcUpdated(slot, v, y);
 }
 
 // Spread a small change of sun direction over several frames. lcTouch
@@ -252,7 +289,7 @@ uvec2 lcTouch(uint slot, vec3 point, float width, bool farTree, bool scatter) {
 // Cold surfaces and regular verification keep their normal request rate.
 bool lcRefreshDue(uint state, uint slot) {
     if (state < LC_RELIGHT) return false;
-    if ((state & (LC_LAMP | LC_BOUNCE_ONLY)) != 0u) return true;
+    if ((state & (LC_LAMP | LC_BOUNCE_ONLY)) != 0u || (pc.localLights.w & 8u) != 0u) return true;
     // Thirteen is coprime to every checkerboard and jitter cycle. Even
     // a face visible in only one phase will be eligible once in 13 visits.
     return pcgHash(slot) % 13u == uint(pc.light.x) % 13u;

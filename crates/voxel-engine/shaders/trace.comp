@@ -91,6 +91,7 @@
 layout(local_size_x = 64) in;
 
 #include "frame.glsl"
+#include "depthpyr.glsl"
 // (SWAY_PASS: this is the pass that traces the rays that can come to
 // leaves that sway: each is walked twice, for what stands still and for
 // the voxels the wind moves)
@@ -175,6 +176,102 @@ void storeDepth(ivec2 ip, ivec2 gAt, float t) {
     // pass sets it where the sample is seen through gas - resolve.comp)
     if (rayBase == 0u) imageStore(tRay, gAt, vec4(uintBitsToFloat(floatBitsToUint(t) & ~1u)));
     else imageStore(tOut, ip, vec4(t));
+}
+
+layout(std430, binding = 15) readonly buffer FarBounds { float columnHeights[]; };
+
+// Across a grazing ray, most visits are to the air over distant
+// ridges. Use the current tree to check that part of the ray, starting
+// where the previous frame's depth and the near walk left it.
+// A new starting point must be within a certified empty interval,
+// away from integer faces. There the old walk and the new one find
+// the same cell. Its exit is measured directly from the eye.
+float rejoin(vec3 ro, vec3 dir, float minimum, float end) {
+    if (end >= 1e29) return end;
+    for (int i = 0; i < 4; i++) {
+        float t = end - .35 - float(i * 16);
+        if (t <= minimum + 8.) break;
+        vec3 p = ro + dir * t;
+        if (all(greaterThan(abs(p - round(p)), vec3(.03)))) return t;
+    }
+    return minimum;
+}
+
+float horizonStart(vec3 ro, vec3 dir, float begin, float cap, float lod, out vec2 gap) {
+    gap = vec2(1e30);
+    if (!hasHorizon() || begin > 30000. || begin >= cap
+        || any(lessThan(ro, vec3(0.))) || any(greaterThanEqual(ro, vec3(16384.)))) return begin;
+    bool x = abs(dir.x) >= abs(dir.z);
+    vec2 d = x ? dir.xz : dir.zx;
+    if (abs(d.x) < .45 || abs(dir.y) > 0.055 || lod > .0018) return begin;
+    if (columnHeights[0] < 0.) return begin;
+    vec3 safe = mix(dir, vec3(1e-7), lessThan(abs(dir), vec3(1e-7)));
+    dir = safe;
+    d = x ? dir.xz : dir.zx;
+    vec3 invT = 1. / safe;
+    vec3 leave = max(-ro * invT, (16384. - ro) * invT);
+    float end = min(cap, min(leave.x, min(leave.y, leave.z)));
+    if (end <= begin) return begin;
+    // Each interval covers one 64-wide strip along the major axis.
+    // Include every column touched along its minor axis, with room for
+    // floating-point boundary rounding on both axes.
+    vec2 pos = x ? ro.xz : ro.zx;
+    const float pad = .03125;
+    int step = d.x > 0. ? 1 : -1;
+    int k = clamp(int(floor((pos.x + d.x * begin - float(step) * pad) / 64.)), 0, 255);
+    int stop = clamp(int(floor((pos.x + d.x * end + float(step) * pad) / 64.)), 0, 255);
+    if ((stop - k) * step < 0) return begin;
+    int major = x ? 1 : 256;
+    int minor = x ? 256 : 1;
+    // A rounded cell selection can place the walk within a small
+    // fraction of a voxel of a face. Convert that margin to distance
+    // along the slowest axis before bounding its LOD footprint.
+    float guard = max(24., pad / min(abs(d.x), min(abs(dir.y), abs(d.y))));
+    // A larger LOD could cross an entire column into a neighbour.
+    if ((end + guard) * lod >= 64.) return begin;
+    float inv = 1. / d.x;
+    // Skip the whole empty prefix and carry the longest later
+    // stretch to the ordinary walk as its one known-empty interval.
+    float openAt = begin;
+    float head = begin;
+    vec2 best = vec2(0.);
+    float span = 0.;
+    for (;;) {
+        float ta = (float((k + int(step < 0)) * 64) - pos.x) * inv - pad * 3.;
+        float tb = (float((k + int(step > 0)) * 64) - pos.x) * inv + pad * 3.;
+        ta = max(ta, begin - pad * 3.);
+        tb = min(tb, end + pad * 3.);
+        vec2 along = pos.y + d.y * vec2(ta, tb);
+        int lo = clamp(int(floor((min(along.x, along.y) - pad) / 64.)), 0, 255);
+        int hi = clamp(int(floor((max(along.x, along.y) + pad) / 64.)), 0, 255);
+        int height = int(max(columnHeights[k * major + lo * minor], columnHeights[k * major + hi * minor]));
+        if (hi > lo + 1) height = max(height, int(columnHeights[k * major + (lo + 1) * minor]));
+        // An aggregate can reach above its highest occupied voxel. Round
+        // to the largest power of two the footprint could accept.
+        int extent = 1 << max(0, findMSB(uint(max(0., (tb + guard) * lod))));
+        height = (height + extent - 1) & -extent;
+        float y = ro.y + dir.y * (dir.y < 0. ? tb : ta);
+        bool clear = y > float(height) + pad;
+        if (!clear || k == stop) {
+            float finish = clear ? 1e30 : ta;
+            if (finish > openAt + 8.) {
+                if (openAt == begin) head = finish;
+                else {
+                    float width = min(finish, end) - openAt;
+                    if (width > span) best = vec2(openAt, finish);
+                    span = max(span, width);
+                }
+            }
+            openAt = tb;
+        }
+        if (k == stop) break;
+        k += step;
+    }
+    if (best.y > best.x + 32.) {
+        float finish = rejoin(ro, dir, best.x, best.y);
+        if (finish > best.x + 32.) gap = vec2(best.x, finish);
+    }
+    return rejoin(ro, dir, begin, head);
 }
 
 void main() {
@@ -363,7 +460,9 @@ void main() {
             : max(min(min(tExit, tHand), max(tTop, 0.0)),
                   entry.tGap0 < 1e29 ? entry.tGap1 : tStart) / farScale;
         float tTopF = dir.y > 0.0 ? (pc.tops.y - roF.y) / dir.y : 1e30;
-        hit = traceSVO(farRoot, farS, roF, dir, lodK, tCont, tTopF, 1e30, 1e30);
+        vec2 open = vec2(1e30);
+        tCont = horizonStart(roF, dir, tCont, tTopF, lodK, open);
+        hit = traceSVO(farRoot, farS, roF, dir, lodK, tCont, tTopF, open.x, open.y);
         iters += hit.iters;
         scale = farScale;
         roHit = roF;
@@ -707,7 +806,11 @@ void main() {
     uint kind = hit.foliage ? KIND_FOLIAGE : KIND_SURFACE;
     uint normal = packNormal(n);
     if (hasEmission() || finished) {
-        uint id = finished ? hit.matId : emissionMaterial(hit, roHit, dir, tree);
+        uint id = finished ? hit.matId : emissionMaterial(hit, roHit, dir, tree
+#ifdef LOCAL_MATERIAL
+            , opaqueFront && tree == 0u && !any(greaterThan(abs(vec3(pc.nearRoot.xyz)) + pc.misc.y, vec3(16777216.)))
+#endif
+        );
         if (finished || materials[id].emission > 0.) {
             kind = 3u; // KIND_DEBUG is exclusive to the early heatmap return
             normal = emittingNormal(n, id);

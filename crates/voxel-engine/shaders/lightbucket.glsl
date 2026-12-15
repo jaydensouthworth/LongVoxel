@@ -23,3 +23,11 @@ const uint LC_NONE = 0xFFFFFFFFu;
 #define LC_Y(slot) lc[(slot) >> 2].words[1u + ((slot) & 3u)].y
 #define LC_LOCAL(slot) lc[(slot) >> 2].words[((slot) & 2u) == 0u ? 0u : 5u][(slot) & 1u]
 uvec2 lcValue(uint slot) { return lc[slot >> 2].words[1u + (slot & 3u)]; }
+
+// Prior to the first lamp, LC_LOCAL holds indirect light alone. Keep
+// using it until the first update that also includes direct light.
+// localPack never emits zero mantissas with a nonzero shared exponent.
+const uint LC_INDIRECT_IN_LOCAL = 0x08000000u;
+uint lcStoredIndirect(uint slot, uint word) {
+    return word == LC_INDIRECT_IN_LOCAL ? LC_LOCAL(slot) : word;
+}

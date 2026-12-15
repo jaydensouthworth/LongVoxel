@@ -4,12 +4,18 @@
 #include "body_depth.glsl"
 #define CROWD_LIGHT
 #include "crowd.glsl"
-#include "crowd_sun.glsl"
 
 // One group per detailed character or four distant characters.
 // No subgroup size assumptions. During lighting, cp.phases stores the
 // distant unit count of this dispatch (zero for the detailed path).
 layout(local_size_x=32) in;
+// The sky, sun and lamp walks are sequential in each invocation.
+// Share the same per-lane stack across them, as in light.comp.
+#define LIGHTING_TRACE
+#define SVO_GROUP_STACK
+#include "crowd_sun.glsl"
+#undef LIGHTING_TRACE
+
 #include "local_sample.glsl"
 #define COMPUTE_LAMPS
 #include "crowd_lamps.glsl"
@@ -246,8 +252,12 @@ uint latticeRay(vec3 center, vec2 extent, uint id, vec3 d) {
     return uint(sunVisibility(p,d))<<id;
 }
 
+// The distant pass needs neither mesh lamp probes nor the full
+// vertex-lighting grid. Keep their temporary storage out of its kernel.
+layout(constant_id=2) const bool distantPass = false;
+
 void main() {
-    if (cp.phases!=0u) {
+    if (distantPass) {
         distantSky(gl_LocalInvocationIndex);
         return;
     }
