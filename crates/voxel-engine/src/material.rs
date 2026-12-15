@@ -53,6 +53,8 @@ pub enum Pattern {
     Lattice = 7,
     /// Worn flat stones with split ends, laid across horizontal surfaces.
     Setts = 8,
+    /// Exposed grains in a bed of compacted earth, gravel or concrete.
+    Aggregate = 9,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

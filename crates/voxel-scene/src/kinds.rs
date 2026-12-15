@@ -143,6 +143,7 @@ enum Pattern {
     Weave,
     Lattice,
     Setts,
+    Aggregate,
 }
 
 /// Detail below one voxel. Size in metres along the surface, before
@@ -883,6 +884,25 @@ mod tests {
         assert_eq!((leaf.phase, leaf.density), (Phase::Nothing, own.density));
         // (written as an Option it is not read: there is one way to say it)
         assert!(ron::from_str::<Fields>(&format!("(id: 1, {look}, matter: Some(Nothing))")).unwrap().to::<MaterialDef>().is_err());
+    }
+
+    #[test]
+    fn aggregate_round_trips_and_reaches_the_device() {
+        let row: MaterialDef = ron::from_str(
+            "(id: 1, look: Solid(albedo: (0.4, 0.2, 0.1)), finish: (roughness: 0.9, f0: 0.03),
+              relief: (pattern: Aggregate, size_m: (0.115, 0.1), strength: 0.84))"
+        ).unwrap();
+        let round: MaterialDef = ron::from_str(&ron::to_string(&row).unwrap()).unwrap();
+        let surface = round.material();
+        let relief = surface.relief.unwrap();
+        assert_eq!(relief.pattern, voxel_engine::material::Pattern::Aggregate);
+        assert_eq!(relief.size_m, [0.115, 0.1]);
+        let mut r = MaterialRegistry::new();
+        r.try_set(1, "gravel", surface).unwrap();
+        let bytes = &r.gpu_bytes()[48..96];
+        let flags = u32::from_ne_bytes(bytes[28..32].try_into().unwrap());
+        assert_eq!((flags >> 6) & 15, 9);
+        assert_eq!(f32::from_ne_bytes(bytes[40..44].try_into().unwrap()), 0.84);
     }
 
     #[test]

@@ -42,13 +42,35 @@ vec3 fibreNoise(vec2 uv) {
     return vec3(mix(row.x,row.y,t.y), 6.*p*(1.-p)*vec2(mix(f.y-f.x,f.w-f.z,t.y),row.y-row.x));
 }
 
+// A low convex cap and its contact ring, wholly inside one cell so
+// only one seed is needed. Fade the smallest grains first. The gradient
+// and the ring have the same footprint at grazing angles.
+vec3 chip(vec2 uv, float pixel) {
+    uvec2 ij = uvec2(ivec2(floor(uv))) & 1023u;
+    uint bits = pcgHash(ij.x + 1024u*ij.y);
+    vec4 seed = vec4((uvec4(bits) >> uvec4(0,8,16,24)) & 255u) / 255.;
+    float r = 0.065 + 0.265 * seed.z * seed.z;
+    vec2 p = fract(uv) - 0.5 - (seed.xy - 0.5)*(1. - 2.58*r);
+    vec2 q = p / r;
+    float shape = float(bits & 7u) / 7.;
+    vec2 stretch = 1. + vec2(0.48*shape,0.48*(1.-shape));
+    q *= stretch;
+    float d = dot(q,q);
+    float span = pixel / r;
+    float weight = 1. - smoothstep(0.34,1.28,span);
+    float halfBand = 0.14 + 0.81*span;
+    float cap = weight*(1. - smoothstep(0.77-halfBand,0.77+halfBand,d));
+    float rim = weight*(1. - smoothstep(0.95,1.58,d));
+    return vec3(0.54*cap*q*stretch,cap*(0.13 + 0.71*seed.w) - 0.33*rim);
+}
+
 void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
                    inout vec3 n, inout vec3 albedo) {
     uint kind = reliefPattern(m.flags);
     if (kind == 0u || t >= 1344.) return;
     // A roadbed can crown or turn down to a drain. Keep one course
     // over its steps even where the lighting normal varies per sample.
-    if (kind == SETTS) {
+    if (kind == SETTS || kind == AGGREGATE) {
         if (plane.y < 0.35) return;
         plane = vec3(0.,1.,0.);
     }
@@ -161,6 +183,17 @@ void surfaceRelief(MaterialDef m, vec3 plane, vec3 ray, float t,
         float projected = max(footprint.x,footprint.y);
         tint += fleck(uv) * (1.-smoothstep(0.27,0.93,projected)) * 0.084;
         tint += fleck(uv*4.) * (1.-smoothstep(0.11,0.30,projected)) * 0.122;
+    } else if (kind == AGGREGATE) {
+        float pixel = max(footprint.x,footprint.y);
+        if (pixel < 0.43) {
+            // Integer change of basis keeps the second layer periodic
+            // across both fixed point wraps. Rotate its gradient back.
+            const mat2 lattice = mat2(2.,1.,-1.,2.);
+            vec3 large = chip(uv,pixel);
+            vec3 fine = chip(lattice*uv + vec2(83.,27.),2.23607*pixel);
+            tilt += large.xy + 0.30*(fine.xy*lattice);
+            tint += large.z + 0.74*fine.z;
+        }
     }
     // Weathering and grain use undistorted surface coordinates. Fade
     // each octave at the sample footprint, including oblique views.
