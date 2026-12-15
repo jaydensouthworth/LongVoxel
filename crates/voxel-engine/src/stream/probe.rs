@@ -20,6 +20,12 @@ pub(super) struct Slots {
 }
 
 impl Slots {
+    fn levels(&self, bit: u64) -> u32 {
+        self.empty.iter().enumerate().fold(0, |mask, (level, empty)| {
+            mask | (u32::from(empty & bit != 0) << level)
+        })
+    }
+
     fn uniform(&self, bit: u64) -> Option<ProbeCut> {
         let level = self.empty.iter().position(|bits| bits & bit != 0)?;
         Some(ProbeCut::Uniform((1 << (2 * level)) as f64))
@@ -92,13 +98,61 @@ impl<T> KeyCache<T> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) enum ProbeCut {
     At { anchor: [f64; 3], angle: f64 },
+    // Continuity checks can be sent to a particular level, even
+    // where the distance rule would resolve to smaller cells.
+    Limited { anchor: [f64; 3], angle: f64, floor: i64 },
     Uniform(f64),
 }
 
 impl ProbeCut {
+    pub(super) fn floor(task: &Task) -> i64 {
+        // Levels count subdivisions below the root. The cell size of
+        // the root itself is size/4. An unlimited task can reach voxels.
+        let shift = 2 * (task.levels.min(30) + 1);
+        (task.key.size >> shift).max(1)
+    }
+
+    fn new(anchor: [f64; 3], angle: f64, floor: i64) -> Self {
+        if floor > 1 {
+            Self::Limited { anchor, angle, floor }
+        } else {
+            Self::At { anchor, angle }
+        }
+    }
+
+    /// Return a level only if every possible sample has that cell size.
+    /// The nearest descendant decides the finest possible level. For a
+    /// uniform cut, even the farthest parent of a block at this level
+    /// must split. Each of its axes is farthest at one of the two ends.
+    /// Use the same AABB metric and strict inequality as world::lod_cut.
+    fn level(self, o: [i64; 3], size: i64) -> Option<u32> {
+        let near = self.near(o, size);
+        let mut block = size;
+        while block > 4 && near <= (block / 4) as f64 {
+            block /= 4;
+        }
+        if block < size / 4 {
+            let parent = block * 4;
+            if let Self::At { anchor, .. } | Self::Limited { anchor, .. } = self {
+                let farthest = [0, 1, 2].map(|i| {
+                    if anchor[i] <= (o[i] + size / 2) as f64 { o[i] + size - parent } else { o[i] }
+                });
+                if self.near(farthest, parent) > block as f64 {
+                    return None;
+                }
+            }
+        }
+        Some(block.trailing_zeros() / 2 - 1)
+    }
+
     fn near(self, o: [i64; 3], size: i64) -> f64 {
         match self {
             Self::At { anchor, angle } => aabb_dist(&anchor, o, size) * angle,
+            Self::Limited { anchor, angle, floor } => {
+                // floor < 2*floor <= 4*floor: stop at the floor,
+                // without changing an ancestor's split decision.
+                (aabb_dist(&anchor, o, size) * angle).max(2. * floor as f64)
+            }
             // A constant footprint inside (cell, 4 * cell] stops at
             // exactly that cell throughout the entire subtree.
             Self::Uniform(cell) => 2. * cell,
@@ -107,7 +161,7 @@ impl ProbeCut {
 
     fn span(self, size: i64) -> f64 {
         match self {
-            Self::At { angle, .. } => 3f64.sqrt() * size as f64 * angle,
+            Self::At { angle, .. } | Self::Limited { angle, .. } => 3f64.sqrt() * size as f64 * angle,
             Self::Uniform(_) => 0.,
         }
     }
@@ -129,7 +183,7 @@ impl KeyCache<ProbeCut> {
     }
 }
 
-/// A missing region, previously built to the full LOD rule, was empty.
+/// A missing region was empty at one or more known cuts.
 /// If both builds split a node, each of its children was empty too.
 /// Omit a child only when the complete cut inside it is unchanged.
 /// A node sampled directly last time gives no proof about its children.
@@ -139,6 +193,8 @@ struct Reprobe<'a> {
     source: &'a dyn VoxelSource,
     then: ProbeCut,
     now: ProbeCut,
+    // Whole-slot proofs survive an intervening mixed cut.
+    levels: u32,
 }
 
 impl VoxelSource for Reprobe<'_> {
@@ -148,30 +204,19 @@ impl VoxelSource for Reprobe<'_> {
             return mask;
         }
         let edge = size / 4;
-        let cell = (edge / 4) as f64;
-        // If a former ancestor did not split, neither would this node:
-        // it is smaller and no closer to the eye than that ancestor.
-        if self.then.near(o, size) > edge as f64 {
+        // A previous direct sample says nothing about its children.
+        // If an ancestor stopped, this node would have stopped too.
+        let split = self.then.near(o, size) <= edge as f64;
+        if !split && self.levels == 0 {
             return mask;
         }
-        let (then_span, now_span) = (self.then.span(edge), self.now.span(edge));
         let mut bits = mask;
         while bits != 0 {
             let bit = bits.trailing_zeros();
             bits &= bits - 1;
             let at = [0, 1, 2].map(|i| o[i] + ((bit >> (2 * i)) & 3) as i64 * edge);
-            let before = self.then.near(at, edge);
-            let after = self.now.near(at, edge);
-            let near = before.min(after);
-            let unchanged = if near > cell {
-                true // both sampled this child directly
-            } else if before.max(after) > cell {
-                false // one split and the other did not
-            } else {
-                let far = (before + then_span).max(after + now_span);
-                uniform_cut(near, far, cell).is_some()
-            };
-            if unchanged {
+            let Some(level) = self.now.level(at, edge) else { continue };
+            if self.levels & (1 << level) != 0 || (split && self.then.level(at, edge) == Some(level)) {
                 mask &= !(1 << bit);
             }
         }
@@ -214,6 +259,28 @@ impl SlotCache {
         }
     }
 
+    /// Called only for an empty probe, after rejecting stale results
+    /// from before an edit. A continuity check may precede the planner's
+    /// first visit to the parent, so a mask need not exist yet.
+    pub(super) fn remember_empty(&self, key: Key, anchor: [f64; 3], angle: f64, floor: i64) {
+        let cut = ProbeCut::new(anchor, angle, floor);
+        if let Some(level) = cut.level(key.origin, key.size) {
+            let cell = 1i64 << (2 * level);
+            if cell < key.size / 4 && level < 4 {
+                let (parent, bit) = key.parent_slot();
+                if self.record(parent, bit, level as usize) {
+                    return;
+                }
+            }
+            // Do not evict mixed proofs for small direct samples.
+            if key.size >= 1024 {
+                self.splits.remember(key, ProbeCut::Uniform(cell as f64));
+            }
+        } else if key.size >= 64 {
+            self.splits.remember(key, cut);
+        }
+    }
+
     /// Size of the largest cell over which a probe might disagree
     /// with earlier samples. This value affects only the priority.
     /// A large empty slot often reaches a ring near one corner only.
@@ -247,8 +314,8 @@ impl SlotCache {
         Some(cell)
     }
 
-    /// Edits always rebuild from the source. Only a complete probe
-    /// of a missing slot can reuse another complete probe.
+    /// Edits always rebuild from the source. For a probe, compare
+    /// the actual cut, including any depth limit on either build.
     pub(super) fn build(
         &self,
         task: &Task,
@@ -257,24 +324,29 @@ impl SlotCache {
         reg: &MaterialRegistry,
     ) -> Option<BNode> {
         let k = task.key;
-        if k.size >= 64 && task.levels == u32::MAX && task.kind == Kind::Probe {
-            if let Some(then) = self.previous(k) {
-                let now = ProbeCut::At { anchor: params.anchor_vox, angle: params.gen_angle };
+        if k.size >= 64 && task.kind == Kind::Probe {
+            if let Some((then, levels)) = self.previous(k) {
+                let now = ProbeCut::new(params.anchor_vox, params.gen_angle, ProbeCut::floor(task));
                 if then == now {
                     return None;
                 }
-                let diff = Reprobe { source, then, now };
+                if let Some(level) = now.level(k.origin, k.size) {
+                    if levels & (1 << level) != 0 || then.level(k.origin, k.size) == Some(level) {
+                        return None;
+                    }
+                }
+                let diff = Reprobe { source, then, now, levels };
                 return build_node(&diff, params, reg, k.origin, k.size, task.levels, None);
             }
         }
         build_node(source, params, reg, k.origin, k.size, task.levels, None)
     }
 
-    fn previous(&self, key: Key) -> Option<ProbeCut> {
-        self.splits.get(key).or_else(|| {
-            let (parent, bit) = key.parent_slot();
-            self.records.part(parent).lock().unwrap().get(&parent)?.uniform(bit)
-        })
+    fn previous(&self, key: Key) -> Option<(ProbeCut, u32)> {
+        let (parent, bit) = key.parent_slot();
+        let slots = self.records.part(parent).lock().unwrap().get(&parent).copied().unwrap_or_default();
+        let then = self.splits.get(key).or_else(|| slots.uniform(bit))?;
+        Some((then, slots.levels(bit)))
     }
 
     pub(super) fn get(&self, key: Key, ask: impl FnOnce() -> Slots) -> Slots {
@@ -291,9 +363,12 @@ impl SlotCache {
         slots
     }
 
-    pub(super) fn record(&self, parent: Key, bit: u64, level: usize) {
+    pub(super) fn record(&self, parent: Key, bit: u64, level: usize) -> bool {
         if let Some(slots) = self.records.part(parent).lock().unwrap().get_mut(&parent) {
             slots.empty[level] |= bit;
+            true
+        } else {
+            false
         }
     }
 
@@ -440,7 +515,7 @@ mod tests {
             let source = Speck { samples: AtomicUsize::new(0), at: [at, 0, 0], cell };
             let now = cut(to);
             assert!(build(&source, cut(from)).is_none());
-            let diff = Reprobe { source: &source, then, now };
+            let diff = Reprobe { source: &source, then, now, levels: 0 };
             source.samples.store(0, Ordering::Relaxed);
             let Some(BNode::Inner { mask, .. }) = build(&diff, now) else { panic!("missed {cell} at {at}") };
             assert_eq!(mask, 1 << (at / 16));
@@ -448,22 +523,23 @@ mod tests {
         }
     }
 
+    use std::collections::HashSet;
+    use crate::source::RegionClass;
+
+    #[derive(Default)]
+    struct Air(Mutex<HashSet<([i64; 3], i64)>>);
+    impl VoxelSource for Air {
+        fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+            RegionClass::Mixed
+        }
+        fn sample_block(&self, o: [i64; 3], s: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+            self.0.lock().unwrap().insert((o, s));
+            0
+        }
+    }
+
     #[test]
     fn no_branch_of_a_changed_cut_is_skipped() {
-        use crate::source::RegionClass;
-        use std::collections::HashSet;
-
-        #[derive(Default)]
-        struct Air(Mutex<HashSet<([i64; 3], i64)>>);
-        impl VoxelSource for Air {
-            fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
-                RegionClass::Mixed
-            }
-            fn sample_block(&self, o: [i64; 3], s: i64, _: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
-                self.0.lock().unwrap().insert((o, s));
-                0
-            }
-        }
         let air = Air::default();
         let reg = MaterialRegistry::new();
         let build = |source: &dyn VoxelSource, cut: ProbeCut| {
@@ -481,10 +557,63 @@ mod tests {
         for &[then, now] in cuts.array_windows::<2>() {
             let before = build(&air, then);
             let after = build(&air, now);
-            let partial = build(&Reprobe { source: &air, then, now }, now);
+            let partial = build(&Reprobe { source: &air, then, now, levels: 0 }, now);
             assert!(partial.is_subset(&after));
             assert!(after.difference(&before).all(|sample| partial.contains(sample)));
         }
+    }
+
+    #[test]
+    fn finite_probes_reuse_only_previous_samples_and_expire_on_edit() {
+        let mut cache = SlotCache::new();
+        let air = Air::default();
+        let reg = MaterialRegistry::new();
+        let key = Key { tree: 0, origin: [0; 3], size: 256 };
+        cache.get(key.parent_slot().0, Slots::default);
+        let mut proven = HashSet::new();
+        // A depth cap can prevent the last split at the exact threshold.
+        // Revisit coarser levels after mixed cuts and a change of angle.
+        for (levels, anchor, angle) in [
+            (0, [-240., 0., 0.], 1. / 64.),
+            (2, [-240., 0., 0.], 1. / 64.),
+            (u32::MAX, [-240., 0., 0.], 1. / 64.),
+            (1, [-112., 0., 0.], 1. / 64.),
+            (2, [-112., 0., 0.], 1. / 64.),
+            (u32::MAX, [128., 128., 128.], 1. / 48.),
+            (2, [128., 128., 128.], 1. / 48.),
+            (u32::MAX, [90., 72., 84.], 1. / 32.),
+        ] {
+            let task = Task { key, kind: Kind::Probe, levels, kids: 0, probes: 0, prio: 0., cell: 0. };
+            let p = BuildParams { depth: 5, anchor_vox: anchor, gen_angle: angle, prefabs: None };
+            let build = |task| {
+                assert!(cache.build(&task, &air, &p, &reg).is_none());
+                std::mem::take(&mut *air.0.lock().unwrap())
+            };
+            let expected = build(Task { kind: Kind::Rebuild, ..task });
+            let partial = build(task);
+            assert!(partial.is_subset(&expected));
+            assert!(expected.difference(&proven).all(|sample| partial.contains(sample)));
+            proven.extend(expected);
+            cache.remember_empty(key, anchor, angle, ProbeCut::floor(&task));
+            if levels != 0 {
+                assert!(build(task).is_empty());
+            }
+        }
+
+        // A continuity check can arrive ahead of the first parent visit.
+        let key = Key { tree: 0, origin: [1024, 0, 0], size: 1024 };
+        let task = Task { key, kind: Kind::Probe, levels: 2, kids: 0, probes: 0, prio: 0., cell: 0. };
+        let p = BuildParams { depth: 6, anchor_vox: [1024., 0., 0.], gen_angle: 0.01, prefabs: None };
+        let count = |cache: &SlotCache| {
+            assert!(cache.build(&task, &air, &p, &reg).is_none());
+            std::mem::take(&mut *air.0.lock().unwrap()).len()
+        };
+        assert_eq!(count(&cache), 4096);
+        cache.remember_empty(key, p.anchor_vox, p.gen_angle, ProbeCut::floor(&task));
+        cache.invalidate(1, 4096, key.origin, key.origin);
+        assert_eq!(count(&cache), 0);
+        cache.invalidate(0, 4096, key.origin, key.origin);
+        assert_eq!(count(&cache), 4096);
     }
 
     #[test]

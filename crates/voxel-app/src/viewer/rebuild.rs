@@ -15,7 +15,7 @@ use std::sync::{
 };
 use voxel_engine::{
     gpu_world::WorldUpload,
-    stream::{StreamInit, Streamer, TreeDesc},
+    stream::{SharedMaterials, StreamInit, Streamer, TreeDesc},
     world::{PrefabTable, World},
 };
 use voxel_scene::{RebuildPlan, Scene, StagedScene};
@@ -58,6 +58,7 @@ pub(super) struct Generated {
 }
 
 pub(super) struct Launch {
+    shared_materials: SharedMaterials,
     staged: Candidate,
     trees: Vec<TreeDesc>,
     sampled_angles: Vec<f64>,
@@ -167,11 +168,17 @@ impl Settings {
         Ok(self.generated(staged, built))
     }
 
-    fn generated(self, staged: Candidate, built: voxel_scene::Built) -> Generated {
+    fn generated(self, staged: Candidate, mut built: voxel_scene::Built) -> Generated {
+        let shared_materials = if self.options.streaming {
+            world_budget::compact(&mut built)
+        } else {
+            SharedMaterials::default()
+        };
         Generated {
             world: built.world,
             room: built.room,
             launch: Launch {
+                shared_materials,
                 staged,
                 trees: built.trees,
                 sampled_angles: built.sampled_angles,
@@ -184,6 +191,8 @@ impl Settings {
 
 impl Launch {
     fn start(self, world: World, [node_cap, mat_cap]: [u32; 2]) -> Result<Ready> {
+        // The upload is finished but the previous scene is still live.
+        drop(world.materials_packed);
         let s = self.settings;
         let scene = self.staged.scene();
         let editing = !matches!(self.staged, Candidate::Game(..));
@@ -202,9 +211,9 @@ impl Launch {
             None
         };
         let count = self.trees.len();
-        let streamer = Streamer::from_generated(StreamInit {
+        let init = StreamInit {
             nodes: world.nodes,
-            normals: bytemuck::cast_slice(&world.normals_packed).to_vec(),
+            normals: world_budget::stream_normals(world.normals_packed, node_cap),
             mats_used: world.material_count as u32,
             node_cap,
             mat_cap,
@@ -213,7 +222,8 @@ impl Launch {
             gen_angle: s.angle,
             built_for: s.at,
             hysteresis: s.exact.then_some(1.0),
-        }, self.sampled_angles);
+        };
+        let streamer = Streamer::from_shared(init, self.sampled_angles, self.shared_materials);
         if s.follow {
             for tree in 0..count {
                 streamer.follow(tree, true);

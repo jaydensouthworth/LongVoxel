@@ -4,6 +4,22 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
+/// Commit the diagnostic buffers up front without adding any samples.
+/// Touch only one slot per 4 KiB (and the final slot for an unaligned
+/// start). Copy types leave nothing to drop in the spare capacity.
+pub(super) fn buffer<T: Copy + Default>(n: usize) -> Vec<T> {
+    let mut items = Vec::<T>::with_capacity(n);
+    let slots = &mut items.spare_capacity_mut()[..n];
+    let stride = (4096 / std::mem::size_of::<T>().max(1)).max(1);
+    for slot in slots.iter_mut().step_by(stride) {
+        std::hint::black_box(slot).write(T::default());
+    }
+    if let Some(slot) = slots.last_mut() {
+        std::hint::black_box(slot).write(T::default());
+    }
+    items
+}
+
 fn p99_index(len: usize) -> usize {
     len * 99 / 100
 }
@@ -61,6 +77,7 @@ pub(super) fn phase_means(rows: &[[f32; 11]], skip: usize) -> Option<([f64; 11],
     Some((mean(&order), mean(&order[tail..])))
 }
 
+#[derive(Clone, Copy, Default)]
 pub(super) struct LatencySample {
     pub clock_index: usize,
     pub draw: u64,
@@ -113,6 +130,21 @@ pub(super) fn write<'a>(
         )?;
     }
     out.flush()
+}
+
+#[test]
+fn preallocated_records_begin_empty_and_preserve_every_sample() {
+    for n in [0, 1, 4095, 4096, 12701, 20001] {
+        let mut rows = buffer::<[usize; 20]>(n);
+        assert!(rows.is_empty());
+        let start = rows.as_ptr();
+        for i in 0..n {
+            rows.push([i; 20]);
+        }
+        assert_eq!(rows.as_ptr(), start);
+        assert_eq!(rows.len(), n);
+        assert!(rows.iter().enumerate().all(|(i, row)| *row == [i; 20]));
+    }
 }
 
 #[test]

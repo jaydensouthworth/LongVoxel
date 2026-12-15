@@ -3602,12 +3602,20 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
     let budget = |gpu: &Gpu, plan: world_budget::DisplayPlan| gpu.memory_available().map(|free| {
         plan.budget(free).with_actors(client.as_ref().and_then(|c| c.actors.as_ref()))
     });
-    let (built, placements) = if let Some((_, gpu, plan)) = &early_gpu {
+    let (built, placements, shared_materials) = if let Some((_, gpu, plan)) = &early_gpu {
         world_budget::streamed(&scene, &open, || budget(gpu, *plan))?
-    } else if cached_start {
-        scene.build_streamed_voxels(&open)?
     } else {
-        (scene.build_voxels(&open)?, Vec::new())
+        let (mut built, placements) = if cached_start {
+            scene.build_streamed_voxels(&open)?
+        } else {
+            (scene.build_voxels(&open)?, Vec::new())
+        };
+        let shared = if args.view && !args.no_stream && !cpu_only && std::env::var_os("LV_WORLD_HASH").is_none() {
+            world_budget::compact(&mut built)
+        } else {
+            voxel_engine::stream::SharedMaterials::default()
+        };
+        (built, placements, shared)
     };
     // ... and over all of it the voxels that have been changed since:
     // what is dug, built or broken in the world. The tree, the simulation
@@ -3615,10 +3623,8 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
     let edits = scene.voxels()?;
     // (what a quick start has yet to build - `deferred` - and how much
     // room each tree will want once it is all there)
-    let (mut world, trees, far_root, world_info, room, deferred) =
+    let (world, trees, far_root, world_info, room, deferred) =
         (built.world, built.trees, built.far_root, built.info, built.room, built.deferred);
-    // (the near world's prefabs: a body can be one of them)
-    let near_prefabs = world.prefabs.clone();
 
     if let Ok(spec) = std::env::var("LV_REGION") {
         // diagnostic: what does a region hold at each resolution?
@@ -3721,10 +3727,13 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
         (world.nodes.len() * 18 + world.material_count) as f64 / 1e9,
         gpu_world.bytes() as f64 / 1e9
     );
-    let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
-    let streamer = Streamer::from_generated(StreamInit {
-        nodes: std::mem::take(&mut world.nodes),
-        normals,
+    // Upload is complete. Release the larger material pool before
+    // converting the packed normals and growing the CPU tree.
+    drop(world.materials_packed);
+    let near_prefabs = world.prefabs;
+    let init = StreamInit {
+        nodes: world.nodes,
+        normals: world_budget::stream_normals(world.normals_packed, gpu_world.node_cap),
         mats_used: world.material_count as u32,
         node_cap: gpu_world.node_cap,
         mat_cap: gpu_world.mat_cap,
@@ -3734,9 +3743,9 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
         built_for: pos.to_array(),
         // without hysteresis a settled tree is exactly a fresh build
         hysteresis: args.exact_stream.then_some(1.0),
-    }, built.sampled_angles);
+    };
+    let streamer = Streamer::from_shared(init, built.sampled_angles, shared_materials);
     live::queue_placements(&streamer, placements, cam_pos.to_array());
-    drop(world);
     // The trees are windows on the world, and follow the camera: of a
     // scene whose world has no edge (`Scene::follows`), and unless told
     // not to. What draws them takes where each stands with the

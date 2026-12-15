@@ -51,7 +51,7 @@ pub(crate) struct DisplayPlan {
     frame: [u32; 2],
     built_height: u32,
     detail_height: u32,
-    native: bool,
+    may_replace: bool,
 }
 
 impl DisplayPlan {
@@ -85,7 +85,7 @@ impl DisplayPlan {
             frame,
             built_height: frame[1],
             detail_height: frame[1],
-            native: false,
+            may_replace: false,
         }
     }
 
@@ -99,16 +99,27 @@ impl DisplayPlan {
             })
             .peekable();
         let fallback = sizes.peek().is_none().then_some([2560, 1440]);
-        let mut plan = Self {
-            native: true,
-            ..Self::fixed(requested)
-        };
+        let mut plan = Self::fixed(requested);
+        let mut bounds = requested;
         for [w, h] in sizes.chain(fallback) {
             plan.detail_height = plan.detail_height.max(h);
-            if tile_pixels(w, h) > tile_pixels(plan.frame[0], plan.frame[1]) {
+            bounds = [bounds[0].max(w), bounds[1].max(h)];
+            if (w >= plan.frame[0] && h >= plan.frame[1])
+                || tile_pixels(w, h) > tile_pixels(plan.frame[0], plan.frame[1])
+            {
                 plan.frame = [w, h];
             }
         }
+        // The viewer allocates frame once and changes the viewport in
+        // place for every size it contains. A portrait/landscape pair
+        // may instead require replacement while both sets are live.
+        // Body depth (4 B/px) and 4x crowd colour and depth (32 B/px)
+        // still track window growth. Keep the extra allowance for unknown
+        // outputs and where these attachments plus one allocator block
+        // could exceed the ordinary transient reserve.
+        let body = tile_pixels(plan.frame[0], plan.frame[1]).saturating_mul(36);
+        plan.may_replace = fallback.is_some() || bounds != plan.frame
+            || body.saturating_add(64 << 20) > TRANSIENT;
         plan
     }
 
@@ -119,7 +130,7 @@ impl DisplayPlan {
     pub(crate) fn budget(self, free: u64) -> Budget {
         let [w, h] = self.frame;
         let mut budget = Budget::new(free, w, h);
-        if self.native {
+        if self.may_replace {
             // Transactional resize holds the previous targets while
             // allocating a replacement. Allow for the 128-pixel growth
             // steps in TraceRenderer, including the fixed recovery lists.
@@ -170,6 +181,26 @@ mod tests {
         assert_eq!(plan.detail_height, 1920);
         let steady = Budget::new(budget.free, 2560, 1440).renderer - TRANSIENT;
         assert!(budget.renderer >= steady + 2560 * 1536 * 136);
+    }
+
+    #[test]
+    fn contained_monitors_use_one_preallocated_frame() {
+        let frame = [2560, 1440];
+        let free = 5_080_000_000;
+        let steady = Budget::new(free, frame[0], frame[1]);
+        for start in [[320, 180], [1600, 900], [2559, 1439], frame] {
+            for sizes in [vec![frame, [1920, 1080]], vec![[1920, 1080], frame]] {
+                let plan = DisplayPlan::native(start, sizes);
+                assert_eq!(plan.frame(), frame);
+                assert_eq!(plan.budget(free).available(), steady.available());
+            }
+        }
+        let unknown = DisplayPlan::native(frame, vec![]);
+        assert!(unknown.budget(free).available() < steady.available());
+        let wider = DisplayPlan::native([3000, 700], vec![frame]);
+        assert!(wider.budget(free).available() < steady.available());
+        let uhd = DisplayPlan::native(frame, vec![[3840, 2160]]);
+        assert!(uhd.budget(free).available() < Budget::new(free, 3840, 2160).available());
     }
 
     #[test]

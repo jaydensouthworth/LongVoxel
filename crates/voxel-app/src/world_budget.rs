@@ -1,6 +1,8 @@
 //! Initial procedural detail and streaming capacity on the device's current heap.
 use anyhow::{ensure, Result};
-use voxel_engine::{place::VoxelBox, renderer::EMISSION_CACHE_BYTES, world::World};
+use voxel_engine::{
+    place::VoxelBox, renderer::EMISSION_CACHE_BYTES, stream::SharedMaterials, world::World,
+};
 use voxel_scene::{Built, OpenOptions, Scene};
 
 mod display;
@@ -81,6 +83,27 @@ fn gb(n: u64) -> f64 {
     n as f64 / 1e9
 }
 
+/// Compact before reserving the world. Use the measured payload savings
+/// when projecting the amount of space other regions may need.
+pub(crate) fn compact(built: &mut Built) -> SharedMaterials {
+    let original = built.world.material_count;
+    let shared = SharedMaterials::compact(&mut built.world, &built.trees);
+    if built.world.material_count < original {
+        built.room[1] *= built.world.material_count as f64 / original as f64;
+    }
+    shared
+}
+
+/// Convert the uploaded normal words once, with room to grow up to
+/// the same node limit as the GPU. The last word may include a spare
+/// halfword. Streamer::from_shared sets the final length in either case.
+pub(crate) fn stream_normals(packed: Vec<u32>, node_cap: u32) -> Vec<u16> {
+    let values = bytemuck::cast_slice(&packed);
+    let mut normals = Vec::with_capacity(values.len().max(node_cap as usize));
+    normals.extend_from_slice(values);
+    normals
+}
+
 fn resident(world: &World) -> [u64; 2] {
     [
         world.nodes.len() as u64,
@@ -127,25 +150,30 @@ pub fn streamed(
     scene: &Scene,
     opt: &OpenOptions,
     device_budget: impl Fn() -> Option<Budget>,
-) -> Result<(Built, Vec<VoxelBox>)> {
+) -> Result<(Built, Vec<VoxelBox>, SharedMaterials)> {
     let Some(budget) = device_budget() else {
-        return scene.build_streamed_voxels(opt);
+        let (mut built, boxes) = scene.build_streamed_voxels(opt)?;
+        let shared = compact(&mut built);
+        return Ok((built, boxes, shared));
     };
     let (cached, complete) = scene.cached_geometry(opt);
     let mut oversized = bytes(cached);
     let bias = opt.quick.unwrap_or(4.0);
-    if oversized <= budget.available() {
+    // Cached bytes describe the unshared pool on disk. Before dropping
+    // a full-detail root, try its resident size with duplicate material
+    // payloads removed. Skip inflating it when the nodes alone cannot fit.
+    if bytes([cached[0], 0]) <= budget.available() {
         let (mut built, boxes) = scene.build_streamed_voxels(opt)?;
+        let full_estimate = bytes(built.room.map(|n| n.min(u32::MAX as f64) as u64));
+        let shared = compact(&mut built);
         let now = device_budget().unwrap_or(budget);
         oversized = bytes(resident(&built.world));
         if oversized <= now.available() {
-            if !built.deferred.is_empty()
-                && bytes(built.room.map(|n| n.min(u32::MAX as f64) as u64)) > now.available()
-            {
+            if !built.deferred.is_empty() && full_estimate > now.available() {
                 log::info!("quick startup: estimated full geometry exceeds the {:.2} GB streaming budget; skipping the background full-cache build", gb(now.available()));
                 built.deferred.clear();
             }
-            return Ok((built, boxes));
+            return Ok((built, boxes, shared));
         }
     }
 
@@ -176,21 +204,22 @@ pub fn streamed(
             coarse.cache_dir.push(".stream-start");
         }
         let (mut built, boxes) = scene.build_streamed_voxels(&coarse)?;
+        // Estimate at the original density, then apply the observed
+        // reduction once to both the initial tree and its projection.
+        let growth = factor.powf(1.85) * 1.05;
+        for (room, known) in built.room.iter_mut().zip(cached) {
+            *room = if complete {
+                known as f64
+            } else {
+                (*room * growth).max(known as f64)
+            };
+        }
+        let shared = compact(&mut built);
         let retained = bytes(resident(&built.world));
         let now = device_budget().unwrap_or(budget);
         if retained <= now.available() {
-            // If a cache was missing, estimate its full-detail size the
-            // same way as the scene's ordinary quick start.
-            let growth = factor.powf(1.85) * 1.05;
-            for (room, known) in built.room.iter_mut().zip(cached) {
-                *room = if complete {
-                    known as f64
-                } else {
-                    (*room * growth).max(known as f64)
-                };
-            }
             log::info!("budgeted startup: resident geometry {:.2} GB; streamer targets the original detail within {:.2} GB", gb(retained), gb(now.available()));
-            return Ok((built, boxes));
+            return Ok((built, boxes, shared));
         }
         // On some scenes permanent prefab tables already fill the heap.
         // Stop once even a radically coarser original cut cannot fit.
@@ -300,6 +329,20 @@ mod tests {
     use voxel_scene::{Overrides, Project, Registry};
 
     #[test]
+    fn uploaded_normals_fit_the_streaming_limit_without_another_allocation() {
+        let packed = vec![0x1234_5678, 0x9abc_0000];
+        for limit in [3, 4, 101] {
+            let mut normals = stream_normals(packed.clone(), limit);
+            let mut expected = bytemuck::cast_slice::<_, u16>(&packed).to_vec();
+            let ptr = normals.as_ptr();
+            normals.resize(limit as usize, 0);
+            expected.resize(limit as usize, 0);
+            assert_eq!(normals, expected);
+            assert_eq!(normals.as_ptr(), ptr);
+        }
+    }
+
+    #[test]
     fn first_lamp_fits_after_launch_or_scene_replacement() {
         // A 1440p visit with the renderer, compositor and crowded street
         // in flight occupied 1.45 GB before binding its first lamp.
@@ -399,9 +442,17 @@ mod tests {
         let coarse_bytes = bytes(resident(&coarse.world));
         assert!(coarse_bytes < full_bytes);
         let open = |free| streamed(&scene, &opt, || Some(Budget { free, renderer: 0, pixels: 0 }));
-        let (normal, _) = open(full_bytes)?;
+        let (normal, _, _) = open(full_bytes)?;
         assert_eq!(normal.world.nodes.len(), full.world.nodes.len());
-        let (limited, boxes) = open((full_bytes + coarse_bytes) / 2)?;
+        // The yard has long runs of identical material blocks. Its disk
+        // size exceeds the budget below, but its complete tree still fits.
+        let packed_bytes = bytes(resident(&normal.world));
+        assert!(coarse_bytes < packed_bytes && packed_bytes < full_bytes);
+        let (exact, exact_boxes, _) = open(packed_bytes)?;
+        assert_eq!(exact.world.nodes.len(), full.world.nodes.len());
+        assert_eq!(bytes(resident(&exact.world)), packed_bytes);
+        assert_eq!(exact_boxes, authored);
+        let (limited, boxes, _) = open(packed_bytes - 1)?;
         assert_eq!(bytes(resident(&limited.world)), coarse_bytes);
         assert_eq!(limited.info.corners, full.info.corners);
         assert_eq!(limited.info.far_size, full.info.far_size);

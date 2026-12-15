@@ -383,6 +383,29 @@ pub fn aabb_dist(anchor: &[f64; 3], o: [i64; 3], s: i64) -> f64 {
     d2.sqrt()
 }
 
+// Publish the two diagnostics together at the end of a sibling run.
+// Adjacent cells share no data with other generator threads. Bouncing a
+// pair of global cache lines for each one serialises otherwise local work.
+// Each recursive level owns its counter, so progress and cancellation
+// still see all but the current groups, at most 64 children per level.
+#[derive(Default)]
+struct BuildCounts {
+    classified: u64,
+    sampled: u64,
+}
+
+impl Drop for BuildCounts {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if self.classified != 0 {
+            CLASSIFY_CALLS.fetch_add(self.classified, Relaxed);
+        }
+        if self.sampled != 0 {
+            SAMPLE_CALLS.fetch_add(self.sampled, Relaxed);
+        }
+    }
+}
+
 /// Build the subtree of one region for the anchor in `p`.
 ///
 /// `budget` bounds how many levels may be subdivided below this node before
@@ -396,6 +419,19 @@ pub(crate) fn build_node(
     size: i64,
     budget: u32,
     stop: Option<&AtomicBool>,
+) -> Option<BNode> {
+    build_counted(src, p, reg, origin, size, budget, stop, &mut BuildCounts::default())
+}
+
+fn build_counted(
+    src: &dyn VoxelSource,
+    p: &BuildParams,
+    reg: &MaterialRegistry,
+    origin: [i64; 3],
+    size: i64,
+    budget: u32,
+    stop: Option<&AtomicBool>,
+    counts: &mut BuildCounts,
 ) -> Option<BNode> {
     if stop.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
         return None;
@@ -415,7 +451,7 @@ pub(crate) fn build_node(
     }
     // size-4 nodes skip classify: sample_block below decides emptiness anyway
     if size > 4 {
-        CLASSIFY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        counts.classified += 1;
         match src.classify(origin, size) {
             RegionClass::Empty => return None,
             RegionClass::Solid(m) => {
@@ -431,7 +467,8 @@ pub(crate) fn build_node(
         }
     }
     if size == 4 || budget == 0 || lod_cut(&p.anchor_vox, p.gen_angle, origin, size) {
-        return sample_cut(src, reg, origin, size);
+        counts.sampled += 1;
+        return sample(src, reg, origin, size);
     }
     subdivide(src, p, reg, origin, size, budget, stop)
 }
@@ -465,6 +502,37 @@ pub(crate) fn top_mean(mask: u64, colour: impl Fn(usize) -> Option<[f32; 3]>) ->
         }
     }
     (n > 0).then(|| acc.map(|a| a / n as f32))
+}
+
+/// A block's children arrive in increasing mask order. Within a vertical
+/// column this is bottom to top, so the last opaque cell is the only
+/// one that contributes to the block's colour. Keep a one-based index
+/// into either the sampled cells or the compacted children.
+#[derive(Default)]
+struct ColumnTops([u8; 16]);
+
+impl ColumnTops {
+    fn show(&mut self, bit: usize, index: usize) {
+        self.0[(bit & 3) | ((bit >> 2) & 12)] = (index + 1) as u8;
+    }
+
+    /// For nonempty blocks with at least one opaque cell, in the same
+    /// column order as top_mean so rounding stays identical.
+    fn mean(&self, colour: impl Fn(usize) -> [f32; 3]) -> [f32; 3] {
+        let mut sum = [0.0; 3];
+        let mut n = 0;
+        for &i in &self.0 {
+            if i != 0 {
+                let c = colour(usize::from(i - 1));
+                for k in 0..3 {
+                    sum[k] += c[k];
+                }
+                n += 1;
+            }
+        }
+        debug_assert!(n > 0);
+        sum.map(|v| v / n as f32)
+    }
 }
 
 /// Sample a region as one 4x4x4 block of cells `size / 4`.
@@ -523,7 +591,7 @@ fn sample(
     let mut compact = [0u8; 64 + 8];
     let mut len = 0;
     let mut sway_mask = 0u64;
-    let mut acc = [0f32; 3];
+    let mut tops = ColumnTops::default();
     let mut foliage = 0u32;
     let (mut clear, mut clear_mat) = (0u32, 0u8);
     let mut left = mask;
@@ -531,15 +599,13 @@ fn sample(
         let bit = left.trailing_zeros() as usize;
         left &= left - 1;
         let material = mats[bit];
-        let c = albedo_f(reg, material);
-        acc[0] += c[0];
-        acc[1] += c[1];
-        acc[2] += c[2];
         let class = class_of(reg, material);
         foliage += (class & CLASS_FOLIAGE) as u32;
         if class & CLASS_CLEAR != 0 {
             clear += 1;
             clear_mat = material;
+        } else {
+            tops.show(bit, bit);
         }
         // Only true voxels move in the wind.
         if cell == 1 && reg.sways(material) {
@@ -574,8 +640,7 @@ fn sample(
         avg: if mostly_clear {
             clear_avg(clear_mat)
         } else {
-            top_mean(mask, |bit| (!reg.is_transparent(mats[bit])).then(|| albedo_f(reg, mats[bit])))
-                .unwrap_or([acc[0] / n, acc[1] / n, acc[2] / n])
+            tops.mean(|bit| albedo_f(reg, mats[bit]))
         },
         normal,
     })
@@ -607,10 +672,7 @@ pub(crate) fn subdivide(
         }
         SAMPLE_CALLS.fetch_add(u64::from(may_hold.count_ones()), std::sync::atomic::Ordering::Relaxed);
     }
-    let build_child = |i: usize| -> Option<BNode> {
-        if may_hold >> i & 1 == 0 {
-            return None;
-        }
+    let build_child = |i: usize, counts: &mut BuildCounts| -> Option<BNode> {
         let (cx, cy, cz) = ((i & 3) as i64, ((i >> 2) & 3) as i64, ((i >> 4) & 3) as i64);
         let o = [
             origin[0] + cx * cell,
@@ -622,7 +684,7 @@ pub(crate) fn subdivide(
         }
         // an unlimited budget stays unlimited
         let child_budget = if budget == u32::MAX { u32::MAX } else { budget - 1 };
-        build_node(src, p, reg, o, cell, child_budget, stop)
+        build_counted(src, p, reg, o, cell, child_budget, stop, counts)
     };
     // Parallel fan-out wherever a child subtree is big enough to be worth a
     // task. LOD concentrates nearly all work in the few nodes around the
@@ -630,12 +692,29 @@ pub(crate) fn subdivide(
     let held_to = Some((p, origin, size));
     if size >= PAR_MIN_SIZE && budget == u32::MAX {
         use rayon::prelude::*;
-        let results: Vec<_> = (0..64usize).into_par_iter().map(build_child).collect();
-        assemble(reg, results, held_to)
+        let results: Vec<_> = (0..64usize).into_par_iter().map(|i| {
+            if may_hold >> i & 1 != 0 {
+                build_child(i, &mut BuildCounts::default())
+            } else {
+                None
+            }
+        }).collect();
+        assemble(reg, results.into_iter().enumerate(), held_to)
     } else {
-        // Consume each child immediately. In sparse terrain allocating
-        // a full second array of 64 BNodes dwarfed the surviving records.
-        assemble(reg, (0..64usize).map(build_child), held_to)
+        // Sources can rule out most children at once. Keep the original
+        // bit positions when skipping them so that both the output mask
+        // and the order used to sum colours and normals stay unchanged.
+        let mut counts = BuildCounts::default();
+        let mut left = may_hold;
+        let children = std::iter::from_fn(|| {
+            if left == 0 {
+                return None;
+            }
+            let i = left.trailing_zeros() as usize;
+            left &= left - 1;
+            Some((i, build_child(i, &mut counts)))
+        });
+        assemble(reg, children, held_to)
     }
 }
 
@@ -652,16 +731,19 @@ pub(crate) const FACE_CELLS: [u64; 6] = [
 /// One interior node from its 64 child regions' results.
 /// (`held_to`: the anchor and angle the block is built for, and where it
 /// is - what a block made one of its parts has to be fine enough for.)
-fn assemble(reg: &MaterialRegistry, results: impl IntoIterator<Item = Option<BNode>>, held_to: Option<(&BuildParams, [i64; 3], i64)>) -> Option<BNode> {
+fn assemble(
+    reg: &MaterialRegistry,
+    results: impl IntoIterator<Item = (usize, Option<BNode>)>,
+    held_to: Option<(&BuildParams, [i64; 3], i64)>,
+) -> Option<BNode> {
     let mut mask = 0u64;
     let mut children = Vec::new();
-    let mut acc = [0f32; 3];
+    let mut tops = ColumnTops::default();
     let mut nsum = [0.0f32; 3];
     let mut foliage = 0u32;
     let (mut clear, mut clear_mat) = (0u32, 0u8);
-    let mut shown = [None; 64];
     let mut classes = 0;
-    for (i, r) in results.into_iter().enumerate() {
+    for (i, r) in results {
         if let Some(child) = r {
             mask |= 1u64 << i;
             classes |= child.class();
@@ -675,12 +757,7 @@ fn assemble(reg: &MaterialRegistry, results: impl IntoIterator<Item = Option<BNo
                     clear_mat = m;
                 }
             } else {
-                // (a transparent child's colour is not a colour)
-                let a = child.avg();
-                acc[0] += a[0];
-                acc[1] += a[1];
-                acc[2] += a[2];
-                shown[i] = Some(a);
+                tops.show(i, children.len());
             }
             let cn = child.normal();
             nsum[0] += cn[0];
@@ -695,11 +772,10 @@ fn assemble(reg: &MaterialRegistry, results: impl IntoIterator<Item = Option<BNo
     }
     let n = children.len() as f32;
     let mostly_clear = clear as f32 * 2.0 > n;
-    let opaque = (n - clear as f32).max(1.0);
     let avg = if mostly_clear {
         clear_avg(clear_mat)
     } else {
-        top_mean(mask, |bit| shown[bit]).unwrap_or([acc[0] / opaque, acc[1] / opaque, acc[2] / opaque])
+        tops.mean(|rank| children[rank].avg())
     };
     let class = if foliage as f32 * 2.0 > n { CLASS_FOLIAGE } else { 0 }
         | if mostly_clear { CLASS_CLEAR } else { 0 }
@@ -1643,6 +1719,113 @@ mod leaf_material_tests {
         }
         let params = BuildParams { depth: 1, anchor_vox: [0.0; 3], gen_angle: 0.0, prefabs: None };
         build_world(&Fault, &params, &MaterialRegistry::new());
+    }
+
+    #[test]
+    fn sparse_subdivision_retains_original_bits_and_sample_order() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        const TEST: u64 = 1 | 1 << 3 | 1 << 17 | 1 << 63;
+        struct Sparse {
+            cell: i64,
+            visited: AtomicU64,
+        }
+        impl VoxelSource for Sparse {
+            fn classify(&self, _: [i64; 3], _: i64) -> RegionClass {
+                RegionClass::Mixed
+            }
+
+            fn child_mask(&self, _: [i64; 3], _: i64) -> u64 {
+                TEST
+            }
+
+            fn sample_block(&self, p: [i64; 3], _: i64, mats: &mut [u8; 64], _: &mut [f32; 3]) -> u64 {
+                let [x, y, z] = p.map(|a| a / self.cell);
+                let bit = x + 4 * y + 16 * z;
+                let m = 1u64 << bit;
+                assert_eq!(self.visited.fetch_or(m, Relaxed) & m, 0);
+                mats.fill(bit as u8 + 1);
+                if bit == 17 { 0 } else { u64::MAX }
+            }
+        }
+
+        let params = BuildParams { depth: 0, anchor_vox: [1e12; 3], gen_angle: 1., prefabs: None };
+        let reg = MaterialRegistry::new();
+        for (size, budget) in [(16, 1), (64, 1), (PAR_MIN_SIZE, u32::MAX)] {
+            let source = Sparse { cell: size / 4, visited: AtomicU64::new(0) };
+            let node = subdivide(&source, &params, &reg, [0; 3], size, budget, None);
+            assert_eq!(source.visited.load(Relaxed), TEST);
+            let Some(BNode::Inner { children, mask, .. }) = node else { panic!("expected sparse interior") };
+            assert_eq!(mask, TEST ^ (1 << 17));
+            let mats: Vec<_> = children.iter().map(|node| match node {
+                BNode::Homog { material, .. } => *material,
+                _ => panic!("expected homogeneous children"),
+            }).collect();
+            assert_eq!(mats, [1, 4, 64]);
+        }
+    }
+
+    #[test]
+    fn count_only_the_work_a_child_reaches_before_cancellation() {
+        let reg = MaterialRegistry::new();
+        let params = BuildParams { depth: 0, anchor_vox: [0.; 3], gen_angle: 0., prefabs: None };
+        let src = TwoCells([2, 3]);
+        let mut counts = BuildCounts::default();
+        let mut run = |size, stop| {
+            build_counted(&src, &params, &reg, [0; 3], size, 0, Some(&AtomicBool::new(stop)), &mut counts)
+        };
+        assert!(run(16, false).is_some());
+        assert!(run(4, false).is_some());
+        assert!(run(64, true).is_none());
+        assert_eq!((counts.classified, counts.sampled), (1, 2));
+    }
+
+    #[test]
+    fn column_tops_match_the_reference_sum_for_both_index_spaces() {
+        // Distinct low-order fractions make any change in the addition
+        // order visible when the result is compared bit for bit.
+        let colour = |bit: usize| {
+            [0.013_f32, 0.017, 0.019].map(|f| (f * (bit + 1) as f32).fract())
+        };
+        let mut state = 0x3774_a51e_7e19_4a5du64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for round in 0..4096 {
+            let mask = match round {
+                0..64 => 1 << round,
+                64..128 => u64::MAX,
+                _ => next(),
+            };
+            let clear: u64 = match round {
+                0..=64 => 0,
+                65..128 => !(1 << (round - 64)),
+                _ => next(),
+            };
+            let Some(expected) = top_mean(mask, |bit| {
+                (clear & (1 << bit) == 0).then(|| colour(bit))
+            }) else {
+                continue;
+            };
+            let mut cells = ColumnTops::default();
+            let mut children = ColumnTops::default();
+            let mut compact = Vec::new();
+            for bit in 0..64 {
+                if mask & (1 << bit) == 0 {
+                    continue;
+                }
+                if clear & (1 << bit) == 0 {
+                    cells.show(bit, bit);
+                    children.show(bit, compact.len());
+                }
+                compact.push(colour(bit));
+            }
+            assert_eq!(cells.mean(colour), expected);
+            assert_eq!(children.mean(|i| compact[i]), expected);
+        }
     }
 
     struct TwoCells([u8; 2]);

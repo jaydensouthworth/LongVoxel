@@ -32,6 +32,9 @@
 //! where a caller says a place of the world (`Streamer::rebuild`,
 //! `clearance_vox`, `submerged`).
 
+mod materials;
+pub use materials::SharedMaterials;
+
 mod probe;
 use probe::{uniform_cut, ProbeCut, SlotCache, Slots};
 
@@ -392,8 +395,8 @@ struct NodeAlloc {
     /// For each page, the longest run of free units in it.
     run: Vec<u16>,
     /// The pages whose longest run is 2^k units or more but under
-    /// 2^(k+1), for k = 0..=6 (the last: 64 or more, room for anything).
-    by_run: [PageSet; 7],
+    /// 2^(k+1). The last class also contains all larger runs.
+    by_run: [PageSet; RUN_CLASSES],
     /// log2 of a page's units.
     shift: u32,
     /// The end of the highest block ever given out.
@@ -453,7 +456,7 @@ impl NodeAlloc {
     }
 
     fn class(run: u16) -> Option<usize> {
-        (run > 0).then(|| (15 - run.leading_zeros() as usize).min(6))
+        (run > 0).then(|| (15 - run.leading_zeros() as usize).min(RUN_CLASSES - 1))
     }
 
     /// The shortest run of at least `n` free units in `page` (where it
@@ -570,7 +573,7 @@ impl NodeAlloc {
     }
 
     fn alloc(&mut self, n: usize, hint: u32) -> Option<u32> {
-        debug_assert!((1..=64).contains(&n));
+        debug_assert!((1..=MAX_UNITS).contains(&n));
         // A small material buffer can have no complete units. Also
         // avoid searching every page on each miss in a full pool.
         if n > self.cap.saturating_sub(self.used) {
@@ -585,7 +588,7 @@ impl NodeAlloc {
         }
         // else the nearest page with room: of the classes whose pages are
         // sure to hold n units, or of the one below them, if its run does
-        let sure = ((usize::BITS - (n - 1).leading_zeros()) as usize).min(6); // ceil(log2 n)
+        let sure = (usize::BITS - (n - 1).leading_zeros()) as usize; // ceil(log2 n)
         let mut best: Option<usize> = None;
         let mut nearer = |page: usize| {
             if best.is_none_or(|b| page.abs_diff(p) < b.abs_diff(p)) {
@@ -635,8 +638,16 @@ impl NodeAlloc {
 /// Bytes in a unit of the material buffer's space.
 const MAT_UNIT: usize = 64;
 
-/// Space for leaves' materials (a byte a voxel), in runs of up to 4096
-/// bytes: the leaves of one block get one run, in the order they hang in
+// Each of the 64 raw leaves in a child block can have a full set
+// of 64 material bytes and its own 64-bit wind mask. Include an
+// upper run class so requests beyond 64 units do not mistake a
+// nearby 64-unit hole for a sufficiently large free run.
+const MAX_MAT_BYTES: usize = 64 * (64 + std::mem::size_of::<u64>());
+const MAX_UNITS: usize = MAX_MAT_BYTES.div_ceil(MAT_UNIT);
+const RUN_CLASSES: usize = MAX_UNITS.next_power_of_two().ilog2() as usize + 1;
+
+/// Space for leaves' materials, in runs of up to MAX_MAT_BYTES bytes:
+/// the leaves of one block get one run, in the order they hang in
 /// it, as near as there is room to where their parent's materials were.
 ///
 /// A ray that hits reads one byte here, and the rays beside it read the
@@ -702,9 +713,9 @@ impl MatAlloc {
         self.units.used * MAT_UNIT + if short { self.tail } else { 0 }
     }
 
-    /// `n` bytes (1..=4096) near byte `hint`.
+    /// `n` bytes (1..=MAX_MAT_BYTES) near byte `hint`.
     fn alloc(&mut self, n: usize, hint: u32) -> Option<u32> {
-        debug_assert!((1..=64 * MAT_UNIT).contains(&n));
+        debug_assert!((1..=MAX_MAT_BYTES).contains(&n));
         let k = n.div_ceil(MAT_UNIT);
         let at = match self.units.alloc(k, hint / MAT_UNIT as u32) {
             Some(at) => at as usize,
@@ -1009,6 +1020,39 @@ impl Task {
         ((self.kids | self.probes).count_ones() as usize).max(1)
     }
 
+    /// Expand a grouped task directly into its final output slots.
+    /// Visit four heights at each X/Z before moving to the next column.
+    fn expand(self, out: &mut Vec<(Task, Option<BNode>)>) {
+        if self.kind != Kind::RefineKids {
+            out.push((self, None));
+            return;
+        }
+        for i in 0..64u32 {
+            let bit = (i & 48) | ((i & 3) << 2) | ((i >> 2) & 3);
+            if (self.kids | self.probes) & (1 << bit) == 0 {
+                continue;
+            }
+            let missing = self.probes & (1 << bit) != 0;
+            let child = Task {
+                key: self.key.child(bit),
+                kind: if missing { Kind::Probe } else { Kind::Refine },
+                levels: if missing { u32::MAX } else { self.levels },
+                kids: 0,
+                probes: 0,
+                ..self
+            };
+            out.push((child, None));
+        }
+    }
+
+    /// Neighbours can reuse one horizontal survey. Limit the run to
+    /// sixteen aligned heights so a single tower cannot pin a worker.
+    fn same_column(&self, other: &Self) -> bool {
+        let (a, b) = (self.key, other.key);
+        a.tree == b.tree && a.size == b.size && a.origin[0] == b.origin[0] && a.origin[2] == b.origin[2]
+            && (((a.origin[1] ^ b.origin[1]) as u64) >> a.size.trailing_zeros()) < 16
+    }
+
     /// Keep the children actually met by rays plus their face neighbours
     /// in this batch. A neighbouring probe may be the continuation of
     /// the same surface. The remaining siblings keep their place in
@@ -1028,6 +1072,86 @@ impl Task {
         self.probes &= keep;
         (later.kids | later.probes != 0).then_some(later)
     }
+}
+
+/// Collect enough candidates for several passes. While an overdue
+/// surface is visible the worker builds at most two base batches per
+/// pass. A shortlist sized for the uncapped batch would trigger a walk
+/// of the whole backlog just when the next correction matters most.
+struct RefinementWindow {
+    full: bool,
+    keep: bool,
+    limit: usize,
+}
+
+impl RefinementWindow {
+    fn new(batch: usize, overdue: bool, pending: usize, listed: usize, fresh: usize, skipped: u32) -> Self {
+        let horizon = if overdue { batch.min(2 * BATCH) } else { batch };
+        let limit = 4 * horizon;
+        // Reading by key pays only for a small fraction of the map.
+        // Even under sustained demand, refresh the whole ranking at
+        // least once every five passes and after exhausting the list.
+        let keep = pending > 3 * limit;
+        let full = !keep || skipped >= 4 || listed < 2 * horizon || listed + fresh > pending / 3;
+        Self { full, keep, limit }
+    }
+
+    fn candidates<'a>(
+        &self,
+        pending: &'a KeyMap,
+        listed: &[Key],
+        fresh: &[Key],
+        seen: &SlotMap,
+    ) -> Vec<(&'a Task, Option<f32>)> {
+        if self.full {
+            return pending.values().map(|t| (t, None)).collect();
+        }
+        // A camera turn can expose a block that missed the last cut.
+        // Reconsider ray hits and their parents immediately. Skip their
+        // old list entries so persistent hits cannot grow duplicates.
+        let mut candidates = Vec::with_capacity(listed.len() + fresh.len() + seen.len());
+        let unseen = listed.iter().chain(fresh).filter(|k| !seen.contains_key(k));
+        for key in unseen.chain(seen.keys()) {
+            if let Some(task) = pending.get(key) {
+                candidates.push((task, None));
+            }
+        }
+        candidates
+    }
+}
+
+/// Score in place without copying entire tasks or mutating the pending
+/// map. Preserve iteration order through the parallel step. A missing
+/// score means the camera has moved past that task.
+fn score_refinements(
+    candidates: &mut [(&Task, Option<f32>)],
+    pool: &rayon::ThreadPool,
+    score: impl Fn(&Task) -> Option<(f32, f32, bool)> + Sync,
+) -> (bool, f32) {
+    use rayon::prelude::*;
+    let chunk = |tasks: &mut [(&Task, Option<f32>)]| {
+        let mut behind = false;
+        let mut worst = 1.0f32;
+        for (task, value) in tasks {
+            if let Some((priority, pixels, urgent)) = score(task) {
+                *value = Some(priority);
+                behind |= urgent;
+                worst = worst.max(pixels);
+            } else {
+                *value = None;
+            }
+        }
+        (behind, worst)
+    };
+    if candidates.len() < 16 * 1024 {
+        return chunk(candidates);
+    }
+    pool.install(|| {
+        candidates.par_chunks_mut(2048).map(chunk).reduce(
+            || (false, 1.0f32),
+            |a, b| (a.0 || b.0, a.1.max(b.1)),
+        )
+    })
 }
 
 /// Counters the application can show.
@@ -1193,6 +1317,12 @@ impl Streamer {
     /// the actual build cut at `built_for`, including any coarser quick
     /// start. Unknown or partially edited snapshots should use `new`.
     pub fn from_generated(init: StreamInit, angles: Vec<f64>) -> Self {
+        Self::from_shared(init, angles, SharedMaterials::default())
+    }
+
+    /// Start with the immutable material prefix produced by
+    /// [SharedMaterials::compact] on this same joined world.
+    pub fn from_shared(init: StreamInit, angles: Vec<f64>, shared_materials: SharedMaterials) -> Self {
         let near_root_size = init.trees[0].size() as u64;
         // Each tree's content goes behind a window with its corner where
         // the tree was built. From here on the trees' sources are these.
@@ -1248,6 +1378,7 @@ impl Streamer {
             // (pages of 4096 nodes: 64 kB)
             node_alloc: NodeAlloc::new(used, init.node_cap, 12),
             mat_alloc: MatAlloc::new(init.mats_used, init.mat_cap),
+            shared_materials,
             lists: Default::default(),
             mats_per_node: init.mat_cap as f64 / init.node_cap as f64,
             tops: vec![i64::MIN; trees.len()],
@@ -2392,6 +2523,7 @@ struct Worker {
     normals: Vec<u16>,
     node_alloc: NodeAlloc,
     mat_alloc: MatAlloc,
+    shared_materials: SharedMaterials,
     /// Scratch for `apply`: what a task took and what it replaces.
     lists: [Vec<(u32, usize)>; 4],
     /// The material buffer's size against the node buffer's: where to
@@ -3039,62 +3171,33 @@ impl Worker {
                 let [x, y, z] = t.key.origin;
                 (t.key.tree, t.key.size, z, x, y)
             });
-            let results: Vec<(Task, Option<BNode>)> = batch
-                .into_par_iter()
-                .with_max_len(16)
-                .flat_map_iter(|t| {
-                    let tree = &trees[t.key.tree as usize];
-                    let params = BuildParams {
-                        depth: tree.depth,
-                        anchor_vox: tree.anchor(cam),
-                        gen_angle: ga,
-                        prefabs: tree.prefabs.clone(),
-                    };
-                    if t.kind == Kind::RefineKids {
-                        // each child named, as a refinement of its own
-                        return (0..64u32)
-                            // Y varies fastest to reuse vertical spans in the source.
-                            .map(|i| (i & 48) | (i & 3) << 2 | ((i >> 2) & 3))
-                            .filter(|b| (t.kids | t.probes) >> b & 1 == 1)
-                            .map(|b| {
-                                let missing = t.probes >> b & 1 != 0;
-                                let key = t.key.child(b);
-                                let kid = Task {
-                                    key,
-                                    kind: if missing { Kind::Probe } else { Kind::Refine },
-                                    levels: if missing { u32::MAX } else { t.levels },
-                                    kids: 0,
-                                    probes: 0,
-                                    ..t
-                                };
-                                let node = if missing {
-                                    slots.build(&kid, tree.source.as_ref(), &params, reg)
-                                } else {
-                                    subdivide(tree.source.as_ref(), &params, reg, key.origin, key.size, kid.levels, None)
-                                };
-                                (kid, node)
-                            })
-                            .collect::<Vec<_>>();
-                    }
-                    let node = match t.kind {
+            let params: Vec<_> = trees.iter().map(|tree| BuildParams {
+                depth: tree.depth,
+                anchor_vox: tree.anchor(cam),
+                gen_angle: ga,
+                prefabs: tree.prefabs.clone(),
+            }).collect();
+            // Allocate the result array once. Splitting between vertical
+            // runs keeps each column local without serialising a whole
+            // sibling mask on one thread. Workers fill disjoint slots,
+            // so landing still sees the same child-before-ancestor order.
+            let mut results = Vec::with_capacity(batch.iter().map(Task::blocks).sum());
+            for task in batch {
+                task.expand(&mut results);
+            }
+            results.par_chunk_by_mut(|a, b| a.0.same_column(&b.0)).for_each(|column| {
+                for (task, result) in column {
+                    let i = task.key.tree as usize;
+                    let source = trees[i].source.as_ref();
+                    let key = task.key;
+                    *result = match task.kind {
                         Kind::RefineKids => unreachable!(),
-                        Kind::Refine => subdivide(
-                            tree.source.as_ref(),
-                            &params,
-                            reg,
-                            t.key.origin,
-                            t.key.size,
-                            t.levels,
-                            None,
-                        ),
-                        Kind::Coarsen => {
-                            sample_cut(tree.source.as_ref(), reg, t.key.origin, t.key.size)
-                        }
-                        Kind::Probe | Kind::Rebuild => slots.build(&t, tree.source.as_ref(), &params, reg),
+                        Kind::Refine => subdivide(source, &params[i], reg, key.origin, key.size, task.levels, None),
+                        Kind::Coarsen => sample_cut(source, reg, key.origin, key.size),
+                        Kind::Probe | Kind::Rebuild => slots.build(task, source, &params[i], reg),
                     };
-                    vec![(t, node)]
-                })
-                .collect();
+                }
+            });
             shared.stats.gen_us.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
             let _ = tx.send(results);
         });
@@ -3267,13 +3370,13 @@ impl Worker {
                     for c in cells_of(b) {
                         in_block[slot(c)] = true;
                     }
-                    Self::collect(&nodes, &links, i2, &mut gone_nodes, &mut gone_mats);
+                    self.collect(&nodes, &links, i2, &mut gone_nodes, &mut gone_mats);
                 }
             }
         } else {
             // (a tree that is one block)
             in_block.fill(true);
-            Self::collect(&nodes, &links, root, &mut gone_nodes, &mut gone_mats);
+            self.collect(&nodes, &links, root, &mut gone_nodes, &mut gone_mats);
         }
         // The top as it will be. For each third-level slot: the record
         // that comes to it, if one does; and whether it is to be built
@@ -3372,7 +3475,7 @@ impl Worker {
         for i in 0..4096 {
             let c = cell_of(i);
             if let (Some(idx), false) = (have[i], inside([c[0] - by[0], c[1] - by[1], c[2] - by[2]])) {
-                Self::collect(&nodes, &links, idx, &mut gone_nodes, &mut gone_mats);
+                self.collect(&nodes, &links, idx, &mut gone_nodes, &mut gone_mats);
             }
         }
         for (o, n) in old_top.into_iter().chain(gone_nodes) {
@@ -3760,18 +3863,11 @@ impl Worker {
                             by_rule *= 4;
                         }
                         // ... and the cells of the level it was sent to
-                        let sent_to = if t.levels >= 24 { 1 } else { (t.key.size >> (2 * (t.levels + 1))).max(1) };
+                        let sent_to = ProbeCut::floor(&t);
                         let with = by_rule.max(sent_to);
                         let (parent, bit) = t.key.parent_slot();
-                        if t.levels == u32::MAX && t.key.size / 4 >= tree.source.keeps_from() {
-                            // The diagonal overestimates the far distance,
-                            // so any proof made here is conservative.
-                            let far = d + 3f64.sqrt() * t.key.size as f64;
-                            if let Some(level) = uniform_cut(d * ga, far * ga, (t.key.size / 4) as f64) {
-                                self.slots.record(parent, bit, level);
-                            } else if t.key.size >= 64 && d * ga <= (t.key.size / 4) as f64 {
-                                self.slots.mixed(t.key, tree.anchor(built_for), ga);
-                            }
+                        if t.key.size >= 1024 || t.key.size / 4 >= tree.source.keeps_from() {
+                            self.slots.remember_empty(t.key, tree.anchor(built_for), ga, sent_to);
                         }
                         let known = self.emptied.get(&parent).is_some_and(|m| m & bit != 0);
                         if with <= 1 || tree.source.kept_empty(t.key.origin, t.key.size) {
@@ -4381,14 +4477,17 @@ impl Worker {
         let seen_slots = |key: &Key| {
             met[0].get(key).copied().unwrap_or_default() | met[1].get(key).copied().unwrap_or_default()
         };
-        let mut behind = false;
         // how the camera moves (metres a second)
         let vel = shared.motion.lock().unwrap().felt();
-        // None: no longer needed. Otherwise the pixels its cells span on
-        // screen now, if it is in view (else 0).
-        let mut rescore = |t: &mut Task| -> Option<f32> {
+        let window = RefinementWindow::new(
+            batch_size, self.was_behind && !starved && !reserve, self.pending.len(),
+            self.shortlist.len(), self.fresh.len(), self.since_scan,
+        );
+        // Current priority, pixels across on screen (only reported by a
+        // full scan), and whether a ray saw an overdue refinement.
+        let rescore = |t: &Task| -> Option<(f32, f32, bool)> {
             if !matches!(t.kind, Kind::Refine | Kind::RefineKids | Kind::Probe) || t.cell <= 0.0 {
-                return Some(0.0);
+                return Some((t.prio, 0.0, false));
             }
             let tree = &trees[t.key.tree as usize];
             let a = &anchors[t.key.tree as usize];
@@ -4412,15 +4511,15 @@ impl Worker {
                 }
                 None => true,
             };
-            t.prio = px as f32 * if seen { 1.0 } else { 0.4 };
+            let mut priority = px as f32 * if seen { 1.0 } else { 0.4 };
             let observed = if t.kind == Kind::RefineKids {
                 seen_slots(&t.key) & t.kids != 0
             } else {
                 met[0].contains_key(&t.key) || met[1].contains_key(&t.key)
             };
+            let urgent = observed && seen && px > 1.25 && (t.kind == Kind::Refine || t.kids != 0);
             if observed {
-                behind |= seen && px > 1.25 && (t.kind == Kind::Refine || t.kids != 0);
-                t.prio *= SEEN_FIRST;
+                priority *= SEEN_FIRST;
             }
             if len > 0.0 {
                 // How fast it turns about the eye as the camera flies
@@ -4430,64 +4529,35 @@ impl Worker {
                 let along = (vel[0] * v[0] + vel[1] * v[1] + vel[2] * v[2]) / len;
                 let across2 = (vel[0] * vel[0] + vel[1] * vel[1] + vel[2] * vel[2] - along * along).max(0.0);
                 let turn = across2.sqrt() * u / len;
-                t.prio /= 1.0 + (turn * PASSING_S) as f32;
+                priority /= 1.0 + (turn * PASSING_S) as f32;
             }
-            if !seen {
-                return Some(0.0);
-            }
-            let d_now = aabb_dist(&eyes[t.key.tree as usize], t.key.origin, t.key.size);
-            Some((t.cell as f64 / (d_now * ga).max(1e-9)) as f32)
+            let pixels = if seen && window.full {
+                let d_now = aabb_dist(&eyes[t.key.tree as usize], t.key.origin, t.key.size);
+                (t.cell as f64 / (d_now * ga).max(1e-9)) as f32
+            } else {
+                0.0
+            };
+            Some((priority, pixels, urgent))
         };
-        let by_prio = |a: &Task, b: &Task| b.prio.partial_cmp(&a.prio).unwrap();
-        // All of it is read through only every few passes: in between, the
-        // best of the last reading and whatever has turned up since stand
-        // in for it (priorities change by the metres the camera moves in a
-        // pass; the order of a backlog does not turn over that fast).
-        const SHORTLIST: usize = 8;
-        // Reading most of the table by key is several times slower
-        // than walking it in order. Only materialise a shortlist when
-        // it will actually be short compared with the backlog.
-        let keep_list = self.pending.len() > 3 * SHORTLIST * batch_size;
-        let full = !keep_list
-            || self.since_scan >= 4
-            || self.shortlist.len() < batch_size * 3
-            || self.shortlist.len() + self.fresh.len() > self.pending.len() / 3;
-        let mut refine: Vec<Task>;
-        let mut stale: Vec<Key> = Vec::new();
-        if full {
-            self.since_scan = 0;
-            refine = Vec::with_capacity(self.pending.len());
-            let mut worst = 1.0f32;
-            for t in self.pending.values() {
-                let mut t = *t;
-                match rescore(&mut t) {
-                    None => stale.push(t.key),
-                    Some(on_screen) => {
-                        worst = worst.max(on_screen);
-                        refine.push(t);
-                    }
-                }
+        let mut ranked = window.candidates(&self.pending, &self.shortlist, &self.fresh, &met[0]);
+        let (behind, worst) = score_refinements(&mut ranked, pool, rescore);
+        let mut stale = Vec::new();
+        ranked.retain(|(task, priority)| {
+            if priority.is_none() {
+                stale.push(task.key);
             }
-            shared
-                .stats
-                .worst_px_milli
-                .store((worst.min(1e6) * 1000.0) as u64, Ordering::Relaxed);
-            if refine.len() > batch_size * SHORTLIST {
-                refine.select_nth_unstable_by(batch_size * SHORTLIST, by_prio);
-                refine.truncate(batch_size * SHORTLIST);
+            priority.is_some()
+        });
+        let by_prio = |a: &(&Task, Option<f32>), b: &(&Task, Option<f32>)| b.1.partial_cmp(&a.1).unwrap();
+        if window.full {
+            self.since_scan = 0;
+            shared.stats.worst_px_milli.store((worst.min(1e6) * 1000.0) as u64, Ordering::Relaxed);
+            if ranked.len() > window.limit {
+                ranked.select_nth_unstable_by(window.limit, by_prio);
+                ranked.truncate(window.limit);
             }
         } else {
             self.since_scan += 1;
-            refine = Vec::with_capacity(self.shortlist.len() + self.fresh.len());
-            for k in self.shortlist.iter().chain(self.fresh.iter()) {
-                if let Some(t) = self.pending.get(k) {
-                    let mut t = *t;
-                    match rescore(&mut t) {
-                        None => stale.push(t.key),
-                        Some(_) => refine.push(t),
-                    }
-                }
-            }
         }
         // Visible cells more than a quarter over budget are waiting.
         // Deliver these in shorter batches, so the first corrections
@@ -4500,17 +4570,20 @@ impl Worker {
         };
         self.was_behind = behind;
         self.fresh.clear();
+        // Only the head is needed in order. Keep entries past it too:
+        // validation against the live tree can exhaust the entire head.
+        let head = ranked.len().min(batch_size * 2);
+        if head < ranked.len() {
+            ranked.select_nth_unstable_by(head, by_prio);
+        }
+        ranked[..head].sort_unstable_by(by_prio);
+        let mut refine: Vec<Task> = ranked.into_iter()
+            .map(|(task, priority)| Task { prio: priority.unwrap(), ..*task })
+            .collect();
         for k in stale {
             self.pending.remove(&k);
         }
-        // only the head of the list is needed in order (twice a batch, as
-        // some will turn out to be stale)
-        if refine.len() > batch_size * 2 {
-            refine.select_nth_unstable_by(batch_size * 2, by_prio);
-            refine[..batch_size * 2].sort_unstable_by(by_prio);
-        } else {
-            refine.sort_unstable_by(by_prio);
-        }
+        let keep_list = window.keep;
         let mut batch = Vec::with_capacity(batch_size);
         // refinement first, but a third of the batch is kept for
         // coarsening (all of it when memory ran out), which also takes
@@ -4607,6 +4680,7 @@ impl Worker {
 
     /// Blocks owned by the subtree of node `idx` (not `idx` itself).
     fn collect(
+        &self,
         nodes: &[GpuNode],
         links: &std::ops::Range<u32>,
         idx: u32,
@@ -4618,13 +4692,13 @@ impl Worker {
         if n.meta & META_LEAF != 0 {
             // (a leaf kept with no cells has no materials to hand back)
             let bytes = crate::world::leaf_bytes(mask_of(n), n.meta);
-            if bytes > 0 {
+            if bytes > 0 && !self.shared_materials.contains(n.base) {
                 mat_blocks.push((n.base, bytes));
             }
         } else if n.meta & META_HOMOG == 0 && !links.contains(&n.base) {
             node_blocks.push((n.base, count));
             for i in 0..count as u32 {
-                Self::collect(nodes, links, n.base + i, node_blocks, mat_blocks);
+                self.collect(nodes, links, n.base + i, node_blocks, mat_blocks);
             }
         }
     }
@@ -4669,7 +4743,7 @@ impl Worker {
                 };
             }
             BNode::Leaf { mask, mut mats, avg, class, sway, palette, .. } => {
-                let off = match mats_at {
+                let off = match mats_at.or_else(|| self.shared_materials.lookup(&mats, palette)) {
                     Some(off) => off,
                     None => {
                         let Some(off) = self.mat_alloc.alloc(mats.len(), mat_hint) else {
@@ -4684,6 +4758,9 @@ impl Worker {
                     base: off,
                     meta: crate::world::leaf_meta(avg, class, sway, None, palette),
                 };
+                if self.shared_materials.contains(off) {
+                    return true;
+                }
                 crate::world::align_leaf_payload(&mut mats, off, palette != crate::world::Palette::Raw);
                 writes.push(Write {
                     target: Target::Mats,
@@ -4704,14 +4781,19 @@ impl Worker {
                     return false;
                 };
                 taken_nodes.push((base, n));
-                // one run for the materials of the leaves among them
-                let total: usize = children
-                    .iter()
-                    .map(|c| match c {
-                        BNode::Leaf { mats, .. } => mats.len(),
-                        _ => 0,
-                    })
-                    .sum();
+                // One run for all private leaves. Look up each leaf once,
+                // before allocating, so no bytes are stranded in the run.
+                let mut shared = [u32::MAX; 64];
+                let mut total = 0;
+                for (i, child) in children.iter().enumerate() {
+                    if let BNode::Leaf { mats, palette, .. } = child {
+                        if let Some(off) = self.shared_materials.lookup(mats, *palette) {
+                            shared[i] = off;
+                        } else {
+                            total += mats.len();
+                        }
+                    }
+                }
                 let mut run = mat_hint;
                 if total > 0 {
                     let Some(off) = self.mat_alloc.alloc(total, mat_hint) else {
@@ -4723,6 +4805,7 @@ impl Worker {
                 let mut next = run;
                 for (i, child) in children.into_iter().enumerate() {
                     let at = match &child {
+                        BNode::Leaf { .. } if shared[i] != u32::MAX => Some(shared[i]),
                         BNode::Leaf { mats, .. } => {
                             next += mats.len() as u32;
                             Some(next - mats.len() as u32)
@@ -4980,7 +5063,7 @@ impl Worker {
         *added &= if cur.meta & META_HOMOG != 0 { 0 } else { !mask_of(&cur) };
         // an interior node emptied out by a coarsening sample would leave
         // its parent's slot empty: that is a removal, handled below
-        Self::collect(nodes, &self.links, idx, old_nodes, old_mats);
+        self.collect(nodes, &self.links, idx, old_nodes, old_mats);
 
         let mut surviving_parents = path.len() - 1;
         match new {
@@ -4988,7 +5071,9 @@ impl Worker {
                 let mark = writes.len();
                 let old_normal = self.normals[idx as usize];
                 // near the materials it had, or those below it
-                let hint = if cur.meta & META_LEAF != 0 && !cur.has_direct_material() {
+                let hint = if cur.meta & META_LEAF != 0 && !cur.has_direct_material()
+                    && !self.shared_materials.contains(cur.base)
+                {
                     cur.base
                 } else if let Some(&(o, _)) = old_mats.first() {
                     o
@@ -5200,6 +5285,76 @@ mod alloc_tests {
     }
 
     #[test]
+    fn refinement_selection_revisits_the_backlog_even_when_visibility_is_backed_up() {
+        let backlog = 60 * BATCH;
+        let window = |skipped| RefinementWindow::new(6 * BATCH, true, backlog, 6 * BATCH, 80, skipped);
+        assert_eq!(window(0).limit, 8 * BATCH);
+        assert!(window(0).keep);
+        for skipped in 0..4 {
+            assert!(!window(skipped).full);
+        }
+        assert!(window(4).full);
+        // Falling behind ended, the list is nearly spent, a large plan
+        // arrived, or reading by key would cost more than a full scan.
+        assert!(RefinementWindow::new(6 * BATCH, false, backlog, 6 * BATCH, 80, 0).full);
+        assert!(RefinementWindow::new(6 * BATCH, true, backlog, BATCH, 0, 0).full);
+        assert!(RefinementWindow::new(6 * BATCH, true, backlog, 6 * BATCH, backlog / 2, 0).full);
+        assert!(!RefinementWindow::new(BATCH, true, BATCH, 0, 0, 0).keep);
+    }
+
+    #[test]
+    fn a_ray_can_promote_an_unlisted_sibling_group_on_the_very_next_pass() {
+        let key = Key { tree: 1, origin: [0; 3], size: 64 };
+        let task = Task {
+            key, kind: Kind::RefineKids, kids: 1 << 18, probes: 0, prio: 1., levels: 1, cell: 4.,
+        };
+        let other = key.child(0);
+        let edit = key.child(1);
+        let missing = key.child(2);
+        let pending = KeyMap::from_iter([
+            (key, task),
+            (other, Task { key: other, ..task }),
+            (edit, Task { key: edit, kind: Kind::Rebuild, ..task }),
+        ]);
+        let hits = SlotMap::from_iter([(key, 1 << 18), (key.child(18), 0), (missing, 0)]);
+        let window = RefinementWindow::new(10, true, 1000, 30, 1, 2);
+        assert!(!window.full);
+        for listed in [&[other, missing][..], &[key, other][..]] {
+            let choices = window.candidates(&pending, listed, &[edit], &hits);
+            assert_eq!(choices.len(), 3);
+            for wanted in [key, other, edit] {
+                assert_eq!(choices.iter().filter(|(t, _)| t.key == wanted).count(), 1);
+            }
+        }
+        let all = RefinementWindow { full: true, ..window };
+        assert_eq!(all.candidates(&pending, &[], &[], &SlotMap::default()).len(), 3);
+    }
+
+    #[test]
+    fn parallel_refinement_scores_preserve_priority_urgency_and_stale_keys() {
+        let tasks: Vec<_> = (0..16_385).map(|i| Task {
+            key: Key { tree: 0, origin: [i * 16, 0, 0], size: 16 },
+            kind: Kind::Refine, kids: 0, probes: 0, prio: 0., levels: 1, cell: 4.,
+        }).collect();
+        let score = |task: &Task| {
+            let x = task.key.origin[0] / 16;
+            // Different chunks own the maximum error and the visible hit.
+            (x % 7 != 5).then_some(((16_385 - x) as f32, x as f32, x == 4096))
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        for count in [4097, 16_384, 16_385] {
+            let mut candidates: Vec<_> = tasks[..count].iter().map(|task| (task, None)).collect();
+            let result = score_refinements(&mut candidates, &pool, score);
+            let worst = tasks[..count].iter().filter_map(score).map(|v| v.1).fold(1.0, f32::max);
+            assert_eq!(result, (true, worst));
+            for ((candidate, priority), task) in candidates.iter().zip(&tasks) {
+                assert_eq!(candidate.key, task.key);
+                assert_eq!(*priority, score(task).map(|v| v.0));
+            }
+        }
+    }
+
+    #[test]
     fn visible_siblings_and_their_neighbours_go_first_without_losing_work() {
         let key = Key { tree: 1, origin: [0; 3], size: 64 };
         for bit in 0..64 {
@@ -5232,6 +5387,68 @@ mod alloc_tests {
                 assert_eq!((first.kids | first.probes) & (1 << other) != 0, distance <= key.size / 4);
             }
             assert!(first.defer_siblings(seen).is_none());
+        }
+    }
+
+    #[test]
+    fn generation_expands_each_child_once_in_vertical_order() {
+        let key = Key { tree: 1, origin: [64, 192, 0], size: 64 };
+        let group = Task {
+            key, kind: Kind::RefineKids, kids: u64::MAX, probes: 0, prio: 2., levels: 3, cell: 4.,
+        };
+        for bits in [0, 1, 0x8010_0000_0000_0001, 0x55AA_8765_1234_9ABC, u64::MAX] {
+            let task = Task { kids: bits, probes: (!bits) & 0x00FF_C005_1110_8001, ..group };
+            let mut result = Vec::new();
+            task.expand(&mut result);
+            assert_eq!(result.len(), task.blocks());
+            let mut ordinal = 0;
+            for z in 0..4 {
+                for x in 0..4 {
+                    for y in 0..4 {
+                        let bit = x + 4 * y + 16 * z;
+                        let slot = 1 << bit;
+                        if (task.kids | task.probes) & slot == 0 {
+                            continue;
+                        }
+                        let (child, node) = &result[ordinal];
+                        ordinal += 1;
+                        let missing = task.probes & slot != 0;
+                        assert_eq!(child.key, key.child(bit));
+                        assert_eq!(child.kind, if missing { Kind::Probe } else { Kind::Refine });
+                        assert_eq!(child.levels, if missing { u32::MAX } else { group.levels });
+                        assert_eq!(child.kids | child.probes, 0);
+                        assert_eq!((child.cell, child.prio), (group.cell, group.prio));
+                        assert!(node.is_none());
+                    }
+                }
+            }
+            assert_eq!(result.len(), ordinal);
+        }
+        let mut result = Vec::new();
+        for kind in [Kind::Refine, Kind::Coarsen, Kind::Probe, Kind::Rebuild] {
+            Task { kind, kids: 0, ..group }.expand(&mut result);
+            assert_eq!(result.last().unwrap().0.kind, kind);
+            assert_eq!(result.last().unwrap().0.key, key);
+        }
+        assert_eq!(result.len(), 4);
+    }
+
+    #[test]
+    fn vertical_runs_are_local_to_a_tree_scale_and_aligned_height_band() {
+        let key = Key { tree: 0, origin: [0; 3], size: 16 };
+        let task = Task {
+            key, kind: Kind::Coarsen, kids: 0, probes: 0, prio: 1., levels: 1, cell: 4.,
+        };
+        let last = Task { key: Key { origin: [0, 240, 0], ..key }, ..task };
+        assert!(task.same_column(&last));
+        for other in [
+            Key { origin: [0, 256, 0], ..key },
+            Key { origin: [16, 0, 0], ..key },
+            Key { origin: [0, 0, 16], ..key },
+            Key { tree: 1, ..key },
+            Key { size: 4, ..key },
+        ] {
+            assert!(!task.same_column(&Task { key: other, ..task }));
         }
     }
 
@@ -5502,6 +5719,24 @@ mod alloc_tests {
     }
 
     #[test]
+    fn dense_wind_payloads_can_cross_the_64_unit_run_boundary() {
+        // The nearest pages have 64 units free. Only a more distant
+        // page can hold the 64 leaves with wind masks together.
+        let page = 1024 * MAT_UNIT as u32;
+        let mut a = MatAlloc::new(3 * page, 4 * page);
+        for p in 0..3 {
+            a.free(p * page, 64 * MAT_UNIT);
+        }
+        let saved = (a.occupied(), a.bytes);
+        let base = a.alloc(64 * 72, 0).unwrap();
+        assert_eq!(base, 3 * page);
+        for i in (0..64).rev() {
+            a.free(base + i * 72, 72);
+        }
+        assert_eq!((a.occupied(), a.bytes), saved);
+    }
+
+    #[test]
     fn tight_material_buffers_track_the_last_partial_unit_without_overallocating() {
         for cap in [0u32, 4, 60, 64, 68, 124, 65_536 + 44] {
             for used in cap.saturating_sub(3)..=cap {
@@ -5758,6 +5993,7 @@ mod shift_tests {
         /// The highest tops any packet has said.
         tops: Vec<i64>,
         shifts: usize,
+        prefix: usize,
     }
 
     impl Drawn {
@@ -5768,7 +6004,7 @@ mod shift_tests {
             mats.resize(mat_cap as usize, 0);
             let mut normals: Vec<u8> = bytemuck::cast_slice(&world.normals_packed).to_vec();
             normals.resize(node_cap as usize * 2, 0);
-            Self { nodes, mats, normals, corners: vec![[0; 3]], tops: Vec::new(), shifts: 0 }
+            Self { nodes, mats, normals, corners: vec![[0; 3]], tops: Vec::new(), shifts: 0, prefix: 0 }
         }
 
         fn apply(&mut self, p: &Packet) {
@@ -5835,7 +6071,9 @@ mod shift_tests {
             if !is_inner(&n) {
                 let payload = if n.meta & META_LEAF != 0 {
                     let len = leaf_bytes(mask, n.meta);
-                    bytes += len;
+                    if n.base as usize >= d.prefix {
+                        bytes += len;
+                    }
                     if n.has_direct_material() {
                         vec![n.base as u8]
                     } else {
@@ -5856,7 +6094,7 @@ mod shift_tests {
                 stack.push((child, [origin[0] + (bit & 3) * cell, origin[1] + ((bit >> 2) & 3) * cell, origin[2] + (bit >> 4) * cell], cell));
             }
         }
-        Layout { placed: out, records, bytes }
+        Layout { placed: out, records, bytes: bytes + d.prefix }
     }
 
     struct Rig {
@@ -5884,14 +6122,26 @@ mod shift_tests {
             extra_mats: Option<u32>,
         ) -> Self {
             let world = fresh(&content, cam, [0; 3]);
+            Self::start_world(content, cam, extra, extra_mats, world, SharedMaterials::default())
+        }
+
+        fn start_world(
+            content: Arc<dyn VoxelSource + Send + Sync>,
+            cam: [f64; 3],
+            extra: Option<u32>,
+            extra_mats: Option<u32>,
+            world: World,
+            dictionary: SharedMaterials,
+        ) -> Self {
             let built = world.nodes.len() as u32;
             let node_cap = built + extra.unwrap_or(built * 7 + 4096);
             let mat_cap = extra_mats.map_or(world.material_count as u32 * 8 + (1 << 16), |n| {
                 world.materials_packed.len() as u32 * 4 + n
             });
-            let drawn = Drawn::of(&world, node_cap, mat_cap);
+            let mut drawn = Drawn::of(&world, node_cap, mat_cap);
+            drawn.prefix = dictionary.len();
             let normals: Vec<u16> = bytemuck::cast_slice(&world.normals_packed).to_vec();
-            let streamer = Streamer::new(StreamInit {
+            let streamer = Streamer::from_shared(StreamInit {
                 nodes: world.nodes,
                 normals,
                 mats_used: world.material_count as u32,
@@ -5910,7 +6160,7 @@ mod shift_tests {
                 gen_angle: ANGLE,
                 built_for: cam,
                 hysteresis: Some(1.0),
-            });
+            }, Vec::new(), dictionary);
             let mut rig = Self { content, streamer, drawn, cam };
             rig.settle();
             rig
@@ -6020,6 +6270,37 @@ mod shift_tests {
     /// Over the middle of the first window, some way above the ground.
     fn start() -> [f64; 3] {
         [2090.0 / UNITS, 2300.0 / UNITS, 2010.0 / UNITS]
+    }
+
+    #[test]
+    fn shared_materials_survive_window_shifts_edits_and_reuse() {
+        let edits = Arc::new(Edited::new(Arc::new(Hills)));
+        let source: Arc<dyn VoxelSource + Send + Sync> = edits.clone();
+        let mut world = fresh(&source, start(), [0; 3]);
+        let before = world.material_count;
+        let shared = SharedMaterials::pack(&mut world, 4096, 1);
+        assert!(shared.len() > 0 && world.material_count < before);
+        let prefix = bytemuck::cast_slice::<_, u8>(&world.materials_packed)[..shared.len()].to_vec();
+        let mut rig = Rig::start_world(source, start(), None, None, world, shared);
+        rig.check(true);
+        for x in [1, -1, -2, 2] {
+            rig.streamer.shift(0, [x, 0, 0]);
+            rig.settle();
+            rig.check(true);
+            assert_eq!(rig.drawn.mats[..prefix.len()], *prefix);
+        }
+        let pos = [2102, 2318, 2012];
+        edits.edit(|layer| layer.set(pos, STONE));
+        let (lo, hi) = Edited::reach(pos, pos);
+        rig.streamer.rebuild_world(lo, hi);
+        rig.settle();
+        rig.check(false);
+        for angle in [ANGLE * 1.5, ANGLE * 0.8, ANGLE] {
+            rig.streamer.set_generation_angle(angle);
+            rig.settle();
+            rig.check_at(false, angle);
+            assert_eq!(rig.drawn.mats[..prefix.len()], *prefix);
+        }
     }
 
     #[test]

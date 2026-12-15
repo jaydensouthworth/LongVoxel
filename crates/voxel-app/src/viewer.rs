@@ -269,14 +269,22 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
     let env_version = scene.env_version();
     // A diagnostic stream spans the warmup and the timed run. Growing
     // several arrays on the same power-of-two frame can page in all
-    // their earlier samples during a draw. Reserve address space once,
-    // with a ceiling for long interactive sessions.
+    // their earlier samples during a draw. Pre-touch once before
+    // starting the clocks. A newly committed page for the per-pass
+    // records can otherwise stall a frame under memory pressure.
     let timed_secs = cfg.bench_secs.max(cfg.exit_after_s);
     let samples = if timed_secs > 0.0 {
         (((timed_secs + BENCH_WARMUP_S) * 512.0) as usize).clamp(4096, 131072)
     } else {
-        4096
+        // Interactive history is cleared on a report after 20k frames.
+        24_576
     };
+    let timed_samples = if timed_secs > 0.0 { samples } else { 0 };
+    let dts = latency::buffer(samples);
+    let gpu_times = latency::buffer(samples);
+    let clocks = latency::buffer(timed_samples);
+    let phases = latency::buffer(timed_samples);
+    let latency = latency::buffer(timed_samples);
     let mut app = App {
         hud_enabled: cfg.hud,
         hud: None,
@@ -316,9 +324,9 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         deferred_input: Default::default(),
         speed: 40.0,
         last_frame: Instant::now(),
-        dts: Vec::with_capacity(samples),
+        dts,
         report_scratch: Vec::with_capacity(2048),
-        clocks: Vec::with_capacity(samples),
+        clocks,
         last_report: Instant::now(),
         report_begin: 0,
         time0: Instant::now(),
@@ -332,8 +340,8 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         governor,
         cycle_adaptive,
         before_vista: None,
-        gpu_times: Vec::with_capacity(samples),
-        phases: Vec::with_capacity(samples),
+        gpu_times,
+        phases,
         draw_end: Instant::now(),
         recent: std::collections::VecDeque::new(),
         bodies_most: (0, 0),
@@ -360,7 +368,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         audio: voxel_audio::Player::default(),
         marker_sounds: voxel_scene::audio::MarkerSounds::new(4096),
         all_cams: Vec::new(),
-        latency: Vec::with_capacity(if timed_secs > 0.0 {samples} else {0}),
+        latency,
         last_submit: Instant::now(),
         gpu_expect: 0.0,
         dumped: false,

@@ -233,7 +233,7 @@ impl Gpu {
                 // At a full world budget a late 64 MiB illumination atlas
                 // must not require another 256 MiB allocator slab. Keep
                 // small buffers pooled and size larger allocations exactly.
-                allocation_sizes: gpu_allocator::AllocationSizes::new(64 << 20, 64 << 20),
+                allocation_sizes: gpu_allocator::AllocationSizes::new(48 << 20, 64 << 20),
             })?;
 
             Ok(Self {
