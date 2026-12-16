@@ -2,7 +2,7 @@
 
 The mountain on the horizon is ground you can walk on. Fly there. Land in the grass. Cut a ditch and watch the water find it.
 
-LongVoxel's a Rust and Vulkan game engine for large, editable voxel worlds. It draws the land, runs the physics, and gives you an editor to change both. The game decides what lives there.
+LongVoxel's a Rust and Vulkan game engine for large, editable microvoxel worlds. It draws the land, runs the physics, and gives you an editor to change both. The game decides what lives there.
 
 **LongVoxel's a work in progress.** The scenes run today. The engine and tools are still changing, and the full-quality frame-rate target is still open. [See what's left.](TODO.md)
 
