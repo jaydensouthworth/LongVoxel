@@ -769,16 +769,8 @@ void main() {
             // pixels it covers
             float cover = max((s / litF) * (s / litF) * traceShare, 1.0);
             uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u);
-            // A texel with nothing to show is traced now, whatever the
-            // load. Refinement is a lottery whose odds follow demand, so a
-            // tight budget thins samples evenly across the screen instead
-            // of serving whoever comes first.
             bool blank = cnt == 0u && !seeded;
-            float p = blank ? min(1.0, 6.0 / cover)
-                            : min(1.0, 3.0 / cover) * lcRefineScale();
-            if (blank && reqLastTotal > uint(pc.light.y)) {
-                p *= pc.light.y / float(reqLastTotal); // overloaded: share the queue
-            }
+            float p = lcRequestChance(cover, blank, claimed);
             if (rand01(rng) < p) {
                 uint idx = lcEnqueue(slot, blank);
                 if (idx < uint(pc.light.y)) {

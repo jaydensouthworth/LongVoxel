@@ -266,8 +266,7 @@ void main() {
             float cover = max((s / F) * (s / F) * exp2(-float(traceMode())), 1.0);
             uint rng = pcgHash(pix.x + pix.y * res.x + uint(pc.misc.x) * 0x9E3779B9u + 0x51EDu);
             bool blank = cnt == 0u && !seeded;
-            float p = blank ? min(1.0, 6.0 / cover) : min(1.0, 3.0 / cover) * lcRefineScale();
-            if (blank && reqLastTotal > uint(pc.light.y)) p *= pc.light.y / float(reqLastTotal);
+            float p = lcRequestChance(cover, blank, claimed);
             if (rand01(rng) < p) {
                 uint idx = lcEnqueue(slot, blank);
                 if (idx < uint(pc.light.y)) {

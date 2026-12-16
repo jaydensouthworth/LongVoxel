@@ -393,3 +393,15 @@ uint lcEnqueue(uint slot, bool blank) {
 float lcRefineScale() {
     return reqScaleBits == 0u ? 1.0 : uintBitsToFloat(reqScaleBits);
 }
+
+// Projected coverage estimates a whole face. A moving edge can expose
+// just one pixel of it. Let the invocation that claimed the texel ask
+// for its first sample now, before the shade pass puts provisional sun
+// and sky in the colour history. Keep the usual odds for other rays,
+// retries and refinements, and keep sharing an overloaded queue.
+float lcRequestChance(float cover, bool blank, bool claimed) {
+    if (!blank) return min(1.0, 3.0 / cover) * lcRefineScale();
+    float p = claimed ? 1.0 : min(1.0, 6.0 / cover);
+    if (reqLastTotal > uint(pc.light.y)) p *= pc.light.y / float(reqLastTotal);
+    return p;
+}
