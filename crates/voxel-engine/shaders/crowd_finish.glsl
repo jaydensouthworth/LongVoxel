@@ -61,13 +61,18 @@ float weatheredMix(Grain g, float mean, float occlusion, uint variant) {
     if (fade<=0.) return mean;
     uint h = variant * 0x9e3779b9u;
     vec3 seed = vec3(uvec3(h,h>>8u,h>>16u)&255u) * (1./13.);
-    vec3 p = localPoint * vec3(11.,8.,11.);
+    // Quantise the finest flecks towards the grain of the carved
+    // surface. A wider, low-contrast wash stays visible farther away.
+    vec3 p = localPoint * vec3(14.,9.,14.);
     float washing = tooth(p+seed);
-    float flakes = 0.;
+    float mark = washing * 0.29 + occlusion * 0.33;
     if (g.footprint<0.018) {
-        flakes = tooth(p*3.85-seed) * (1.-smoothstep(0.004,0.018,g.footprint));
+        float detail = 1.-smoothstep(0.004,0.018,g.footprint);
+        vec3 fleck = p*vec3(14.,21.,14.);
+        fleck += (0.5-fract(fleck))*detail*0.72;
+        float splash = tooth(fleck*vec3(0.29,0.31,0.29)-seed);
+        mark += (splash * 0.20 + smoothstep(0.38,0.87,splash+0.23*washing)*0.28-0.035)*detail;
     }
-    float mark = washing * 0.68 + flakes * 0.43 + occlusion * 0.57;
     float width = 4.*mean*(1.-mean);
     float coverage = clamp(mean+width*mark,0.,1.);
     return mix(mean,coverage,fade);
