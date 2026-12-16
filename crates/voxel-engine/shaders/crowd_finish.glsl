@@ -53,14 +53,34 @@ Grain footprint(vec3 relative) {
     return Grain((weight.x*u+weight.y*v)*sign(ux.x*uy.y-ux.y*uy.x),diameter);
 }
 
-void finishEdge(Grain g, inout vec3 n, inout vec3 albedo, float rough, float wrap) {
+// A broad stain, smaller flecks and the collected dirt in a fold.
+// The seed belongs to the variant, never the transient instance slot.
+// Filter each band independently and converge to the impostor's mean.
+float weatheredMix(Grain g, float mean, float occlusion, uint variant) {
+    float fade = 1.-smoothstep(0.008,0.052,g.footprint);
+    if (fade<=0.) return mean;
+    uint h = variant * 0x9e3779b9u;
+    vec3 seed = vec3(uvec3(h,h>>8u,h>>16u)&255u) * (1./13.);
+    vec3 p = localPoint * vec3(11.,8.,11.);
+    float washing = tooth(p+seed);
+    float flakes = 0.;
+    if (g.footprint<0.018) {
+        flakes = tooth(p*3.85-seed) * (1.-smoothstep(0.004,0.018,g.footprint));
+    }
+    float mark = washing * 0.68 + flakes * 0.43 + occlusion * 0.57;
+    float width = 4.*mean*(1.-mean);
+    float coverage = clamp(mean+width*mark,0.,1.);
+    return mix(mean,coverage,fade);
+}
+
+void finishEdge(Grain g, inout vec3 n, inout vec3 albedo, float rough, float wrap, bool matte) {
     // A broad, diffuse response also softens submillimetre edges.
     // Otherwise the control cells show through continuous planes.
     float soft = smoothstep(0.09,0.30,wrap);
-    float edge = mix(0.46,0.052,soft);
+    float edge = mix(matte ? 0.12 : 0.46,0.052,soft);
     n = normalize(n+g.roll*edge);
     float wear = min(1., dot(g.roll,g.roll)) * (1.-soft);
-    albedo += wear * (albedo * 0.14 + vec3(0.013) * rough);
+    if (!matte) albedo += wear * (albedo * 0.14 + vec3(0.013) * rough);
     if (g.footprint<0.006) {
         float nap = tooth(localPoint*164.)*(1.-smoothstep(0.0018,0.006,g.footprint));
         if (g.footprint<0.002) {

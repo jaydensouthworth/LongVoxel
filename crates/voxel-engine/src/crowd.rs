@@ -351,6 +351,39 @@ impl Model {
         Ok(())
     }
 
+    /// Paint a scuffed, matte surface. The stain follows the moving part
+    /// in metres and collects in its creases. Distant views use the area
+    /// mix. Both colours are linear, coverage is in 0..=1.
+    pub fn set_weathered_paint(
+        &mut self,
+        id: u8,
+        paint: Paint,
+        stain: Vec3,
+        coverage: f32,
+    ) -> Result<()> {
+        ensure!(
+            stain.is_finite()
+                && stain.min_element() >= 0.
+                && stain.max_element() <= 1.
+                && (0. ..=1.).contains(&coverage),
+            "invalid crowd stain"
+        );
+        self.set_paint(id, paint)?;
+        // The two high bits encode plain (10), carved (11) or
+        // weathered (01). Keep one four-word entry per final colour
+        // and the same palette offsets for impostors and joints.
+        let base = atlas::words(self.phases) + 4 * id as usize;
+        let [r, g, b] = paint.albedo.to_array();
+        let pair =
+            |a: f32, b: f32| (a * 65535.).round() as u32 | ((b * 65535.).round() as u32) << 16;
+        self.atlas[base] = pair(r, g);
+        self.atlas[base + 1] = pair(b, coverage);
+        let [x, y, z] = stain.to_array().map(|v| (v.sqrt() * 1023.).round() as u32);
+        self.atlas[base + 2] = x | y << 10 | z << 20;
+        self.atlas[base + 3] ^= 3 << 30;
+        Ok(())
+    }
+
     fn palettes(&self) -> u16 {
         let start = atlas::words(self.phases) + usize::from(self.painted) * PAINT_WORDS;
         ((self.atlas.len() - start) / 64) as u16
@@ -1170,6 +1203,27 @@ mod tests {
         first.add_palette(&[[8, 199]])?;
         first.add_palette(&[[8, 177]])?;
         assert_eq!(soft.atlas, first.atlas);
+        let old = soft.atlas.clone();
+        for (stain, fraction) in [
+            (Vec3::splat(-1.), 0.),
+            (Vec3::splat(f32::NAN), 0.5),
+            (Vec3::ONE, f32::INFINITY),
+            (Vec3::ZERO, 1.01),
+        ] {
+            assert!(soft
+                .set_weathered_paint(199, paint, stain, fraction)
+                .is_err());
+        }
+        assert_eq!(soft.atlas, old);
+        let at = atlas::words(soft.phases) + 199 * 4;
+        soft.set_weathered_paint(199, paint, Vec3::new(0.25, 0., 1.), 0.5)?;
+        assert_eq!(soft.palettes(), 2);
+        assert_eq!(soft.atlas[at + 3] >> 30, 1);
+        assert_eq!(soft.atlas[at + 1] >> 16, 32768);
+        assert_eq!(soft.atlas[at + 2], 512 | 1023 << 20);
+        assert_eq!(old[at + 3] ^ soft.atlas[at + 3], 3 << 30);
+        soft.set_paint(199, paint)?;
+        assert_eq!(soft.atlas, old);
         assert_eq!(
             resident_bytes(std::slice::from_ref(&flat), 123),
             flat.bytes() as u64

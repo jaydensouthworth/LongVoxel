@@ -68,19 +68,33 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
     vec3 p = (pc.pos.xyz + relative) / VOXEL_M;
     float wrap = 0.;
     bool finish = false;
+    bool matte = false;
     if (hasPaint()) {
         uint base = paint + material * 4u;
         uint flags = views[base+3u];
         if (flags!=0u) {
             finish = true;
-            m.albedo = uintBitsToFloat(uvec3(views[base],views[base+1u],views[base+2u]));
+            uvec3 rgb = uvec3(views[base],views[base+1u],views[base+2u]);
+            matte = (flags>>30u)==1u;
+            if (matte) {
+                vec2 bc = unpackUnorm2x16(rgb.y);
+                vec3 baseColour = vec3(unpackUnorm2x16(rgb.x),bc.x);
+                vec3 stain = vec3(uvec3(rgb.z,rgb.z>>10u,rgb.z>>20u)&1023u)/1023.;
+                float amount = bc.y;
+#ifdef NEAR_RECEIVE
+                amount = weatheredMix(grain,amount,occlusion,variant);
+#endif
+                m.albedo = mix(baseColour,stain*stain,amount);
+            } else {
+                m.albedo = uintBitsToFloat(rgb);
+            }
             m.roughness = float(flags & 1023u) / 1023.;
             m.f0 = float((flags>>10u) & 1023u) / 1023.;
             wrap = float((flags>>20u) & 1023u) / 1023.;
             m.emission = 0.;
 #ifdef NEAR_RECEIVE
             if ((flags & (1u<<30u)) != 0u) {
-                finishEdge(grain,normal,m.albedo,m.roughness,wrap);
+                finishEdge(grain,normal,m.albedo,m.roughness,wrap,matte);
                 uint key = patchIndex * 0x9e3779b9u;
                 key ^= key >> 15u;
                 key *= 0x85ebca6bu;
@@ -137,8 +151,10 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
         float haze = rim * rim * (0.45+glint) * (0.5+0.5*sky);
         float cloth = smoothstep(0.45,0.87,m.roughness);
         colour = m.albedo * (indirect * (1.-ao) + directLight * (1.-ao * 0.46));
-        colour += highlight(m,normal,view,sunMask,sky,local) * (1.-ao);
-        colour += (pc.ambUp.rgb + pc.sunColor.rgb * (0.18*visibility)) * haze * (0.036 + 0.088*cloth);
+        // Loose fibres have a bright grazing lobe. A matted or
+        // powdery surface has lost that sheen even along its outline.
+        colour += highlight(m,normal,view,sunMask,sky,local) * (1.-ao) * (matte ? 0.28 : 1.);
+        colour += (pc.ambUp.rgb + pc.sunColor.rgb * (0.18*visibility)) * haze * (matte ? 0.004 : (0.036 + 0.088*cloth));
     } else {
         colour = m.albedo * (indirect + pc.sunColor.rgb * direct + local) * (1.-occlusion);
     }
