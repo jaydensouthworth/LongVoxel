@@ -6,6 +6,8 @@ LongVoxel's a Rust and Vulkan game engine for large, editable microvoxel worlds.
 
 **LongVoxel's a work in progress.** The scenes run today. The engine and tools are still changing, and the full-quality frame-rate target is still open. [See what's left.](TODO.md)
 
+***Note: LongVoxel is a personal project after inspiration from an IRL friend. It is coded mostly with AI/LLM assistance and docs are incomplete/reflect the nature of a personal project.***
+
 ## Showcase
 
 Alpine from the snowline down. Nacre from the editor.
