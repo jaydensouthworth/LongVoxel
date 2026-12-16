@@ -80,6 +80,8 @@ Author a [formation](docs/formations.md) as a group. In Play, each walker has it
 
 ## Make a game
 
+[Build your first microvoxel game](examples/first-microvoxel-game/README.md). Start with a yard you can walk in and dig up. Copy it into your own project and change the scene without touching the engine.
+
 Link [the app host](crates/voxel-app/src/runtime.rs) and supply a registry, an entry scene, and your game code. The host keeps the window and renderer alive while it prepares the next scene. Bring your own host if you want. The [fixed-tick game loop](docs/game-loop.md) works from your clock and takes commands by tick. It can pause, step, and change speed. A checkpoint can keep the clock, queued commands, and Play terrain edits. Your game supplies the state it owns.
 
 [Package a project](docs/project-packages.md) from the editor or the command line. Pick the entry scene. The packer follows its scene and asset dependencies. It can bundle the current native player and verify the finished folder.
