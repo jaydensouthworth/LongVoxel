@@ -410,7 +410,11 @@ impl Model {
     }
 
     pub fn part_count(&self) -> usize {
-        self.joints.len() / SAMPLES
+        if self.sections.is_empty() {
+            self.joints.len() / SAMPLES
+        } else {
+            self.sections.len()
+        }
     }
     /// Triangle count of the nearest surface.
     pub fn triangle_count(&self) -> usize {

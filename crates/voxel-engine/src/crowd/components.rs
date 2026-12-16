@@ -36,10 +36,79 @@ impl Model {
         }
         self.indices = indices;
         self.sections = groups;
+        // Placements supply their own transforms. Retain one track to
+        // keep the pose descriptor valid and the next offset aligned
+        // exactly as it is for a one-part animated model.
+        self.joints.truncate(SAMPLES);
+        self.joints.shrink_to_fit();
         // Keep materials and palettes at offset zero.
         self.atlas = self.atlas.split_off(atlas::words(self.phases));
         self.phases = 0;
         Ok(self)
+    }
+
+    /// Join two component libraries, returning the new range of keys.
+    /// This lets a library grow beyond the joint count of any single
+    /// rig. Both libraries must use the same materials, palettes and
+    /// number of detail levels. A rejected append leaves `self` intact.
+    ///
+    /// The packed joint byte is only used to separate the original
+    /// geometry in [Self::into_components]. From then on a section owns
+    /// two index ranges, and the live placement supplies its pose.
+    pub fn append_components(&mut self, mut other: Self) -> Result<Range<usize>> {
+        ensure!(
+            !self.sections.is_empty() && !other.sections.is_empty(),
+            "expected two component libraries"
+        );
+        ensure!(
+            self.painted == other.painted && self.atlas == other.atlas,
+            "incompatible component paints or palettes"
+        );
+        ensure!(
+            self.has_refinement() == other.has_refinement(),
+            "incompatible component detail levels"
+        );
+        ensure!(
+            self.part_count() + other.part_count() <= u16::MAX as usize
+                && self.vertices.len() + other.vertices.len() <= u32::MAX as usize
+                && self.indices.len() + other.indices.len() <= u32::MAX as usize,
+            "component library too large"
+        );
+        let first = self.part_count();
+        let split = self.base_triangles() * 3;
+        let added = other.base_triangles() * 3;
+        let old = self.indices.len();
+        let offset = self.vertices.len() as u32;
+        self.vertices.append(&mut other.vertices);
+        self.indices
+            .extend(other.indices.into_iter().map(|i| i + offset));
+        // A.base A.fine B.base B.fine -> A.base B.base A.fine B.fine.
+        self.indices[split..old + added].rotate_right(added);
+        let shift = |r: &mut Range<u32>, n: usize| {
+            r.start += n as u32;
+            r.end += n as u32;
+        };
+        for [_, fine] in &mut self.sections {
+            shift(fine, added);
+        }
+        for [base, fine] in &mut other.sections {
+            shift(base, split);
+            shift(fine, old);
+        }
+        self.sections.append(&mut other.sections);
+
+        // Keep the original reference centre. The silhouette still
+        // supplies the cull bounds for each assembled instance.
+        let delta = (other.center_y - self.center_y).abs();
+        self.width = self.width.max(other.width);
+        self.height = self.height.max(other.height + 2. * delta);
+        self.radius = self.radius.max(other.radius + delta);
+        if let (Some(a), Some(b)) = (&mut self.fine, other.fine) {
+            a.start += added as u32;
+            a.error_m = a.error_m.max(b.error_m);
+            a.radius = a.radius.max(b.radius + delta);
+        }
+        Ok(first..self.part_count())
     }
 }
 
@@ -533,6 +602,73 @@ mod tests {
             voxel_size_m: 0.5,
         };
         Model::bake_parts_with_phases(&vec![one; n], &vec![p; SAMPLES * n], 1)
+    }
+
+    #[test]
+    fn joined_libraries_keep_both_levels_and_independent_keys() -> Result<()> {
+        fn library(n: usize, colour: u8) -> Result<Model> {
+            let mut rig = figure(n)?;
+            rig.refine(0.013, |f| {
+                for i in [0, n - 1] {
+                    f.stamp(
+                        i,
+                        Part {
+                            dims: [1; 3],
+                            cells: &[colour],
+                            voxel_size_m: 0.4,
+                        },
+                        0.,
+                        [&[]; 3],
+                        |p| Vec3::from(p.map(|c| c as f32)) * 0.4,
+                    )?;
+                }
+                Ok(())
+            })?;
+            rig.into_components()
+        }
+        let mut all = library(MAX_PARTS, 11)?;
+        assert_eq!(
+            all.append_components(library(3, 15)?)?,
+            MAX_PARTS..MAX_PARTS + 3
+        );
+        all.append_components(library(1, 17)?)?;
+        assert_eq!(all.part_count(), MAX_PARTS + 4);
+        assert_eq!(all.base_triangles(), all.part_count() * 12);
+        assert_eq!(all.triangle_count(), all.base_triangles() + 12);
+        let mut last = [0, all.fine_start()];
+        for (part, pair) in all.sections.iter().enumerate() {
+            let expected = match part {
+                0 => 11,
+                i if i == MAX_PARTS - 1 => 11,
+                i if i == MAX_PARTS || i == MAX_PARTS + 2 => 15,
+                i if i == MAX_PARTS + 3 => 17,
+                _ => 2,
+            };
+            for (level, section) in pair.iter().enumerate() {
+                assert_eq!(section.start, last[level]);
+                last[level] = section.end;
+                assert!(!section.is_empty());
+                for index in section.clone() {
+                    let v = all.vertices[all.indices[index as usize] as usize];
+                    assert_eq!(v.face & 255, if level == 0 { 2 } else { expected });
+                }
+            }
+        }
+        assert_eq!(last, [all.fine_start(), all.indices.len() as u32]);
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_libraries_leave_the_first_intact() -> Result<()> {
+        let mut all = figure(1)?.into_components()?;
+        let mut different = figure(1)?.into_components()?;
+        different.add_palette(&[[2, 4]])?;
+        assert!(all.append_components(different).is_err());
+        assert!(all.append_components(figure(1)?).is_err());
+        assert_eq!(all.append_components(figure(2)?.into_components()?)?, 1..3);
+        assert_eq!(all.base_triangles(), 3 * 12);
+        assert_eq!(all.sections[2][0], 72..108);
+        Ok(())
     }
 
     #[test]
