@@ -4,17 +4,34 @@ The mountain on the horizon is ground you can walk on. Fly there. Land in the gr
 
 LongVoxel's a Rust and Vulkan game engine for large, editable voxel worlds. It draws the land, runs the physics, and gives you an editor to change both. The game decides what lives there.
 
+**LongVoxel's a work in progress.** The scenes run today. The engine and tools are still changing, and the full-quality frame-rate target is still open. [See what's left.](TODO.md)
+
+## Showcase
+
+Alpine from the snowline down. Nacre from the editor.
+
+![Above the trees: a snowy ridge overlooks the Alpine valley and distant peaks](docs/showcase/alpine-snowline.jpg)
+
+<p align="center">
+  <a href="docs/showcase/editor-quayside.jpg"><img src="docs/showcase/editor-quayside.jpg" width="32%" alt="The port of Nacre in the LongVoxel editor, with rooftops stretching to the horizon"></a>
+  <a href="docs/showcase/alpine-shore.jpg"><img src="docs/showcase/alpine-shore.jpg" width="32%" alt="Sandy lake shore with shallow blue water and pines"></a>
+  <a href="docs/showcase/alpine-rain.jpg"><img src="docs/showcase/alpine-rain.jpg" width="32%" alt="Rain streaking through a pine stand"></a>
+</p>
+
+[See the full Alpine valley.](docs/showcase/alpine-valley.jpg)
+
 ## Get in
 
-Start on **x86-64 Linux**. You'll need an x86-64-v3 CPU, Rust and Cargo, a working Vulkan 1.3 driver and loader, and `glslc` from Shaderc. The [Nix shell](flake.nix) supplies the native tools and libraries. Bring your own Rust toolchain.
+**Build notes are a work in progress.** LongVoxel builds with Rust and Cargo. You'll need `glslc` from Shaderc to compile the shaders, and a working Vulkan 1.3 driver and loader to run it. The checked-in Cargo config targets x86-64-v3 today; other CPUs and operating systems may need build changes.
 
 ```sh
 git clone https://github.com/jaydensouthworth/LongVoxel.git
 cd LongVoxel
-nix develop  # Skip this if the native dependencies are installed.
 cargo build --release -p voxel-app --bin voxel
 target/release/voxel --view --scene alpine
 ```
+
+If you use Nix on x86-64 Linux, [`nix develop`](flake.nix) supplies the native tools and libraries.
 
 **WASD** flies. **F6** puts you on foot. The first Alpine run builds a world cache. Give the streamer a moment to bring in the fine ground.
 
@@ -38,6 +55,13 @@ The renderer can trace every pixel or trace a fraction and rebuild the picture f
 **Give the ground weight.** A body collides with solid voxels, even when the camera's nowhere near it. Cut a piece loose and it can fall. Let the rubble settle and it can become ground again. Small flows move cell by cell. Rivers and floods can run as shallow-water sheets over the terrain. Smoke and dust spread through a separate gas grid. The simulation runs on a fixed clock. A long draw doesn't make the physics step longer.
 
 ## Build a place
+
+> [!NOTE]
+> **The editor's a work in progress.** You can build and play a scene today, but the tools still have rough edges. Keep a copy of scenes you care about.
+
+[![Working on a striped mooring post in Nacre, with the material picker and asset browser open](docs/showcase/editor-materials.jpg)](docs/showcase/editor-materials.jpg)
+
+*At the quay in Nacre. The material picker is open on the right.*
 
 Open [the editor](docs/editor.md). The hierarchy, inspector, and asset browser sit around the live scene. There's a mouse when you want it and Vim-style keys when you don't. Press **/** to find a thing, **F** to frame it, or **:** to run a command. Sculpt and paint voxels. Capture a section as a stamp. Place a model and reimport it when the source changes. Keep a reusable gate as a [linked template](docs/entity-templates.md); give one copy a different lamp.
 
