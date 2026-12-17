@@ -2,4 +2,6 @@
 out*.png
 *.png
 /.cache
+.claude/
 /TestGame/
+/screenshots/
