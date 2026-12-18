@@ -1,5 +1,6 @@
 //! Bounded local navigation for a grounded voxel character.
 pub(crate) mod changes;
+pub mod avoid;
 mod discs;
 pub use discs::DiscMotion;
 mod proximity;

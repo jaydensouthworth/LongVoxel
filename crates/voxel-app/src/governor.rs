@@ -27,6 +27,14 @@ const STEP_RATIO: [f32; RATES - 1] = [0.75, 0.80, 0.65, 0.7];
 /// After a cut, respond quickly to a sustained overload. One or two
 /// long frames alone still go through the ordinary percentile window.
 const BURST: usize = 12;
+/// Frames that are this far over the floor, this many running, are not
+/// waited out to eight of twelve. A view that turns heavy at a rate that
+/// held a moment ago does it from one frame to the next (the loop over
+/// the city at half the image a frame, 2026-12-16: 3.8 ms, then eleven
+/// frames of 7.4 to 7.7 before the rate was cut); two more frames are in
+/// flight whenever the cut comes.
+const FAR: f32 = 1.2;
+const FAR_RUN: usize = 4;
 /// A larger share is tried again no sooner than this after it failed
 /// (seconds); the wait doubles each time it fails again, up to the most.
 const RETRY_S: f32 = 4.0;
@@ -129,6 +137,11 @@ impl Governor {
             switches: 0,
             age_s: 0.0,
         }
+    }
+
+    /// The mode it holds now, for a frame it is not shown.
+    pub fn current(&self) -> usize {
+        self.rate
     }
 
     /// Reset counts at the benchmark boundary without resetting adaptation.
@@ -301,6 +314,15 @@ impl Governor {
             self.slower(mean);
             return self.rate;
         }
+        if can_drop
+            && self.recent.len() >= FAR_RUN
+            && self.recent.iter().rev().take(FAR_RUN).all(|t| t.cost_ms > FAR * budget_ms)
+        {
+            let mean = self.recent.iter().rev().take(FAR_RUN).map(|s| s.cost_ms).sum::<f32>()
+                / FAR_RUN as f32;
+            self.slower(mean);
+            return self.rate;
+        }
         self.until_check_s -= dt_s;
         if self.until_check_s > 0.0 || self.recent.len() < ENOUGH {
             return self.rate;
@@ -399,14 +421,48 @@ mod tests {
         assert_eq!(g.switches, 3);
         g.start_measurement();
         assert_eq!(g.record(), ([0.; RATES], 0));
+        // (the scene turns heavy: 6 ms with every pixel traced, 3 ms
+        // with every second one. Frames this far over the floor are cut
+        // after four, so a cost that did not fall would be cut again.)
         for _ in 0..12 {
-            let mode = g.frame(0.006);
+            let mode = g.frame([0.006, 0.003, 0.003, 0.003, 0.003][g.rate]);
             g.submitted(mode);
         }
         assert_eq!(g.rate, 1);
         assert_eq!(g.record().1, 1);
         assert_eq!(g.frames.iter().sum::<u64>(), 12);
         assert!(g.record().0[0] > 0. && g.record().0[1] > 0.);
+    }
+
+    #[test]
+    fn a_view_that_turns_heavy_is_cut_within_a_few_frames() {
+        let mut g = Governor::new(180.);
+        // (half the image a frame holds the floor with room to spare)
+        let cost = |rate: usize, heavy: bool| [6.4f32, 4.2, 3.0, 2.4, 2.0][rate] * if heavy { 1.8 } else { 1. };
+        for _ in 0..3000 {
+            g.frame(cost(g.rate, false) * 1e-3);
+        }
+        let before = g.rate;
+        assert!(before <= 1, "{before}");
+        let mut over = 0;
+        for _ in 0..40 {
+            let ms = cost(g.rate, true);
+            over += u32::from(ms > 1000. / 180.);
+            g.frame(ms * 1e-3);
+        }
+        assert!(g.rate > before);
+        // (four to see it at each rate it has to leave)
+        assert!(over <= 4 * (g.rate - before) as u32, "{over}");
+        // Three such frames running cut nothing.
+        let mut g = Governor::new(180.);
+        for _ in 0..3000 {
+            g.frame(cost(g.rate, false) * 1e-3);
+        }
+        let (rate, switches) = (g.rate, g.switches);
+        for n in 0..300 {
+            g.frame(if n < 3 { 0.009 } else { cost(g.rate, false) * 1e-3 });
+        }
+        assert_eq!((g.rate, g.switches), (rate, switches));
     }
 
     #[test]

@@ -13,6 +13,9 @@ layout(location=6) centroid out float visibility;
 #endif
 #ifdef CROWD_SHADOW
 layout(location=3) flat out vec4 floorPlane;
+// How much of the sky the caster has over it where it stands, as its
+// own shading has it (crowd_cover.glsl).
+layout(location=7) flat out float skyOpen;
 #else
 layout(location=3) flat out uint style;
 layout(location=4) flat out vec2 heading;
@@ -20,8 +23,51 @@ layout(location=5) flat out vec3 eye;
 #include "crowd_cover.glsl"
 #endif
 
+#ifndef CROWD_SHADOW
+#include "local_sample.glsl"
+layout(location=8) flat out vec3 lampLight;
+layout(location=9) flat out vec3 lampFrom;
+// The mesh's share, in sixteenths, of a figure that both it and this
+// view are drawing (nothing: the view draws it all).
+layout(location=10) flat out uint meshShare;
+
+// The lamps in reach of the middle of a figure: what they would give a
+// surface facing each of them, and the mean direction to them, shorter
+// the more they surround it. One ray a lamp. (The same walk of the tree
+// as sampleLocalLights.)
+void farLamps(vec3 center) {
+    lampLight = vec3(0.);
+    lampFrom = vec3(0.);
+    vec3 point = pc.pos.xyz + center;
+    vec3 sum = vec3(0.);
+    float weight = 0.;
+    for (uint i = 0u; i < pc.localLights.x;) {
+        LightNode node = lamps[i++];
+        if (node.a.w == 0.0) {
+            if (any(lessThan(point, node.a.xyz)) || any(greaterThan(point, node.b.xyz)))
+                i = floatBitsToUint(node.b.w);
+            continue;
+        }
+        vec3 toLight = node.a.xyz - point;
+        float d2 = dot(toLight, toLight);
+        float radius2 = node.a.w * node.a.w;
+        if (d2 >= radius2) continue;
+        vec3 dir = toLight * inversesqrt(max(d2, 1e-12));
+        float visible = lampVisibility(point / VOXEL_M, toLight, VOXEL_M, false, dir * 0.501);
+        vec3 energy = localEnergy(node, d2, radius2, 1., visible);
+        float w = dot(energy, vec3(0.2126, 0.7152, 0.0722));
+        lampLight += energy;
+        sum += dir * w;
+        weight += w;
+    }
+    if (weight > 0.) lampFrom = sum / weight;
+}
+#endif
+
 void main() {
 #ifndef CROWD_SHADOW
+    lampLight = vec3(0.);
+    lampFrom = vec3(0.);
     if (hiddenUnit(uint(gl_InstanceIndex))) {
         gl_Position = vec4(0.,0.,-1.,1.);
         return;
@@ -38,12 +84,24 @@ void main() {
     Unit u = units[gl_InstanceIndex];
     vec3 center = u.position + vec3(0,cp.centerY*u.scale,0);
 #ifdef CROWD_SHADOW
+    // The distant view of a figure whose mesh is drawn as well: the
+    // mesh casts the figure's shadow.
+    if ((u.gradient & (1u<<20u)) != 0u) {
+        gl_Position = vec4(0.,0.,-1.,1.);
+        return;
+    }
     vec3 toward = pc.sun.xyz;
-    vec2 slope = unpackSnorm2x16(u.gradient & ~1u);
+    vec2 slope = unpackSnorm2x16(u.gradient & ~(1u | (31u<<16u)));
     vec3 normal = vec3(-slope.x, 1., -slope.y);
     floorPlane = vec4(normal, -dot(normal,u.position));
+    skyOpen = 1.;
+    if (hasPaint()) {
+        uint cover = sunlight[units.length()+gl_InstanceIndex];
+        skyOpen = clamp(float((cover>>5u)&31u)*(1./16.),0.,1.);
+    }
 #else
     vec3 toward = normalize(-center);
+    meshShare = (u.gradient>>16u)&15u;
     style = u.style;
     heading = unpackSnorm2x16(u.direction);
     eye = toward*u.scale; // scales the depth relief as well
@@ -80,6 +138,7 @@ void main() {
 #else
     sky = skyAt((relative.y-center.y) / (cp.extent.y*u.scale),uint(gl_InstanceIndex));
     float vertexHeight = uv.y;
+    if (pc.localLights.x > 0u) farLamps(center);
 #endif
     if (cached) {
         visibility = unpackUnorm2x16(light)[uint(vertexHeight)];

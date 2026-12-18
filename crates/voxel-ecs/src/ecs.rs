@@ -26,6 +26,11 @@
 //! component or a resource, with nothing to derive.
 
 use crate::id::{Id, Ids};
+// (Queries are a world's own, and are found where a world is: a crate
+// that has the store under another name gets them with it.)
+pub use crate::group::{Kinds, Rows};
+pub use crate::link::{Fate, Link, Links, Living, Relation};
+pub use crate::query::{Fetch, Filter, Query, QueryData, With, Without};
 use std::any::{Any, TypeId};
 use std::cell::{Ref, RefCell, RefMut};
 use std::collections::HashMap;
@@ -47,12 +52,24 @@ pub struct Storage<T> {
     owners: Vec<Entity>,
     /// By entity slot: where in `dense` its component is.
     sparse: Vec<u32>,
+    /// Whether the world keeps this kind packed in one order with
+    /// others (`group`). Its rows are then the world's to move.
+    grouped: bool,
 }
 
 impl<T> Default for Storage<T> {
     fn default() -> Self {
-        Self { dense: Vec::new(), owners: Vec::new(), sparse: Vec::new() }
+        Self { dense: Vec::new(), owners: Vec::new(), sparse: Vec::new(), grouped: false }
     }
+}
+
+/// Said by what would move the rows of one kind of a group and not the
+/// rest.
+fn kept<T>(what: &str) -> String {
+    format!(
+        "{} is kept packed by a group: {what} goes through the world (World::insert, World::remove, World::swap_rows)",
+        name::<T>()
+    )
 }
 
 impl<T> Storage<T> {
@@ -76,7 +93,15 @@ impl<T> Storage<T> {
     /// This lets a streaming system keep a frequently visited subset
     /// contiguous, e.g. in the same order as a second component type.
     /// As with slice::swap, both slots must be in bounds.
+    ///
+    /// Not for a kind the world keeps packed in a group: that stops the
+    /// program, since the other kinds of the group would not follow.
     pub fn swap_slots(&mut self, a: usize, b: usize) {
+        assert!(!self.grouped, "{}", kept::<T>("changing the order of its rows"));
+        self.swap_rows(a, b);
+    }
+
+    pub(crate) fn swap_rows(&mut self, a: usize, b: usize) {
         self.dense.swap(a, b);
         self.owners.swap(a, b);
         self.sparse[self.owners[a].index as usize] = a as u32;
@@ -122,7 +147,14 @@ impl<T> Storage<T> {
         None
     }
 
+    /// Take an entity's component away. Not for a kind the world keeps
+    /// packed in a group (use [`World::remove`]): that stops the program.
     pub fn remove(&mut self, e: Entity) -> Option<T> {
+        assert!(!self.grouped, "{}", kept::<T>("taking one away"));
+        self.take(e)
+    }
+
+    pub(crate) fn take(&mut self, e: Entity) -> Option<T> {
         let at = self.slot(e)?;
         self.sparse[e.index as usize] = NONE;
         let value = self.dense.swap_remove(at);
@@ -161,8 +193,16 @@ impl<T> Storage<T> {
     }
 }
 
-trait AnyStorage: Send {
+pub(crate) trait AnyStorage: Send {
     fn drop_entity(&mut self, e: Entity);
+    /// Where an entity's component lies, and the moving of rows, for a
+    /// world that keeps kinds packed together without naming them.
+    fn row(&self, e: Entity) -> Option<usize>;
+    fn owner(&self, row: usize) -> Entity;
+    fn count(&self) -> usize;
+    fn swap(&mut self, a: usize, b: usize);
+    fn grouped(&self) -> bool;
+    fn set_grouped(&mut self);
     /// Whether `e` has one, and what the kind is called: asked of every
     /// kind there is, by whoever wants to know what an entity is made
     /// of and cannot name the kinds ([`World::kinds_of`]).
@@ -174,7 +214,31 @@ trait AnyStorage: Send {
 
 impl<T: Send + 'static> AnyStorage for Storage<T> {
     fn drop_entity(&mut self, e: Entity) {
-        self.remove(e);
+        self.take(e);
+    }
+
+    fn row(&self, e: Entity) -> Option<usize> {
+        self.slot(e)
+    }
+
+    fn owner(&self, row: usize) -> Entity {
+        self.owners[row]
+    }
+
+    fn count(&self) -> usize {
+        self.dense.len()
+    }
+
+    fn swap(&mut self, a: usize, b: usize) {
+        self.swap_rows(a, b);
+    }
+
+    fn grouped(&self) -> bool {
+        self.grouped
+    }
+
+    fn set_grouped(&mut self) {
+        self.grouped = true;
     }
 
     fn contains(&self, e: Entity) -> bool {
@@ -226,10 +290,20 @@ pub struct Write<'w, T> {
 impl<T> Write<'_, T> {
     /// Give a living entity this component (in place of the one it had,
     /// which is returned). An entity that is gone is given nothing.
+    ///
+    /// Of a kind the world keeps packed in a group, a component can be
+    /// replaced here and not newly given (the entity might then belong
+    /// in the group, and the other kinds are not held to move): that
+    /// stops the program. [`World::insert`] gives it.
     pub fn insert(&mut self, e: Entity, value: T) -> Option<T> {
         if !self.world.is_alive(e) {
             return None;
         }
+        assert!(
+            !self.storage.grouped || self.storage.contains(e),
+            "{}",
+            kept::<T>("giving one to an entity that has none")
+        );
         self.storage.insert(e, value)
     }
 }
@@ -280,12 +354,17 @@ type Deferred = Box<dyn FnOnce(&mut World) + Send>;
 
 #[derive(Default)]
 pub struct World {
-    generations: Vec<u32>,
-    alive: Vec<bool>,
+    pub(crate) generations: Vec<u32>,
+    pub(crate) alive: Vec<bool>,
     free: Vec<u32>,
     count: usize,
-    storages: HashMap<TypeId, RefCell<Box<dyn AnyStorage>>>,
+    pub(crate) storages: HashMap<TypeId, RefCell<Box<dyn AnyStorage>>>,
     resources: HashMap<TypeId, RefCell<Box<dyn Any + Send>>>,
+    /// The kinds of component that name other entities and are kept up
+    /// when one is despawned (`link`), in the order they were registered.
+    pub(crate) links: Vec<crate::link::Rule>,
+    /// The sets of kinds kept packed together (`group`).
+    pub(crate) groups: Vec<crate::group::Group>,
     deferred: RefCell<Vec<Deferred>>,
     /// Which entity is found by which id (`id`).
     pub(crate) ids: Ids,
@@ -366,7 +445,33 @@ impl World {
 
     /// Take an entity and all its components out of the world. False if
     /// it was not in it.
+    ///
+    /// Where kinds of component have been registered as links
+    /// ([`Self::keep_links`]), whatever named this entity is settled
+    /// before this returns: cleared, taken off its holder, or its
+    /// holder despawned too, and so on down.
     pub fn despawn(&mut self, e: Entity) -> bool {
+        let gone = self.take_out(e);
+        if gone && !self.links.is_empty() {
+            self.settle_links();
+        }
+        gone
+    }
+
+    /// Despawn several entities and settle links once for all of them
+    /// (each [`Self::despawn`] by itself reads every link there is).
+    /// How many of them were in the world.
+    pub fn despawn_all(&mut self, entities: impl IntoIterator<Item = Entity>) -> usize {
+        let gone = entities.into_iter().filter(|&e| self.take_out(e)).count();
+        if gone > 0 && !self.links.is_empty() {
+            self.settle_links();
+        }
+        gone
+    }
+
+    /// An entity and its components out of the world, with nothing done
+    /// about who named it.
+    pub(crate) fn take_out(&mut self, e: Entity) -> bool {
         if !self.is_alive(e) {
             return false;
         }
@@ -379,6 +484,11 @@ impl World {
             if let Some(id) = self.remove::<Id>(e) {
                 self.ids.forget(id, e);
             }
+        }
+        // (out of whatever groups it is packed in first, so that the
+        // rows that take its places are not the groups' own)
+        if !self.groups.is_empty() {
+            self.leave_all(e);
         }
         for s in self.storages.values_mut() {
             s.get_mut().drop_entity(e);
@@ -406,12 +516,21 @@ impl World {
         }
         self.register::<T>();
         let s = self.storages.get_mut(&TypeId::of::<T>()).unwrap().get_mut();
-        s.as_any_mut().downcast_mut::<Storage<T>>().unwrap().insert(e, value);
+        let storage = s.as_any_mut().downcast_mut::<Storage<T>>().unwrap();
+        let new = storage.insert(e, value).is_none();
+        if new && storage.grouped {
+            self.join(TypeId::of::<T>(), e);
+        }
     }
 
+    /// Take a component off an entity, and return it.
     pub fn remove<T: Send + 'static>(&mut self, e: Entity) -> Option<T> {
+        let grouped = self.storages.get_mut(&TypeId::of::<T>())?.get_mut().grouped();
+        if grouped {
+            self.leave(TypeId::of::<T>(), e);
+        }
         let s = self.storages.get_mut(&TypeId::of::<T>())?.get_mut();
-        s.as_any_mut().downcast_mut::<Storage<T>>().unwrap().remove(e)
+        s.as_any_mut().downcast_mut::<Storage<T>>().unwrap().take(e)
     }
 
     fn cell<T: 'static>(&self) -> &RefCell<Box<dyn AnyStorage>> {
@@ -438,6 +557,22 @@ impl World {
         let cell = self.cell::<T>();
         let guard = cell.try_borrow_mut().unwrap_or_else(|_| panic!("{} is already held", name::<T>()));
         Write { storage: RefMut::map(guard, |s| s.as_any_mut().downcast_mut::<Storage<T>>().unwrap()), world: self }
+    }
+
+    /// All components of a kind, to change, where the kind may never
+    /// have been registered (then there is nothing to hold, and `None`).
+    /// As [`Self::write`], a kind that is already held stops the program.
+    pub fn try_write<T: Send + 'static>(&self) -> Option<Write<'_, T>> {
+        Some(Write { storage: self.storage_mut::<T>()?, world: self })
+    }
+
+    /// The storage of a kind held to change, for the crate's own use
+    /// (a query holds several kinds at once and has no need of what a
+    /// [`Write`] adds).
+    pub(crate) fn storage_mut<T: Send + 'static>(&self) -> Option<RefMut<'_, Storage<T>>> {
+        let cell = self.storages.get(&TypeId::of::<T>())?;
+        let guard = cell.try_borrow_mut().unwrap_or_else(|_| panic!("{} is already held", name::<T>()));
+        Some(RefMut::map(guard, |s| s.as_any_mut().downcast_mut::<Storage<T>>().unwrap()))
     }
 
     /// One entity's component of a kind.

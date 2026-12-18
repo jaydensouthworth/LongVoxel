@@ -26,12 +26,29 @@ layout(location=0,component=3) centroid in float visibility;
 layout(location=6) centroid in float visibility;
 #endif
 
+// How many of a pixel's four samples the mesh of a figure draws when
+// the mesh has `share` sixteenths of it and its distant view the rest.
+// Nothing given means the whole of it.
+int tierSamples(int share) {
+    if (share==0) return 4;
+    ivec2 at = ivec2(gl_FragCoord.xy) & 1;
+    return clamp((share + ((at.x*2 + at.y*3) & 3)) >> 2,0,4);
+}
+
 vec3 decodeNormal(uint encoded) {
     vec2 p = vec2(encoded&255u, (encoded>>8u)&255u)*(2./255.)-1.;
     vec3 n = vec3(p, 1.-abs(p.x)-abs(p.y));
     n.xy += mix(vec2(-1.),vec2(1.),lessThan(p,vec2(0.))) * max(-n.z,0.);
     return normalize(n);
 }
+
+#ifdef FAR_LAMPS
+// A distant view has its lamps from its vertex shader: their light on
+// the middle of the figure, and the mean direction it comes from
+// (crowd_view.glsl).
+layout(location=8) flat in vec3 lampLight;
+layout(location=9) flat in vec3 lampFrom;
+#endif
 
 vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occlusion, vec3 opening) {
 #ifdef NEAR_RECEIVE
@@ -99,64 +116,67 @@ vec4 shadeUnit(vec3 relative, vec3 normal, uint material, uint style, float occl
                 key ^= key >> 15u;
                 key *= 0x85ebca6bu;
                 float shade = float(key)*(2./4294967296.)-1.;
-                float detail = (1.-smoothstep(0.003,0.014,grain.footprint));
+                // (gone by the time a pixel is a centimetre across:
+                // see weatheredMix)
+                float detail = (1.-smoothstep(0.003,0.010,grain.footprint));
                 m.albedo *= 1.+shade * detail * mix(0.147,0.021,smoothstep(0.08,0.28,wrap));
             }
 #endif
         }
     }
     if (!finish) m = materials[material];
-    // Keep the key on the side facing the opening. The sky blocked
-    // by architecture is partly replaced by diffuse light returning
-    // from the ground, using the same ground term as moving bodies.
-    float sky = clamp(opening.y + dot(normal.xz,opening.xz)*1.11,0.,1.);
-    vec3 bounce = pc.ambDown.rgb * (0.52 * (1.-sky));
-    float direct = max(0., dot(normal,pc.sun.xyz)+wrap)/(1.+wrap);
+    // A figure is lit by the rule the traced world is lit by
+    // (shade.comp): the sun by the cosine and what it can see of it,
+    // the sky by the share of it the face can see, and for the rest
+    // of the hemisphere the light that comes back from the ground.
+    // Nothing else. It had a rule of its own (a wrapped sun, three
+    // fills, a sheen round the outline, and the sky scaled by eye),
+    // and however that was tuned a figure looked like another picture
+    // laid over this one, because no wall or paving beside it was lit
+    // that way.
+    //
+    // `opening` is how much of the sky is open where the figure
+    // stands, and to which side. A face of a voxel in the open has all
+    // of the sky if it looks up, half if it is upright (the other half
+    // of what it faces is ground) and none if it looks down: that is
+    // what the world's light cache finds for it, ray by ray.
+    float open = clamp(opening.y + dot(normal.xz,opening.xz)*1.11,0.,1.);
+    float sky = open * (0.5 + 0.5*normal.y);
+    float direct = max(0., dot(normal,pc.sun.xyz));
     float sunMask = visibility;
 #ifdef NEAR_RECEIVE
-    // A zero wrapped cosine also rules out a direct highlight.
     // Only the direct terms use the contact map.
-    if (direct>0. && visibility>0. && distanceM<nearReach) {
-        float contact = nearOcclusion(relative,plane,1.);
-        sunMask *= mix(contact,1.,wrap*0.20);
-    }
+    if (direct>0. && visibility>0. && distanceM<nearReach)
+        sunMask *= nearOcclusion(relative,plane,1.);
 #endif
     direct *= sunMask;
     vec3 local = vec3(0.);
+#ifdef FAR_LAMPS
+    if (crowdPointLights && pc.localLights.x>0u) {
+        // Lamps on every side light a surface a quarter as much as one
+        // it faces.
+        float gathered = length(lampFrom);
+        float facing = gathered > 1e-4 ? max(dot(normal,lampFrom)/gathered,0.) : 0.25;
+        local = lampLight * mix(0.25,facing,min(gathered,1.));
+    }
+#else
     if (crowdPointLights && pc.localLights.x>0u)
 #ifdef MESH_LAMPS
         local = unitLamps(p,normal);
 #else
         local = sampleLocalLights(p,normal,normal,1.,false,false);
 #endif
-    vec3 indirect = skyAmbient(normal) * sky + bounce;
-    vec3 colour;
+#endif
+    // (0.142 of the ground's light on a finished surface and 0.55 on
+    // a plain one, as in shade.comp.)
+    vec3 indirect = skyAmbient(normal) * sky
+                  + pc.ambDown.rgb * ((1.-sky) * (finish ? 0.142 : 0.55));
+    vec3 light = pc.sunColor.rgb * direct + indirect + local;
+    vec3 colour = m.albedo * light * (1.-occlusion);
     if (finish) {
-        // The opening illuminates the figure and the nearby ground.
-        // Neither a wall nor the shadow of a hat turns off the lower
-        // hemisphere. Broadly scattering finishes see around ridges.
-        float wrapMix = smoothstep(0.08,0.34,wrap);
-        float exposed = clamp(opening.y,0.,1.);
-        float returnLight = (0.32 + 0.45*exposed) * (1.0 - 0.64*sky);
-        float tilt = 1. - 0.40 * normal.y;
-        indirect += pc.ambDown.rgb * returnLight * tilt * (0.21 + 0.60*wrapMix);
-        float ao = occlusion * (1. - 0.4*wrapMix);
-        vec3 directLight = pc.sunColor.rgb * direct + local;
-        vec3 horizon = pc.ambDown.rgb * (0.14 + 0.19*sky) * (1. - normal.y * 0.41);
-        indirect += horizon * mix(vec3(0.43),vec3(0.48,0.82,0.89),wrapMix);
         vec3 view = -relative/distanceM;
-        float rim = 1.0-clamp(dot(view,normal),0.,1.);
-        vec3 l = normal + vec3(0.,0.15,0.);
-        float glint = smoothstep(0.,0.86,l.y);
-        float haze = rim * rim * (0.45+glint) * (0.5+0.5*sky);
-        float cloth = smoothstep(0.45,0.87,m.roughness);
-        colour = m.albedo * (indirect * (1.-ao) + directLight * (1.-ao * 0.46));
-        // Loose fibres have a bright grazing lobe. A matted or
-        // powdery surface has lost that sheen even along its outline.
-        colour += highlight(m,normal,view,sunMask,sky,local) * (1.-ao) * (matte ? 0.28 : 1.);
-        colour += (pc.ambUp.rgb + pc.sunColor.rgb * (0.18*visibility)) * haze * (matte ? 0.004 : (0.036 + 0.088*cloth));
-    } else {
-        colour = m.albedo * (indirect + pc.sunColor.rgb * direct + local) * (1.-occlusion);
+        colour = colour * (1.-m.f0)
+               + highlight(m,normal,view,sunMask,sky,local) * (1.-occlusion) * (matte ? 0.28 : 1.);
     }
     colour += emittedRadiance(m.albedo,m.emission);
     if ((style&65536u)!=0u) colour = colour*0.75 + vec3(0.1,1.1,0.6);

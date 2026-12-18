@@ -575,7 +575,14 @@ void main() {
     } else {
         pane = 0u;
     }
-    uint clearWord = packClear(clearT, clearLen, clearMat, clearTop) | pane;
+    // (A pane's word says how far behind it what is seen through it
+    // lies, where water's says how much water the eye looks through:
+    // glass is a voxel thick whatever is behind it, and what is seen
+    // through a window moves across the picture as things at its own
+    // distance do, which the resolve has to be told - shade.comp.)
+    float clearSpan = clearLen;
+    if (pane != 0u) clearSpan = hit.valid ? max(hit.t * scale - clearT, 1.0) : 4.0e5;
+    uint clearWord = packClear(clearT, clearSpan, clearMat, clearTop) | pane;
     // What history follows, and what later rays must start in front of,
     // is the first thing the eye meets: the surface of the water, not
     // the bed under it. (From inside it, the bed.)

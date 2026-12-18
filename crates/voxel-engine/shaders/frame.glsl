@@ -325,6 +325,18 @@ float tracedStamp() {
 float mirrorCode(float metres) {
     return metres > 9e4 ? 63.0 : clamp(floor(log(max(metres, 8.0) / 8.0) / log(1.16) + 0.5), 1.0, 62.0);
 }
+// A pixel that looks through a pane says how far off what it sees is
+// in the same six bits, to a finer and nearer scale (a window looks on
+// a street, not a mountain), and says that it is one by its stamp's
+// sign: 1 m * 1.12^code, 63 for too far to matter.
+float paneCode(float metres) {
+    return metres > 1100. ? 63.0 : clamp(floor(log(max(metres, 1.0)) / log(1.12) + 0.5), 1.0, 62.0);
+}
+float paneDepth(float alpha) {
+    float c = floor(fract(alpha) * 64.0 + 0.5);
+    if (c < 0.5) return 0.0;
+    return c > 62.5 ? 5e8 : pow(1.12, c) / VOXEL_M;
+}
 // The distance (voxels) such a pixel's image lies at, or 0.
 float mirrorDepth(float alpha) {
     float c = floor(fract(alpha) * 64.0 + 0.5);

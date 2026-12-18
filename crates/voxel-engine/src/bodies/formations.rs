@@ -12,6 +12,13 @@ use ash::vk;
 use gpu_allocator::MemoryLocation;
 use std::mem::size_of;
 
+/// (diagnostic, `o` of LV_CROWD_SKIP: pieces and surfaces are drawn in
+/// the order they came, masked ones among the rest, as they were.)
+fn kept_order() -> bool {
+    static KEPT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEPT.get_or_init(|| std::env::var("LV_CROWD_SKIP").is_ok_and(|parts| parts.contains('o')))
+}
+
 // A full gl_SampleMask has the same coverage as an unwritten mask,
 // but a shader that can change it inhibits early rejection on some
 // GPUs. Use programmable masks for potential sight blockers.
@@ -25,25 +32,6 @@ impl CrowdPipelines {
         match &self.opaque {
             Some(pass) if !fade => pass.get(lit),
             _ => self.fade.get(lit),
-        }
-    }
-
-    fn draw(
-        &self,
-        d: &ash::Device,
-        cb: vk::CommandBuffer,
-        lit: bool,
-        regular: Option<Slice>,
-        pieces: &[Slice],
-    ) {
-        let mut bound = vk::Pipeline::null();
-        for slice in regular.iter().chain(pieces) {
-            let pass = self.get(lit, slice.fade);
-            if pass != bound {
-                unsafe { d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, pass) };
-                bound = pass;
-            }
-            slice.draw(d, cb);
         }
     }
 
@@ -842,11 +830,15 @@ impl CrowdDraw {
                         continue;
                     }
                     ensure!(!parts[level].is_empty(), "missing component geometry");
-                    // Preserve the original instance order and each shadow
-                    // caster. Only runs which might cross the sight line
-                    // need the expensive programmable mask.
-                    let mut first = n;
-                    let mut fade = false;
+                    // Only pieces which might cross the sight line, or
+                    // which are changing over to their distant view,
+                    // need the expensive programmable mask. Those go
+                    // after the rest of their surface, so that a
+                    // surface is two draws at most: taken in the order
+                    // they came, a few such figures among many cut
+                    // every surface into a run for each, a draw and a
+                    // change of pipeline apiece. (`o` of LV_CROWD_SKIP
+                    // keeps the order they came in, to measure by.)
                     let mut push = |first: u32, end: u32, fade| {
                         lists[level].push(Slice {
                             indices: parts[level].clone(),
@@ -855,39 +847,53 @@ impl CrowdDraw {
                             fade,
                         });
                     };
-                    for selected in placements {
-                        if frame.sight[4] > 0. {
+                    let turns: &[Option<bool>] = if kept_order() { &[None] } else { &[Some(false), Some(true)] };
+                    for &turn in turns {
+                        let mut first = n;
+                        let mut fade = turn.unwrap_or(false);
+                        for selected in placements {
+                            // (Asked of every piece, whether or not
+                            // anything stands in the line of sight this
+                            // frame: a figure changing over to its
+                            // distant view is drawn on a share of the
+                            // samples as well.)
                             let active = frame.component_fade(selected.source, selected.instance);
-                            if n != first && active != fade {
-                                push(first, n, fade);
-                                first = n;
+                            match turn {
+                                Some(wanted) if active != wanted => continue,
+                                None if n != first && active != fade => {
+                                    push(first, n, fade);
+                                    first = n;
+                                }
+                                _ => {}
                             }
                             fade = active;
+                            let offset = start + n as usize * 64;
+                            let mut data = self.roots[selected.source];
+                            data[0] += selected.instance;
+                            if let Some(i) = selected.profile {
+                                let mut profile = frame.profiles[i as usize];
+                                profile[0][0] = f32::from_bits(data[1]);
+                                let to = end + i as usize * 64;
+                                dst[to..to + 64].copy_from_slice(bytemuck::bytes_of(&profile));
+                                data[0] |= 1 << 31;
+                                data[1] = profile_base + i * 4;
+                            }
+                            if level == 1 && selected.probe && !model.points.is_empty() {
+                                data[0] |= jobs.schedule(
+                                    dst,
+                                    self.offset[parity] + 4 * n,
+                                    model.points[section],
+                                );
+                            }
+                            dst[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&data));
+                            dst[offset + 16..offset + 64]
+                                .copy_from_slice(bytemuck::bytes_of(&selected.transform));
+                            n += 1;
                         }
-                        let offset = start + n as usize * 64;
-                        let mut data = self.roots[selected.source];
-                        data[0] += selected.instance;
-                        if let Some(i) = selected.profile {
-                            let mut profile = frame.profiles[i as usize];
-                            profile[0][0] = f32::from_bits(data[1]);
-                            let to = end + i as usize * 64;
-                            dst[to..to + 64].copy_from_slice(bytemuck::bytes_of(&profile));
-                            data[0] |= 1 << 31;
-                            data[1] = profile_base + i * 4;
+                        if n != first {
+                            push(first, n, fade);
                         }
-                        if level == 1 && selected.probe && !model.points.is_empty() {
-                            data[0] |= jobs.schedule(
-                                dst,
-                                self.offset[parity] + 4 * n,
-                                model.points[section],
-                            );
-                        }
-                        dst[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&data));
-                        dst[offset + 16..offset + 64]
-                            .copy_from_slice(bytemuck::bytes_of(&selected.transform));
-                        n += 1;
                     }
-                    push(first, n, fade);
                 }
             }
             model.jobs[parity].end = jobs.next();
@@ -904,6 +910,46 @@ impl CrowdDraw {
 
     pub(super) fn visible(&self, parity: usize) -> bool {
         self.visible[parity]
+    }
+
+    /// (diagnostic, LV_CROWD_SKIP: the letters of what a frame leaves
+    /// out, to tell what each part of drawing a crowd costs - c the
+    /// casters of the close shadow map, g the shadows laid on the
+    /// ground, m the meshes, d the distant views, r the resolve of the
+    /// multisampled layer, l the lighting computed beforehand, p the
+    /// lamps on every figure, P those on meshes, q those on distant
+    /// views; and in `crowd`, f the fine geometry of the closest and b
+    /// the band of sizes across which a mesh and its distant view are
+    /// both drawn. o is not a part left out: it keeps the order pieces
+    /// were drawn in before masked ones were put after the rest.)
+    ///
+    /// Among the city market stalls at 2560x1440, 151 meshes
+    /// and 650 distant views (2026-12-16): 1.35 ms in all, of which the
+    /// meshes 0.96 (0.8 of that the seven figures nearest the eye, by
+    /// the pixels they cover: their fine geometry, their lamps and the
+    /// order of their pieces change it by under a tenth), the distant
+    /// views 0.29 (0.26 of it their lamps, each with its ray, before
+    /// they were walked once a pixel), the resolve 0.13, the lighting
+    /// 0.13, the close shadow map 0.05 and the ground shadows 0.03.
+    ///
+    /// On foot in the same town a day later (137 meshes, about 600
+    /// distant views, 1.34 million triangles, averages over twenty
+    /// seconds): 1.55 ms in all before the two changes of order below,
+    /// 1.50 after. Meshes 1.0: their pixels' shading 0.42 (the grain of
+    /// cloth 0.12, the contact shadow 0.07, haze 0.07 and highlight
+    /// 0.07), filling them 0.27, the vertex shader's own work 0.17 and
+    /// bringing 2.7 million vertices through at all 0.15. The fine
+    /// geometry of the nearest is a hundredth of it; a sun ray from a
+    /// vertex is none of it; so is the number of draws (every piece
+    /// drawn by itself, five times as many, costs the same). What
+    /// there is to have is in the count of vertices: most are in
+    /// figures a few dozen pixels tall, whose voxels are smaller than
+    /// a pixel.
+    fn skip(part: char) -> bool {
+        static PARTS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        PARTS
+            .get_or_init(|| std::env::var("LV_CROWD_SKIP").unwrap_or_default())
+            .contains(part)
     }
 
     pub(super) fn cast(
@@ -929,7 +975,7 @@ impl CrowdDraw {
                     // The fine receiver also shades close materials
                     // by lamplight. Leave it a valid, empty shadow map
                     // without submitting any geometry after sunset.
-                    if !sun_up {
+                    if !sun_up || Self::skip('c') {
                         map.finish(d, cb);
                         return;
                     }
@@ -982,7 +1028,7 @@ impl CrowdDraw {
         multisampled: bool,
     ) {
         let layout = bodies.layout;
-        let lit = bodies.point_lights[parity];
+        let lit = bodies.point_lights[parity] && !Self::skip('p');
         let ground = if !multisampled
             && bodies.sun_up[parity]
             && self
@@ -1004,19 +1050,15 @@ impl CrowdDraw {
                 44,
                 bytemuck::bytes_of(&self.sight[parity]),
             );
-            for m in &self.models {
-                let Range {
-                    first,
-                    refined,
-                    detail,
-                    assembled,
-                    distant,
-                    fade,
-                } = m.ranges[parity];
-                let slices = &m.slices[parity];
-                if detail + distant == 0 && slices.iter().all(Vec::is_empty) {
-                    continue;
-                }
+            // A change of pipeline is the dearest thing between two
+            // draws, and a town's crowd is many models of a few figures
+            // each (94 with meshes in a market street, 137 figures):
+            // drawn model by model, each with its near pieces, its
+            // ordinary ones, its masked ones and its distant views,
+            // that was four or five changes a model. So each pipeline
+            // goes round the models in turn, and a model's own state
+            // (its set, its buffers) is bound again for each.
+            let place = |m: &Resident| {
                 // Graphics uses gl_InstanceIndex for units. The compute
                 // pass instead needs the first instance of each dispatch.
                 let shape = m.params(if m.sections.is_empty() {
@@ -1033,58 +1075,130 @@ impl CrowdDraw {
                     &[m.set],
                     &[],
                 );
-                if !multisampled && bodies.sun_up[parity] && detail + distant > 0 {
-                    d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, ground);
+            };
+            // The shadows laid on the ground.
+            if !multisampled && bodies.sun_up[parity] && !Self::skip('g') {
+                let mut bound = false;
+                for m in &self.models {
+                    let Range { first, detail, distant, .. } = m.ranges[parity];
+                    if detail + distant == 0 {
+                        continue;
+                    }
+                    if !bound {
+                        d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, ground);
+                        bound = true;
+                    }
+                    place(m);
                     d.cmd_draw(cb, 4, detail + distant, 0, first);
                 }
-                if !multisampled && self.layer.is_some() {
-                    continue;
-                }
-                let regular = detail - assembled;
-                if regular > 0 || !m.sections.is_empty() {
+            }
+            if multisampled || self.layer.is_none() {
+                // The meshes: what keeps its coverage before what has a
+                // programmable mask, and the near pieces before the
+                // rest.
+                if !Self::skip('m') {
                     let ordinary = &self.pipelines.detail;
-                    d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
-                    d.cmd_bind_index_buffer(
-                        cb,
-                        m.buffer.raw,
-                        m.index_offset,
-                        vk::IndexType::UINT32,
-                    );
                     let receive = self
                         .pipelines
                         .contact
                         .as_ref()
                         .map_or(ordinary, |(_, pass, _)| pass);
-                    let fine = (refined != 0).then(|| Slice {
-                        indices: m.fine_start..m.count,
-                        first,
-                        count: refined,
-                        fade,
-                    });
-                    receive.draw(d, cb, lit, fine, &slices[1]);
-                    let coarse = (regular > refined).then(|| Slice {
-                        indices: 0..if m.fine_start == 0 {
-                            m.count
-                        } else {
-                            m.fine_start
-                        },
-                        first: first + refined,
-                        count: regular - refined,
-                        fade,
-                    });
-                    ordinary.draw(d, cb, lit, coarse, &slices[0]);
+                    let lit = lit && !Self::skip('P');
+                    for (masked, pass, level) in [
+                        (false, receive, 1),
+                        (false, ordinary, 0),
+                        (true, receive, 1),
+                        (true, ordinary, 0),
+                    ] {
+                        let mut bound = false;
+                        for m in &self.models {
+                            let Range {
+                                first,
+                                refined,
+                                detail,
+                                assembled,
+                                fade,
+                                ..
+                            } = m.ranges[parity];
+                            let regular = detail - assembled;
+                            if regular == 0 && m.sections.is_empty() {
+                                continue;
+                            }
+                            // (whole figures: the fine geometry of the
+                            // nearest with the near pieces, the rest
+                            // with the ordinary ones)
+                            let whole = if level == 1 {
+                                (refined != 0).then(|| Slice {
+                                    indices: m.fine_start..m.count,
+                                    first,
+                                    count: refined,
+                                    fade,
+                                })
+                            } else {
+                                (regular > refined).then(|| Slice {
+                                    indices: 0..if m.fine_start == 0 {
+                                        m.count
+                                    } else {
+                                        m.fine_start
+                                    },
+                                    first: first + refined,
+                                    count: regular - refined,
+                                    fade,
+                                })
+                            };
+                            let mut slices = whole
+                                .iter()
+                                .chain(&m.slices[parity][level])
+                                .filter(|slice| slice.fade == masked)
+                                .peekable();
+                            if slices.peek().is_none() {
+                                continue;
+                            }
+                            if !bound {
+                                d.cmd_bind_pipeline(
+                                    cb,
+                                    vk::PipelineBindPoint::GRAPHICS,
+                                    pass.get(lit, masked),
+                                );
+                                bound = true;
+                            }
+                            place(m);
+                            d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
+                            d.cmd_bind_index_buffer(
+                                cb,
+                                m.buffer.raw,
+                                m.index_offset,
+                                vk::IndexType::UINT32,
+                            );
+                            for slice in slices {
+                                slice.draw(d, cb);
+                            }
+                        }
+                    }
                 }
-                if distant > 0 {
-                    d.cmd_bind_pipeline(
-                        cb,
-                        vk::PipelineBindPoint::GRAPHICS,
-                        self.pipelines.distant.get(lit),
-                    );
-                    d.cmd_draw(cb, 4, distant, 0, first + detail);
+                // The distant views.
+                if !Self::skip('d') {
+                    let mut bound = false;
+                    for m in &self.models {
+                        let Range { first, detail, distant, .. } = m.ranges[parity];
+                        if distant == 0 {
+                            continue;
+                        }
+                        if !bound {
+                            d.cmd_bind_pipeline(
+                                cb,
+                                vk::PipelineBindPoint::GRAPHICS,
+                                self.pipelines.distant.get(lit && !Self::skip('q')),
+                            );
+                            bound = true;
+                        }
+                        place(m);
+                        d.cmd_draw(cb, 4, distant, 0, first + detail);
+                    }
                 }
             }
         }
-        if !multisampled {
+        if !multisampled && !Self::skip('r') {
             if let (Some(layer), Some(resolve)) = (&self.layer, self.pipelines.resolve) {
                 layer.overlay(d, cb, resolve, pass, self.span[parity]);
             }
@@ -1188,7 +1302,7 @@ impl BodyRenderer {
         parity: usize,
         area: Option<vk::Extent2D>,
     ) {
-        let Some(draw) = self.crowd.as_ref().filter(|draw| draw.visible(parity)) else {
+        let Some(draw) = self.crowd.as_ref().filter(|draw| draw.visible(parity) && !CrowdDraw::skip('l')) else {
             return;
         };
         let depth = draw.pipelines.depth.filter(|_| draw.reduce_depth[parity]);

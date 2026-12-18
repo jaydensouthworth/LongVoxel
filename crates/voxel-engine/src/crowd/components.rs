@@ -26,6 +26,14 @@ impl Model {
         {
             for tri in source.chunks_exact(3) {
                 let joint = (self.vertices[tri[0] as usize].face >> 16) & 255;
+                if lod == 1 {
+                    ensure!(
+                        tri[1..]
+                            .iter()
+                            .all(|&i| (self.vertices[i as usize].face >> 16) & 255 == joint),
+                        "connected skin cannot be separated into rigid components"
+                    );
+                }
                 bins[joint as usize].extend_from_slice(tri);
             }
             for (bin, group) in bins.iter_mut().zip(groups.iter_mut()) {
@@ -458,7 +466,8 @@ impl Collector<'_> {
         else {
             return false;
         };
-        if !self.detailed(m, depth, scale) || limit > self.live_parts - self.frame.posed_parts() {
+        let share = self.mesh_share(m, depth, scale);
+        if share == 0 || limit > self.live_parts - self.frame.posed_parts() {
             self.queue(
                 silhouette,
                 draw,
@@ -468,10 +477,11 @@ impl Collector<'_> {
             );
             return false;
         }
+        let draw = draw.shared(share, false);
         let near = book
             .fine
             .as_ref()
-            .is_some_and(|l| depth - radius < l.error_m * 32. * self.detail * scale);
+            .is_some_and(|l| !fine_off() && depth - radius < l.error_m * detail_px() * self.detail * scale * fine_reach());
         let figures = &mut self.frame.batches[silhouette].assembled;
         let instance = figures.len() as u32;
         // The silhouette receives light on behalf of the entire assembly.
@@ -507,6 +517,13 @@ impl Collector<'_> {
             return false;
         }
         self.frame.attached += placed;
+        // Changing over to its distant view, a figure is drawn by both:
+        // the silhouette's view takes the samples its pieces leave.
+        if share < 16 {
+            self.frame.batches[silhouette]
+                .distant
+                .push(draw.shared(share, true));
+        }
         true
     }
 }

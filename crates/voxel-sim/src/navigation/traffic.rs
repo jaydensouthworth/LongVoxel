@@ -15,6 +15,11 @@ pub struct Step {
     /// Signed advance along the unit tangent and its perpendicular.
     pub travel: Vec2,
     /// Limits of this step in the same coordinates, relative to `at`.
+    /// `low` should not exceed `high` in either coordinate. A caller
+    /// whose corridor has just narrowed past a walker can produce a
+    /// pair the wrong way round (the least it must move is more than
+    /// the most it may); the solver then holds that coordinate at the
+    /// middle of the two rather than fail.
     pub low: Vec2,
     pub high: Vec2,
     pub radius: f32,
@@ -183,6 +188,13 @@ impl Traffic {
         }
         let mut reach = 0f32;
         for s in steps.iter_mut() {
+            // Limits the wrong way round would panic in every clamp
+            // below (and did, in a street whose width changed under a
+            // walker at the kerb). Meet in the middle.
+            let middle = 0.5 * (s.low + s.high);
+            let wrong = s.low.cmpgt(s.high);
+            s.low = Vec2::select(wrong, middle, s.low);
+            s.high = Vec2::select(wrong, middle, s.high);
             s.travel = s.travel.clamp(s.low, s.high);
             reach = reach.max(s.radius + s.low.abs().max(s.high.abs()).length());
         }
@@ -319,6 +331,18 @@ impl Traffic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn limits_the_wrong_way_round_meet_in_the_middle() {
+        // Two walkers abreast, close enough to push each other. One
+        // is 0.14 m outside its corridor and may move 0.09 m a tick.
+        let mut steps = [walk(0., 1.), walk(0.3, 1.)];
+        steps[1].at = Vec2::new(0., 0.5);
+        steps[0].low.y = -0.09;
+        steps[0].high.y = -0.14;
+        Traffic::default().resolve_with_clearance(&mut steps, 4, &[]);
+        assert!((steps[0].travel.y + 0.115).abs() < 1e-6, "{:?}", steps[0].travel);
+        assert!(steps.iter().all(|s| s.travel.is_finite()));
+    }
     fn walk(x: f32, sign: f32) -> Step {
         Step {
             at: Vec2::X * x,

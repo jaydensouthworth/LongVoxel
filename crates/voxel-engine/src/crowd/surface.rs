@@ -169,6 +169,12 @@ pub(super) fn extract_split(
 // vertex. Store only its two tangent components. The original face
 // supplies the third component's sign. Codes zero and zero give a flat
 // quad exactly. This doesn't round the actual voxel silhouette.
+//
+// The codes are sevenths, so a face can be given a direction that
+// lies in its own plane. In eighths the most was 61 degrees: the
+// tread of each step up a flaring skirt still looked a quarter of the
+// way to the sky, and in sunlight every one of them was a white fleck
+// on the cloth.
 pub(super) fn sculpt(piece: Part<'_>, vertices: &mut [Vertex], amount: f32) {
     let [w, h, d] = piece.dims.map(|x| x as i32);
     let weights = [0.31, 1., 1., 0.31];
@@ -220,12 +226,19 @@ pub(super) fn sculpt(piece: Part<'_>, vertices: &mut [Vertex], amount: f32) {
         let a = ((v.face >> 9) & 3) as usize;
         let mut n = Vec3::ZERO;
         n[a] = if v.face & 256 != 0 { 1. } else { -1. };
+        // (Tried and taken out on 16 December 2026: the plane through
+        // the cells about a vertex, for cloth one or two cells thick
+        // whose steps this leaves as steps, and flat faces for
+        // figures near enough to show them. Both went in with two
+        // other changes and the figures came out with marks nobody
+        // could put a cause to. The flecks on gowns are still there.)
         if gradient.dot(n) <= 0.01 {
             continue;
         }
-        let blended = n.lerp(gradient.normalize(), amount).normalize();
+        let towards = gradient.normalize();
+        let blended = n.lerp(towards, amount).normalize();
         let component =
-            |k: usize| ((8. * blended[(a + k) % 3]).round() as i32).clamp(-7, 7) as u32 & 15;
+            |k: usize| ((7. * blended[(a + k) % 3]).round() as i32).clamp(-7, 7) as u32 & 15;
         v.face |= component(1usize) << 24 | component(2usize) << 28;
     }
 }
@@ -233,8 +246,8 @@ pub(super) fn sculpt(piece: Part<'_>, vertices: &mut [Vertex], amount: f32) {
 pub(super) fn normal(face: u32) -> Vec3 {
     let a = ((face >> 9) & 3) as usize;
     let mut n = Vec3::ZERO;
-    let u = ((face << 4) as i32 >> 28) as f32 * 0.125;
-    let v = (face as i32 >> 28) as f32 * 0.125;
+    let u = ((face << 4) as i32 >> 28) as f32 / 7.;
+    let v = (face as i32 >> 28) as f32 / 7.;
     n[(a + 1) % 3] = u;
     n[(a + 2) % 3] = v;
     n[a] = (1. - u * u - v * v).max(0.).sqrt() * if face & 256 != 0 { 1. } else { -1. };

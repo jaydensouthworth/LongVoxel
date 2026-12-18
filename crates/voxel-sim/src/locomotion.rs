@@ -30,10 +30,35 @@ impl Print {
 #[derive(Clone, Copy, Debug)]
 pub struct Stride {
     pub rest: [Print; 2],
-    /// Distance between successive contacts of the same foot.
+    /// Distance between successive contacts of the same foot at this
+    /// person's comfortable walking pace.
     pub cycle: f32,
     /// Lateral offset from the centre of travel.
     pub half_track: f32,
+}
+
+impl Stride {
+    /// The pace at which `cycle` applies. Builds of different size walk
+    /// alike at the same Froude number, so it grows with the square root
+    /// of the stride. An adult covering 1.42 m a cycle walks at 1.3 m/s.
+    pub fn comfortable_speed(&self) -> f32 {
+        1.091 * self.cycle.sqrt()
+    }
+
+    /// Distance covered by one cycle at a steady ground speed. A walker
+    /// who slows down takes shorter steps as well as fewer of them. The
+    /// stride follows roughly the 0.42 power of speed.
+    pub fn cycle_at(&self, speed: f32) -> f32 {
+        let pace = (speed / self.comfortable_speed()).clamp(0.12, 1.72);
+        self.cycle * pace.powf(0.42)
+    }
+
+    /// Seconds from one heel strike to the opposite one. A slow shuffle
+    /// still swings each leg within its pendulum period.
+    pub fn step_time(&self, speed: f32) -> f32 {
+        let longest = 0.82 * self.cycle.sqrt();
+        (0.5 * self.cycle_at(speed) / speed.max(0.01)).min(longest)
+    }
 }
 
 /// The interval between two placements of one sole. Offsets are from
@@ -66,12 +91,40 @@ pub struct Balance {
     pub rest: f32,
     /// Smoothed ground acceleration in metres per second squared.
     pub acceleration: Vec2,
+    /// Smoothed ground velocity in metres per second.
+    pub velocity: Vec2,
+    /// Length of the cycle now being walked, in metres. A resting
+    /// figure reports its comfortable stride.
+    pub cycle: f32,
     /// Add to the linearly interpolated pelvis only. Leave the prints
     /// in place. Zero at either end of the tick.
     pub offset: Vec2,
     /// Add to the linearly interpolated heading before transforming
     /// the marks into local space. Radians.
     pub yaw: f32,
+}
+
+/// Seconds until a root moving at `pace` has left a planted sole, at
+/// `support` from it now, farther off than `reach`. Zero when it
+/// already has, or never comes within it.
+///
+/// The distance is taken whichever way the sole lies. Measured only
+/// along the course, a sole planted before a sharp corner still looked
+/// close after it: the root had gone off to one side, the other leg
+/// finished its swing at leisure, and the planted one was left most of
+/// a metre away with the hip pulled down to reach it.
+fn room(support: Vec2, pace: Vec2, reach: f32) -> f32 {
+    let v = pace.length_squared();
+    if v < 1e-8 {
+        return f32::INFINITY;
+    }
+    let b = support.dot(pace);
+    let c = support.length_squared() - reach * reach;
+    let d = b * b - v * c;
+    if d <= 0. {
+        return 0.;
+    }
+    ((b + d.sqrt()) / v).max(0.)
 }
 
 /// Fixed tick footprint controller. All offsets are local to the last
@@ -93,8 +146,10 @@ pub struct Footsteps {
     angular: f32,
     prior_turn: f32,
     velocity: Vec2,
+    pace: [Vec2; 2],
     acceleration: [Vec2; 2],
     cadence: f32,
+    cycle: [f32; 2],
     error: f32,
     // Timing left over at the two double-support boundaries, in
     // fractions of this step. Sole exchanges stay deterministic at
@@ -136,8 +191,10 @@ impl Footsteps {
             angular: 0.,
             prior_turn: 0.,
             velocity: Vec2::ZERO,
+            pace: [Vec2::ZERO; 2],
             acceleration: [Vec2::ZERO; 2],
             cadence: 0.,
+            cycle: [stride.cycle; 2],
             error: 0.,
             timing: [0.; 2],
             weight: 0.,
@@ -186,6 +243,12 @@ impl Footsteps {
             self.acceleration[1].lerp(accel.clamp_length_max(5.), (dt * 5.).min(1.)),
         ];
         self.velocity = self.velocity.lerp(pace, (dt * 7.8).min(1.));
+        self.pace = [self.pace[1], self.velocity];
+        let natural = stride.cycle_at(speed);
+        self.cycle = [
+            self.cycle[1],
+            self.cycle[1] + (natural - self.cycle[1]) * (dt * 4.).min(1.),
+        ];
         self.amount[0] = self.amount[1];
         let turning = (turn.abs() / dt * 0.247).min(1.);
         let pace_ratio = (speed / size).min(2.8);
@@ -206,20 +269,25 @@ impl Footsteps {
         let lateral = towards.perp_dot(pace);
         // Shorter, quicker passes around a corner or a step backwards.
         let motion = (pace_ratio * 4.2).min(1.).max(turning);
-        let fast = pace_ratio
-            .max(turning * 1.37)
-            .max(lateral.abs() / size * 1.46)
-            .max(-forward / size * 1.32);
-        let desired = (0.5 / fast.max(0.01)).clamp(0.225, 0.38 + motion * 0.181);
+        // The step a person would take at this speed on a straight
+        // course. Sidling, backing and turning are quicker than that.
+        let longest = 0.82 * size.sqrt();
+        let natural = stride.step_time(speed);
+        let hurried = turning
+            .max(lateral.abs() / size * 1.07)
+            .max(-forward / size * 0.97)
+            .max(0.01);
+        let desired = natural
+            .min(0.365 / hurried)
+            .clamp(0.225, 0.38 + motion * (longest - 0.38));
         let side_step = (lateral.abs() / speed.max(0.26)).powi(2);
         // A turn is taken in short open steps. Otherwise the planted
         // leg is twisted through most of a right angle before the
         // leading heel can take weight.
         let pivot = turning * (1. - 0.78 * pace_ratio.min(1.));
         let duration = desired
-            .min(0.35 + 0.12 * motion + 0.11 * effort)
-            .min(0.56 - 0.232 * side_step)
-            .min(0.32 + 0.27 * (1. - pivot * 1.83).max(0.));
+            .min(longest - (longest - 0.328) * side_step)
+            .min(0.32 + (longest - 0.32) * (1. - pivot * 1.83).max(0.));
         let direction = (self.velocity + pace) * 0.5;
         let advance = direction * duration;
         let home = |i: usize| Print {
@@ -263,10 +331,11 @@ impl Footsteps {
             if speed > size * 0.14 {
                 let support = self.marks[self.side ^ 1].offset;
                 let behind = 0.273 + 0.118 * (forward / speed).max(0.);
-                let room = size * behind + support.dot(pace) / speed;
-                let limit = (room / (speed * dt) + 0.08)
-                    .floor()
-                    .max((0.218 / dt).ceil().max(1.));
+                let left = room(support, pace, size * behind);
+                // (No step is quicker than 0.22 s, however late: at
+                // 0.16 s the knee of a figure rounding a corner went
+                // at more than nine metres a second.)
+                let limit = (left / dt + 0.08).floor().max((0.218 / dt).ceil().max(1.));
                 ticks = ticks.min(limit);
             }
             // Walking out of a pivot is the worst case for the
@@ -292,6 +361,23 @@ impl Footsteps {
                 self.timing[1],
                 (-self.error / duration).clamp(-0.092, 0.092),
             ];
+        } else {
+            // Conditions changed with a foot in the air. A walker who
+            // brakes, turns or is pushed aside finishes a leisurely
+            // step sooner instead of twisting on the planted sole.
+            let mut quick = 0.8 * dt / duration;
+            // One who speeds up runs out of ground behind the hip
+            // before a step planned at the slower pace would land.
+            if speed > size * 0.14 {
+                let support = self.marks[self.side ^ 1].offset;
+                let behind = 0.273 + 0.118 * (forward / speed).max(0.);
+                let ticks = (room(support, pace, size * behind) / dt).max(1.);
+                quick = quick.max((1. - self.finish) / ticks);
+            }
+            if quick > self.cadence {
+                self.cadence = quick.min(1.);
+                self.error = 0.;
+            }
         }
         self.start = self.finish;
         self.finish = (self.start + self.cadence).min(1.);
@@ -344,9 +430,20 @@ impl Footsteps {
             // A collision or a stop can invalidate the remaining
             // stride. Don't let the heel drag the hip down to reach a
             // step planned for a root that is no longer advancing.
+            let mut take = adjust;
             if excess > 0. {
                 let over = previous.offset.distance(mark.offset).max(0.001);
-                let take = (excess / over).clamp(adjust, 1.);
+                take = (excess / over).clamp(adjust, 1.);
+            }
+            // Nor is a sole put down behind a root that has set off
+            // since the swing began: that leaves the other leg at
+            // full stretch before it has taken a step. (At a steady
+            // walk the landing is a fifth of a stride ahead.)
+            if speed > size * 0.14 {
+                let lag = (center - previous.offset).dot(pace) / speed;
+                take = take.max(((lag - size * 0.04) / (size * 0.12)).clamp(0., 1.));
+            }
+            if take > adjust {
                 next = previous.lerp(mark, take);
             }
             self.goal = next;
@@ -406,6 +503,8 @@ impl Footsteps {
             turn: self.turn[0] + (self.turn[1] - self.turn[0]) * t,
             rest: self.rest[0] + (self.rest[1] - self.rest[0]) * t,
             acceleration: self.acceleration[0].lerp(self.acceleration[1], t),
+            velocity: self.pace[0].lerp(self.pace[1], t),
+            cycle: self.cycle[0] + (self.cycle[1] - self.cycle[0]) * t,
         }
     }
 }
@@ -568,8 +667,9 @@ mod tests {
                 let a = w.sample(0.);
                 let b = w.sample(1.);
                 let clock = (b.phase - a.phase).rem_euclid(1.);
+                let period = 2. * PERSON.step_time(PERSON.cycle);
                 assert!(
-                    (clock - dt).abs() < 0.00001,
+                    (clock - dt / period).abs() < 0.00001,
                     "tick {dt}, gait advanced {clock}"
                 );
                 assert!(a.offset == Vec2::ZERO && b.offset == Vec2::ZERO);
@@ -609,8 +709,12 @@ mod tests {
                 let mut plan = Footsteps::standing(stride, 0.);
                 let mut contacts = 0;
                 let mut next = None;
-                let advance = Vec2::X * dt * stride.cycle;
-                for _ in 0..(10. / dt) as usize {
+                // Each build at its own comfortable pace, for ten of
+                // its own step periods at twenty steps.
+                let pace = stride.comfortable_speed();
+                let advance = Vec2::X * dt * pace;
+                let seconds = 20. * stride.step_time(pace);
+                for _ in 0..(seconds / dt) as usize {
                     plan.advance(stride, advance, 0., 0., dt);
                     let pose = plan.sample(1.);
                     for (i, p) in pose.feet.iter().enumerate() {
@@ -624,5 +728,42 @@ mod tests {
                 assert!((19..=21).contains(&contacts), "{dt} s cadence {contacts}");
             }
         }
+    }
+
+    #[test]
+    fn a_slower_walk_shortens_the_step_as_well_as_the_cadence() {
+        // Adult strides and step rates measured on level ground:
+        // metres per second, metres per cycle, steps per minute.
+        for (speed, cycle, rate) in [
+            (0.7, 1.05, 80.),
+            (1.0, 1.22, 98.),
+            (1.3, 1.36, 115.),
+            (1.6, 1.48, 130.),
+            (2.0, 1.63, 147.),
+        ] {
+            let found = PERSON.cycle_at(speed);
+            assert!((found - cycle).abs() < 0.06, "{speed} m/s: {found} m");
+            let dt = 1. / 60.;
+            let mut plan = Footsteps::standing(PERSON, 0.);
+            let mut contacts = 0;
+            for i in 0..(24. / dt) as usize {
+                plan.advance(PERSON, Vec2::X * speed * dt, 0., 0., dt);
+                let pose = plan.sample(1.);
+                if i as f32 * dt >= 4. {
+                    contacts += pose.feet.iter().filter(|p| p.progress == 1.).count();
+                    assert!((pose.cycle - found).abs() < 0.01);
+                    assert!((pose.velocity.x - speed).abs() < 0.01);
+                }
+            }
+            let measured = contacts as f32 * 3.;
+            assert!(
+                (measured - rate).abs() < 7.,
+                "{speed} m/s: {measured} steps a minute"
+            );
+        }
+        // Children and tall adults walk alike at the same Froude number.
+        let mut child = PERSON;
+        child.cycle *= 0.6;
+        assert!((child.comfortable_speed() / PERSON.comfortable_speed() - 0.6f32.sqrt()).abs() < 1e-5);
     }
 }

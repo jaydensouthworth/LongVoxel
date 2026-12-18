@@ -14,6 +14,50 @@ use bytemuck::{Pod, Zeroable};
 pub use fine::FineSurface;
 use glam::{DVec3, Quat, Vec2, Vec3, Vec3A};
 
+/// A figure shorter than this many pixels is drawn from its directional
+/// views. Set LV_CROWD_DETAIL_PX to measure the cost of the meshes drawn
+/// above it. The views hold 32 texels and soften beyond that.
+pub(crate) fn detail_px() -> f32 {
+    static PIXELS: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *PIXELS.get_or_init(|| {
+        std::env::var("LV_CROWD_DETAIL_PX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|p: &f32| p.is_finite() && *p >= 8.)
+            .unwrap_or(32.)
+    })
+}
+
+/// (to measure with, LV_CROWD_FINE_REACH: how many times farther than
+/// "its error is a pixel" a figure keeps its fine geometry. One unless
+/// set. The rule is right where a model states its true error: a game
+/// whose figures changed visibly at the switch had stated half of it.)
+pub(crate) fn fine_reach() -> f32 {
+    static REACH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *REACH.get_or_init(|| {
+        std::env::var("LV_CROWD_FINE_REACH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|r: &f32| r.is_finite() && (0.25..=16.).contains(r))
+            .unwrap_or(1.)
+    })
+}
+
+/// (diagnostic, LV_CROWD_SKIP with b: a mesh gives way to its distant
+/// view at a line, as it did before the two were drawn together across
+/// a band of sizes)
+pub(crate) fn tier_band_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LV_CROWD_SKIP").is_ok_and(|parts| parts.contains('b')))
+}
+
+/// (diagnostic, LV_CROWD_SKIP with f: no figure is given its fine
+/// geometry and close shading)
+pub(crate) fn fine_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("LV_CROWD_SKIP").is_ok_and(|parts| parts.contains('f')))
+}
+
 /// One sample of a part's rigid transform, from its model's low corner
 /// (metres) into the character's coordinate system. +Y is up, +X forward.
 #[derive(Debug, Clone, Copy)]
@@ -169,6 +213,7 @@ impl Model {
             poses,
             atlas::PHASES,
             &[],
+            0,
         )
     }
 
@@ -187,7 +232,7 @@ impl Model {
         poses: &[Pose],
         phases: usize,
     ) -> Result<Self> {
-        Self::build(parts.iter().copied(), poses, phases, &[])
+        Self::build(parts.iter().copied(), poses, phases, &[], 0)
     }
 
     /// Bake per-vertex shading directions from the local occupancy
@@ -199,11 +244,25 @@ impl Model {
         phases: usize,
         rounding: &[f32],
     ) -> Result<Self> {
+        Self::bake_rigged(parts, poses, phases, rounding, 0)
+    }
+
+    /// Like [Self::bake_sculpted], with additional control joints for
+    /// [FineSurface::skin]. Append these transforms to *each* sample
+    /// and live pose. They need no duplicate voxel volume, base mesh
+    /// or draw. The total palette must still fit in [MAX_PARTS].
+    pub fn bake_rigged(
+        parts: &[Part<'_>],
+        poses: &[Pose],
+        phases: usize,
+        rounding: &[f32],
+        controls: usize,
+    ) -> Result<Self> {
         ensure!(
             rounding.len() == parts.len() && rounding.iter().all(|x| (0. ..=1.).contains(x)),
             "invalid per-part rounding"
         );
-        Self::build(parts.iter().copied(), poses, phases, rounding)
+        Self::build(parts.iter().copied(), poses, phases, rounding, controls)
     }
 
     fn build<'a>(
@@ -211,13 +270,17 @@ impl Model {
         poses: &[Pose],
         phases: usize,
         rounding: &[f32],
+        controls: usize,
     ) -> Result<Self> {
         ensure!(
             phases.is_power_of_two() && phases <= atlas::PHASES,
             "invalid number of directional phases"
         );
-        let count = parts.len();
-        ensure!((1..=MAX_PARTS).contains(&count), "invalid crowd part count");
+        let count = parts.len().saturating_add(controls);
+        ensure!(
+            parts.len() != 0 && count <= MAX_PARTS,
+            "invalid crowd part count"
+        );
         ensure!(
             poses.len() == count * SAMPLES,
             "incorrect crowd pose palette length"
@@ -532,7 +595,43 @@ pub(crate) struct DrawUnit {
     direction: u32,
     scale: f32,
     style: u32,
+    // The slope of the ground in two signed halves. The lowest bit of
+    // the first says the figure has its own near shadow map; the
+    // lowest five of the second carry the change of tier below. A
+    // slope is none the worse for a thousandth.
     gradient: u32,
+}
+
+/// The sizes, as multiples of the size at which a mesh gives way to its
+/// distant view, between which both are drawn (see `mesh_share`).
+/// The whole band is above that size: a mesh costs what it did when it
+/// simply stopped there, and what is added is a small view of each
+/// figure up to a quarter larger. (About it, seven eighths to nine
+/// eighths, there were some 15% more meshes to draw and a walk through
+/// a market town lost 0.12 ms of GPU time a frame.)
+const TIER_BAND: [f32; 2] = [1., 1.25];
+/// In [DrawUnit::gradient]: the mesh's share of the figure in
+/// sixteenths while both tiers draw it (nothing when one draws it all).
+const TIER_SHARE: u32 = 15 << 16;
+/// In [DrawUnit::gradient]: the distant view of a figure whose mesh is
+/// drawn as well. The mesh casts the figure's shadow, the view none.
+const TIER_NO_SHADOW: u32 = 1 << 20;
+
+impl DrawUnit {
+    #[inline]
+    fn shared(mut self, mesh_sixteenths: u32, second: bool) -> Self {
+        let share = if mesh_sixteenths >= 16 { 0 } else { mesh_sixteenths };
+        self.gradient = (self.gradient & !(TIER_SHARE | TIER_NO_SHADOW))
+            | (share << 16)
+            | if second { TIER_NO_SHADOW } else { 0 };
+        self
+    }
+
+    /// Drawn in part only, the rest of it by its other tier.
+    #[inline]
+    fn in_part(&self) -> bool {
+        self.gradient & TIER_SHARE != 0
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -582,6 +681,14 @@ impl Frame {
         self.poses.len() + self.attached
     }
 
+    /// Figures put together from a library's pieces this frame, each in
+    /// its own pose. Those that asked to be and were not (too small on
+    /// screen, or no live slots left) are among [Counts::geometry] and
+    /// [Counts::distant] as their plain silhouettes.
+    pub fn assembled(&self) -> usize {
+        self.batches.iter().map(|b| b.assembled.len()).sum()
+    }
+
     pub(crate) fn pose_bytes(&self) -> &[u8] {
         bytemuck::cast_slice(&self.poses)
     }
@@ -590,6 +697,11 @@ impl Frame {
     // this horizontal segment. Ignore height and pad the capsule so
     // borderline candidates use the original shader calculation.
     fn may_fade(&self, unit: &DrawUnit) -> bool {
+        // (A figure changing tier is drawn on some samples of a pixel
+        // and not on others, which is the same programmable mask.)
+        if unit.in_part() {
+            return true;
+        }
         let [_, x, _, z, radius] = self.sight;
         let [px, _, pz] = unit.position;
         if radius <= 0. || (x == px && z == pz) {
@@ -607,12 +719,11 @@ impl Frame {
 
     pub(crate) fn regular_fade(&self, model: usize) -> bool {
         let batch = &self.batches[model];
-        self.sight[4] > 0.
-            && batch
-                .geometry
-                .iter()
-                .chain(&batch.refined)
-                .any(|unit| self.may_fade(unit))
+        batch
+            .geometry
+            .iter()
+            .chain(&batch.refined)
+            .any(|unit| self.may_fade(unit))
     }
 
     #[inline]
@@ -729,7 +840,7 @@ impl Frame {
             forward: basis.z_axis.into(),
             tan: Vec2::new(x, y),
             margin: Vec2::new(1f32.hypot(x), 1f32.hypot(y)),
-            detail: h as f32 / (2. * y * 32.),
+            detail: h as f32 / (2. * y * detail_px()),
         })
     }
 }
@@ -790,7 +901,7 @@ impl Collector<'_> {
         if z <= 0. {
             f32::INFINITY
         } else {
-            self.detail * 32. / z
+            self.detail * detail_px() / z
         }
     }
 
@@ -945,6 +1056,28 @@ impl Collector<'_> {
         z < (m.height.max(m.width) * self.detail + m.radius) * scale
     }
 
+    /// How much of a figure its mesh draws, in sixteenths; its distant
+    /// view draws the rest. Sixteen nearer than the band about the
+    /// size at which the two change over, nothing beyond it.
+    ///
+    /// The two are different pictures of one figure (a posed mesh and
+    /// a small view of its silhouette at a baked moment of its walk),
+    /// and exchanged at a line each exchange is seen, at any size: a
+    /// figure near the line also went back and forth as the camera
+    /// turned, since its depth along the view changes though its
+    /// distance does not. Across the band each is drawn on the samples
+    /// the other leaves, so one gives way to the other by degrees.
+    #[inline]
+    fn mesh_share(&self, m: &Model, z: f32, scale: f32) -> u32 {
+        let change = (m.height.max(m.width) * self.detail + m.radius) * scale;
+        let size = change / z.max(1e-3);
+        if tier_band_off() {
+            return if size > 1. { 16 } else { 0 };
+        }
+        let t = (size - TIER_BAND[0]) / (TIER_BAND[1] - TIER_BAND[0]);
+        (t.clamp(0., 1.) * 16.).round() as u32
+    }
+
     #[inline]
     fn queue(
         &mut self,
@@ -956,9 +1089,13 @@ impl Collector<'_> {
     ) -> bool {
         let m = &self.models[model];
         let phase = f32::from_bits(draw.motion);
-        let detailed = self.detailed(m, z, draw.scale);
+        let share = self.mesh_share(m, z, draw.scale);
         let batch = &mut self.frame.batches[model];
-        let instances = if detailed {
+        if share < 16 {
+            batch.distant.push(draw.shared(share, share > 0));
+        }
+        draw = draw.shared(share, false);
+        let instances = if share > 0 {
             if let Some(write) = pose {
                 let start = self.frame.poses.len();
                 let end = start + m.part_count();
@@ -972,7 +1109,7 @@ impl Collector<'_> {
             }
             if m.fine
                 .as_ref()
-                .is_some_and(|l| z - radius < l.error_m * 32. * self.detail * draw.scale)
+                .is_some_and(|l| !fine_off() && z - radius < l.error_m * detail_px() * self.detail * draw.scale * fine_reach())
             {
                 draw.gradient |= 1;
                 &mut batch.refined
@@ -980,7 +1117,7 @@ impl Collector<'_> {
                 &mut batch.geometry
             }
         } else {
-            &mut batch.distant
+            return false;
         };
         let live = draw.motion & LIVE != 0;
         instances.push(draw);
@@ -1094,6 +1231,76 @@ mod tests {
             assert_eq!(visible[2].motion, 0.625f32.to_bits());
             assert_eq!(visible[2].motion, visible[3].motion);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_figure_changes_tier_by_degrees() -> Result<()> {
+        let p = Pose {
+            translation: Vec3::new(0., 0.3, 0.1),
+            rotation: Quat::IDENTITY,
+        };
+        let models = [Model::bake(&[([1; 3], &[2])], &[p; SAMPLES])?];
+        let mut frame = Frame::default();
+        let camera = Camera {
+            pos: DVec3::new(-1e6, 0.3, 1e6),
+            yaw: 0.,
+            pitch: 0.,
+            fov_y: 1.,
+        };
+        // Drawing back from it: all mesh, then both with the mesh's
+        // share falling a sixteenth at a time, then all distant view.
+        let mut last = 16;
+        let mut band = [f64::NAN; 2];
+        let mut d = 0.5;
+        while d < 60. {
+            let mut out = frame.begin(&models, camera, [1920, 1080])?;
+            out.push(
+                0,
+                Instance {
+                    at: camera.pos + DVec3::X * d - DVec3::Y * 0.3,
+                    facing: Vec2::X,
+                    phase: 0.625,
+                    uniform: [0; 2],
+                    selected: false,
+                },
+            );
+            let batch = &frame.batches[0];
+            let share = match (batch.geometry.as_slice(), batch.distant.as_slice()) {
+                ([mesh], []) => {
+                    assert!(!mesh.in_part() && mesh.gradient & TIER_NO_SHADOW == 0);
+                    assert!(!frame.regular_fade(0));
+                    16
+                }
+                ([], [view]) => {
+                    assert!(!view.in_part() && view.gradient & TIER_NO_SHADOW == 0);
+                    0
+                }
+                ([mesh], [view]) => {
+                    // Each on the samples the other leaves, and one shadow.
+                    assert_eq!(mesh.gradient & TIER_SHARE, view.gradient & TIER_SHARE);
+                    assert!(mesh.in_part() && frame.regular_fade(0));
+                    assert_eq!(mesh.gradient & TIER_NO_SHADOW, 0);
+                    assert_eq!(view.gradient & TIER_NO_SHADOW, TIER_NO_SHADOW);
+                    (mesh.gradient & TIER_SHARE) >> 16
+                }
+                other => panic!("{:?}", (other.0.len(), other.1.len())),
+            };
+            assert!(share == last || share + 1 == last, "{last} to {share} at {d}");
+            if share < 16 && last == 16 {
+                band[0] = d;
+            }
+            if share == 0 && last > 0 {
+                band[1] = d;
+            }
+            last = share;
+            d *= 1.002;
+        }
+        assert_eq!(last, 0);
+        // (Sizes of five quarters of the change down to the change, less
+        // the half sixteenth at either end that rounds to all or none.)
+        let ratio = band[1] / band[0];
+        assert!(ratio > 1.2 && ratio < 1.29, "{band:?}");
         Ok(())
     }
 

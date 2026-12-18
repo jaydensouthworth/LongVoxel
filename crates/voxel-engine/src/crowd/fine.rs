@@ -1,5 +1,5 @@
 //! An optional surface for voxel features visible at close range.
-//! Every patch follows a joint of the base volume. Unchanged geometry
+//! Each corner follows one joint. Unchanged geometry
 //! shares its original vertices. The additional surface is built once.
 mod contact;
 use super::{surface, Model, Part, Vertex, MAX_PARTS};
@@ -39,7 +39,30 @@ impl FineSurface {
         breaks: [&[u32]; 3],
         place: impl Fn([u32; 3]) -> Vec3,
     ) -> Result<()> {
-        ensure!(joint < self.parts, "unknown fine surface joint");
+        self.skin(&[joint], grid, rounding, breaks, |key| (joint, place(key)))
+    }
+
+    /// Replace several rigid pieces with a connected grid. Return a joint
+    /// and position for each corner in a **common bind frame** in metres.
+    /// The joint's pose takes that frame into the actor's pose. Every
+    /// occurrence of a corner must get the same binding. Add breaks where
+    /// bindings change so no unsplit edge crosses a moving row.
+    ///
+    /// This works with the ordinary packed vertex and one transform per
+    /// vertex. A cell spanning joints cannot be split into components.
+    pub fn skin(
+        &mut self,
+        replace: &[usize],
+        grid: Part<'_>,
+        rounding: f32,
+        breaks: [&[u32]; 3],
+        bind: impl Fn([u32; 3]) -> (usize, Vec3),
+    ) -> Result<()> {
+        ensure!(
+            !replace.is_empty() && replace.iter().all(|&i| i < self.parts),
+            "unknown fine surface joint"
+        );
+        let joint = replace[0];
         ensure!((0. ..=1.).contains(&rounding), "invalid surface rounding");
         let begin = self.vertices.len();
         let index = self.indices.len();
@@ -59,12 +82,16 @@ impl FineSurface {
             for quad in vertices.chunks_exact_mut(4) {
                 // The mean tangents are shared by the two triangles.
                 // Keep one diffuse plane across a slightly twisted block.
-                let p: [Vec3; 4] = std::array::from_fn(|i| {
-                    let c = (Vec3::from(quad[i].position) / grid.voxel_size_m)
+                let mut p = [Vec3::ZERO; 4];
+                for (corner, point) in quad.iter_mut().zip(&mut p) {
+                    let c = (Vec3::from(corner.position) / grid.voxel_size_m)
                         .round()
                         .as_uvec3();
-                    place(c.to_array())
-                });
+                    let (id, pos) = bind(c.to_array());
+                    ensure!(id < self.parts, "unknown skin joint");
+                    corner.face = (corner.face & !(255 << 16)) | (id as u32) << 16;
+                    *point = pos;
+                }
                 let u = p[1] - p[0] + (p[2] - p[3]);
                 let v = p[3] - p[0] + (p[2] - p[1]);
                 let Some(n) = u.cross(v).try_normalize() else {
@@ -91,7 +118,9 @@ impl FineSurface {
             Ok(())
         })();
         if result.is_ok() {
-            self.replaced[joint] = true;
+            for &id in replace {
+                self.replaced[id] = true;
+            }
         } else {
             self.vertices.truncate(begin);
             self.indices.truncate(index);
@@ -104,7 +133,7 @@ impl FineSurface {
 // dominant axis bounds rounding error at oblique angles.
 fn orient(face: u32, n: Vec3) -> u32 {
     let a = n.abs().max_position();
-    let component = |i: usize| ((n[(a + i) % 3] * 8.).round() as i32 as u32) & 15;
+    let component = |i: usize| ((n[(a + i) % 3] * 7.).round() as i32 as u32) & 15;
     (face & 0x00fff8ff)
         | (u32::from(n[a] > 0.) << 8)
         | ((a as u32) << 9)
@@ -194,6 +223,51 @@ mod tests {
             rotation: Quat::IDENTITY,
         };
         Model::bake_parts(&[grid, grid], &[joint; 2 * SAMPLES])
+    }
+    #[test]
+    fn a_shared_skin_keeps_its_seam_and_needs_no_extra_volume() -> Result<()> {
+        let grid = Part {
+            dims: [1; 3],
+            cells: &[9],
+            voxel_size_m: 0.5,
+        };
+        let pose = Pose {
+            rotation: Quat::IDENTITY,
+            translation: Vec3::ZERO,
+        };
+        let mut track = [pose; 3 * SAMPLES];
+        for (k, frame) in track.chunks_exact_mut(3).enumerate() {
+            frame[1].translation = Vec3::Y * 0.5;
+            frame[2].translation.x = k as f32 * 0.04;
+        }
+        let mut m = Model::bake_rigged(&[grid, grid], &track, 1, &[0.; 2], 1)?;
+        assert_eq!((m.part_count(), m.base_triangles()), (3, 24));
+        let body = Part {
+            dims: [1, 2, 1],
+            cells: &[9, 9],
+            ..grid
+        };
+        let start = m.vertices.len();
+        m.refine(0.1, |surface| {
+            assert!(surface
+                .skin(&[0, 1], body, 0., [&[]; 3], |_| (3, Vec3::ZERO))
+                .is_err());
+            surface.skin(&[0, 1], body, 0., [&[], &[1], &[]], |key| {
+                let p = Vec3::from(key.map(|v| v as f32)) * 0.5;
+                (if key[1] == 1 { 2 } else { 0 }, p)
+            })
+        })?;
+        assert_eq!(m.triangle_count(), 20);
+        let mut seam = 0;
+        for v in &m.vertices[start..] {
+            let edge = v.position[1] == 0.5;
+            assert_eq!((v.face >> 16) & 255, if edge { 2 } else { 0 });
+            seam += usize::from(edge);
+        }
+        assert_eq!(seam, 16);
+        assert!(m.cull_radius() > 2.5);
+        assert!(m.into_components().is_err());
+        Ok(())
     }
     #[test]
     fn failure_does_not_partially_replace_the_original() -> Result<()> {

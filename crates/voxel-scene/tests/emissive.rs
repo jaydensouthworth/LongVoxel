@@ -404,6 +404,77 @@ fn upright_glass_preserves_sight_lines_and_reflects_the_room() -> Result<()> {
     Ok(())
 }
 
+/// What is seen through a pane is followed from frame to frame at its
+/// own distance, not at the pane's. The eye walks sideways past a
+/// window a few paces off, with a bright panel on the far wall behind
+/// it: at the end of the walk the panel's upright edges are where a
+/// still picture from the same place has them, as nearly as they are
+/// with no glass in the window at all.
+///
+/// (They were followed at the pane's distance. In a game, a street seen
+/// through a leaded window from a pace away slid twenty pixels a frame
+/// against its own history as the player walked past, and stood as a
+/// stippled smear for as long as they moved.)
+#[test]
+fn what_is_seen_through_a_pane_does_not_smear_as_the_eye_moves() -> Result<()> {
+    let mut scene = room()?;
+    scene.apply(emission("4.0")?)?;
+    let mut gpu = Gpu::new(false)?;
+    let mut r = HeadlessRenderer::new(&mut gpu, WIDTH, HEIGHT)?;
+    let mut env = scene.env();
+    env.sun_intensity = 0.;
+    env.haze = 0.;
+    r.inner.set_environment(env);
+    r.inner.set_materials(&mut gpu, scene.materials())?;
+    let mut smear = Vec::new();
+    for (tag, material) in [("open", 0), ("glass", 5)] {
+        fill(&scene, [3., 2.5, -2.], [3.125, 6., 2.], material)?;
+        let world = upload(&scene, &mut gpu, &mut r)?;
+        // At rest, where the walk is to end.
+        let mut view = setup(1.);
+        for _ in 0..80 {
+            r.render(&gpu, &view)?;
+        }
+        let still = r.read_pixels(&gpu)?;
+        // Past the window: sideways, a centimetre and a half a frame.
+        let frames = 48;
+        for i in 0..=frames {
+            view.camera.pos.z = 32. - 0.015 * f64::from(frames - i);
+            view.time_s = f64::from(i) / 200.;
+            r.render(&gpu, &view)?;
+        }
+        let moving = r.read_pixels(&gpu)?;
+        if let Some(dir) = std::env::var_os("LV_EMISSION_IMAGES") {
+            std::fs::create_dir_all(&dir)?;
+            save_png(&Path::new(&dir).join(format!("walk-{tag}-still.png")), WIDTH, HEIGHT, &still)?;
+            save_png(&Path::new(&dir).join(format!("walk-{tag}-moving.png")), WIDTH, HEIGHT, &moving)?;
+        }
+        // About the panel's two upright edges (it spans columns 166 to
+        // 218 and rows 42 to 94).
+        let (mut sum, mut count) = (0f64, 0f64);
+        for y in 50..86 {
+            for x in (156..176).chain(208..228) {
+                let at = 4 * (y * WIDTH + x) as usize;
+                for c in 0..3 {
+                    sum += (f64::from(still[at + c]) - f64::from(moving[at + c])).abs();
+                    count += 1.;
+                }
+            }
+        }
+        eprintln!("{tag}: the moving picture is {:.2} of 255 from the still one about the panel's edges", sum / count);
+        smear.push(sum / count);
+        world.destroy(&mut gpu);
+    }
+    r.destroy(&mut gpu);
+    assert!(
+        smear[1] < 1.6 * smear[0] + 2.5,
+        "through glass the edges are {:.2} off, {:.2} with none",
+        smear[1],
+        smear[0]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_profile_is_a_finite_opaque_material_edit_at_every_world_resolution() -> Result<()> {
     use voxel_engine::material::Pattern;

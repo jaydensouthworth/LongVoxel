@@ -126,7 +126,8 @@ void main() {
     // avoiding three dynamically indexed writes for each normal.
     vec3 n = vec3((face & 256u)!=0u ? 1. : -1., 0., 0.);
     if ((face>>24u)!=0u) {
-        vec2 uv = vec2(bitfieldExtract(int(face),24,4),bitfieldExtract(int(face),28,4)) * 0.125;
+        // (sevenths: see `sculpt` in crowd/surface.rs)
+        vec2 uv = vec2(bitfieldExtract(int(face),24,4),bitfieldExtract(int(face),28,4)) / 7.;
         n = vec3(n.x * sqrt(max(0.,1.-dot(uv,uv))), uv);
     }
     uint axis = (face>>9u)&3u;
@@ -167,7 +168,10 @@ void main() {
     gl_Position = projectPoint(relative);
     material = face&255u;
     style = u.style;
-    coverage = sightCoverage(u.position);
+    // Whole quarters of the sight fade, and above them the mesh's share
+    // of a figure that is changing over to its distant view, in
+    // sixteenths (crowd.frag takes them apart again).
+    coverage = floor(sightCoverage(u.position)*4.+.5) + 8.*float((u.gradient>>16u)&15u);
 #ifdef NEAR_RECEIVE
     localPoint = position;
     centrePoint = relative;

@@ -1,0 +1,113 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#include "frame.glsl"
+#include "svo.glsl"
+
+// Binary, opaque 256^3 page. Positive integer D and Q10 receivers. The
+// direction is deliberately *not* normalized for the reference traversal:
+// all segment parameters along D describe the same half-line.
+layout(local_size_x=64) in;
+layout(set=1,binding=0,std430) readonly buffer Receivers { uvec2 origin[]; };
+layout(set=1,binding=1,std430) buffer Bricks { uvec2 brick[]; };
+layout(set=1,binding=2,std430) buffer Projections { uint depth[]; };
+layout(set=1,binding=3,std430) writeonly buffer Output { uint result[]; };
+layout(push_constant) uniform Limits { uint rays; uint shift; uint unused0; uint unused1; } args;
+#include "projection.glsl"
+
+#ifdef EXTRACT
+// Materialize one 4^3 mask per brick directly from the engine layout.
+// Charge this to construction even for a warm, device-resident tree.
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    uvec3 xyz=uvec3(i,i>>6,i>>12)&63u;
+    Node node=readNode(0u);
+    for(int k=4;k>=0;k-=2){
+        if((node.meta & META_HOMOG)!=0u) break;
+        uvec3 c=(xyz>>k)&3u;
+        uint bit=c.x+4u*c.y+16u*c.z;
+        if(!maskHas(node.mask,bit)){ brick[i]=uvec2(0); return; }
+        node=readNode(node.base+popBelow(node.mask,bit));
+    }
+    brick[i]=node.mask;
+}
+#elif defined(EMIT)
+uvec2 loadBrick(ivec3 b){
+    if(any(greaterThanEqual(b,ivec3(64)))) return uvec2(0);
+    return brick[b.x+64*(b.y+64*b.z)];
+}
+// Erode in x, then y, then z. A voxel can be omitted only if all seven
+// forward neighbours exist, including neighbours in an adjacent brick.
+// Testing axial faces alone loses simultaneous exits through a corner.
+uvec2 alongX(ivec3 b){
+    uvec2 m=loadBrick(b);
+    return m & (((m>>1)&0x77777777u) | ((loadBrick(b+ivec3(1,0,0))<<3)&0x88888888u));
+}
+uvec2 alongXY(ivec3 b){
+    uvec2 m=alongX(b);
+    return m & (((m>>4)&0x0fff0fffu) | ((alongX(b+ivec3(0,1,0))<<12)&0xf000f000u));
+}
+void emitFace(int offset,int stride,int i,ivec2 pq,ivec2 ps,int q,int s){
+    int x=(N-i)*pq.y+q*pq.x+1;
+    int y=(N-i)*ps.y+s*ps.x+1;
+    for(int j=0;j<ps.x;j++)
+        for(int k=0;k<pq.x;k++)
+            atomicMax(depth[offset+x+k+stride*(y+j)],uint(i));
+}
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    uvec2 m=brick[i];
+    if((m.x|m.y)==0u) return;
+    ivec3 b=ivec3(i,i>>6,i>>12)&63;
+    uvec2 lo=alongXY(b), hi=alongXY(b+ivec3(0,0,1));
+    m &= ~(lo & ((lo>>16)|(uvec2(lo.y,hi.x)<<16)));
+    for(int j=0;j<2;j++){
+        uint bits=m[j];
+        while(bits!=0u){
+            int v=findLSB(bits)+j*32;
+            bits &= bits-1u;
+            ivec3 p=4*b+(ivec3(v,v>>2,v>>4)&3);
+            emitFace(0,W,p.x+1,XY,XZ,p.y,p.z);
+            emitFace(Y0,W,p.y+1,XY.yx,YZ,p.x,p.z);
+            emitFace(Z0,H,p.z+1,XZ.yx,YZ.yx,p.x,p.y);
+        }
+    }
+}
+#elif defined(PACK)
+void main(){
+    int i=int(gl_GlobalInvocationID.x);
+    if(2*i>=COUNT) return;
+    uint pair=depth[2*i];
+    if(2*i+1<COUNT) pair|=depth[2*i+1]<<16;
+    depth[COUNT+i]=pair;
+}
+#else
+void main(){
+    uint i=gl_GlobalInvocationID.x;
+    if(i>=args.rays) return;
+    uvec2 p=origin[i+args.shift];
+    ivec3 r=ivec3(p.x&0x3ffffu,(p.x>>18)|((p.y>>18)<<14),p.y&0x3ffffu);
+#ifdef WALK
+    vec3 receiver=vec3(pc.nearRoot.xyz)+vec3(r)/1024.;
+    result[i]=uint(traceOcc(0u,float(N),receiver,vec3(D),0.,0.,float(N),1.,false));
+#elif defined(ORACLE)
+    // Independent exact walk of the original masks uploaded from the CPU.
+    // Simultaneous events advance together. No tree, floats or projections.
+    const ivec3 tick=ivec3(D.x*D.y*D.z)/D;
+    ivec3 pos=r>>10;
+    ivec3 next=(1024-(r&1023))*tick;
+    while(all(lessThan(pos,ivec3(N)))){
+        ivec3 b=pos>>2,v=pos&3;
+        uvec2 bits=brick[b.x+(b.y<<6)+(b.z<<12)];
+        int bit=v.x+4*v.y+16*v.z;
+        if((bits[bit>>5]&(1u<<(bit&31)))!=0u){result[i]=0u;return;}
+        int t=min(next.x,min(next.y,next.z));
+        ivec3 hit=ivec3(equal(next,ivec3(t)));
+        pos+=hit;
+        next+=hit*(1024*tick);
+    }
+    result[i]=1u;
+#else
+    result[i]=projectSun(r);
+#endif
+}
+#endif

@@ -288,7 +288,10 @@ vec4 fetchHistory(vec3 dir, float t, vec2 pixCenter, vec2 res, out float motion,
 // `room`: how far from that level (voxels) what the pixel found was
 // looking at may have stood - half a voxel, but for a pixel not traced
 // beside liquid that lies in sheets (see there).
-vec4 fetchMirror(vec3 dir, float t, float tImage, float room, vec2 pixCenter, vec2 res, out float motion) {
+// `through`: the image is not a mirror's but what a pane is looked
+// through at. There is no level to hold the pixel found to: it has to
+// have been looking through glass too, at something as far off.
+vec4 fetchMirror(vec3 dir, float t, float tImage, float room, bool through, vec2 pixCenter, vec2 res, out float motion) {
     const vec4 NONE = vec4(0.0, 0.0, 0.0, -1.0);
     motion = 0.0;
     vec2 pp;
@@ -308,7 +311,13 @@ vec4 fetchMirror(vec3 dir, float t, float tImage, float room, vec2 pixCenter, ve
     float tp = imageLoad(tPrev, nearest).r;
     float level = dir.y * t + dv.y;
     vec3 pr = prevRay(vec2(nearest) + 0.5, res);
-    if (tp > 1e29 || abs(pr.y * tp - level) > room + 0.0006 * (t + tp)) return NONE;
+    if (through) {
+        // (what that pixel last said of itself: it is this frame's word
+        // if it was traced this frame, and a pane does not move)
+        float was = imageLoad(stampImg, nearest).r;
+        float far = paneDepth(-was);
+        if (was >= 0. || far <= 0. || tp > 1e29 || far > 1.45 * tImage || tImage > 1.45 * far) return NONE;
+    } else if (tp > 1e29 || abs(pr.y * tp - level) > room + 0.0006 * (t + tp)) return NONE;
     pp += phaseNow() - phasePrior();
     pp = clamp(pp, vec2(0.), res - .0005);
     nearest = min(ivec2(pp), hi);
@@ -442,11 +451,14 @@ void main() {
     vec2 res = vec2(resu);
     // traced by the pattern, or out of turn as one of last frame's holes
     float stamp = imageLoad(stampImg, ivec2(pix)).r;
+    // (a negative stamp: what the pixel shows is seen through a pane)
+    bool through = stamp < 0.;
+    stamp = abs(stamp);
     bool pattern = isTraced(pix);
     bool traced = pattern || floor(stamp) == tracedStamp();
     // (what the pixel said of itself when it was last traced: this frame,
     // or a few ago)
-    float tImage = mirrorDepth(stamp);
+    float tImage = through ? paneDepth(stamp) : mirrorDepth(stamp);
     bool haveHistory = pc.misc.x > 0.5;
     bool fixedView = pc.misc3.y > 0.;
     bool discardHeld = false;
@@ -479,7 +491,7 @@ void main() {
         if (haveHistory) {
 #endif
             if (tImage > 0.0) {
-                h = fetchMirror(dir, tEst, tImage, 0.5, pixCenter, res, motion);
+                h = fetchMirror(dir, tEst, tImage, 0.5, through, pixCenter, res, motion);
                 // What stands in rippled water changes as the water goes
                 // by, though the thing mirrored be at rest on the screen
                 // - a far mountain seen from a camera moving along a lake
@@ -490,7 +502,9 @@ void main() {
                 // a smear of itself across the lake.)
                 vec2 sp;
                 float sd;
-                if (pc.light2.y < 0.5 && toPrev(camDelta() + dir * tEst, res, sp, sd)) {
+                // (Not a pane: glass does not ripple, and what is seen
+                // through it moves only as itself.)
+                if (!through && pc.light2.y < 0.5 && toPrev(camDelta() + dir * tEst, res, sp, sd)) {
                     motion = max(motion, length(sp - pixCenter));
                 }
             } else {
@@ -700,7 +714,9 @@ void main() {
                 // image traced, 30,000 pixels of a lake a frame, each one
                 // sample and no more. That was noise in a still picture.)
                 float spread = 0.0;
-                if (dir.y < -1e-4) {
+                // (Not a pane, which is upright: its depth is that of
+                // the samples beside it.)
+                if (dir.y < -1e-4 && !through) {
                     vec2 k = 2.0 / res;
                     float level = 1e30;
                     vec2 u1 = (vec2(d1) + 0.5) * k - 1.0, u2 = (vec2(d2) + 0.5) * k - 1.0;
@@ -734,7 +750,7 @@ void main() {
                         spread = min(most - level, 8.0);
                     }
                 }
-                h = fetchMirror(dir, tFirst, tImage, 0.5 + spread, pixCenter, res, motion);
+                h = fetchMirror(dir, tFirst, tImage, 0.5 + spread, through, pixCenter, res, motion);
                 // ... and with the camera moving, what it showed is held
                 // to what the four samples of this frame beside it show:
                 // where they are all sky it is not still mountain. (Its
@@ -790,7 +806,7 @@ void main() {
                 ivec2 source = ip + offset;
                 if (all(greaterThanEqual(source, ivec2(0))) && all(lessThanEqual(source, hi))) {
                     vec4 ray = imageLoad(rayColor, gbufCell(uvec2(source)));
-                    if (ray.a == 0. && mirrorDepth(imageLoad(stampImg, source).r) == 0.) {
+                    if (ray.a == 0. && mirrorDepth(abs(imageLoad(stampImg, source).r)) == 0.) {
                         float a = max(1. / (h.a + 1.), movingWeight(motion, 4., true));
                         col = movingSample(h.rgb, ray.rgb, previous, vec2(offset), res, a, motion);
                     }

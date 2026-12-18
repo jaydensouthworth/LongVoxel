@@ -15,6 +15,7 @@ layout(location=1) in vec2 uv;
 layout(location=2) flat in uint imageOffset;
 layout(location=3) flat in vec4 floorPlane;
 layout(location=6) in float visibility;
+layout(location=7) flat in float skyOpen;
 layout(location=0) out vec4 outColor;
 float tap(ivec2 p) {
     if (any(greaterThanEqual(uvec2(p),uvec2(32u)))) return 0.;
@@ -53,8 +54,16 @@ void main() {
     if (live) shadow = 1.-nearOcclusion(world,normal,1.-shadow);
     if (shadow<=0.) discard;
 #endif
-    vec3 sky = skyAmbient(normal);
+    // What is left in the shadow is what the ground has without the
+    // sun: the part of the sky that is open over the figure casting it,
+    // and a twentieth of the sunlight, back from whatever stands round.
+    // With the whole sky and nothing else, a walker's shadow on open
+    // paving was twice as blue as the shadow of a post beside it (0.32
+    // of the lit blue against 0.165, 0.09 of the red against 0.075, in
+    // the city market at half past ten, 2026-12-16): the mark
+    // of something laid over the picture and not standing in it.
     vec3 sun = pc.sunColor.rgb * max(dot(normal,pc.sun.xyz),0.);
+    vec3 sky = skyAmbient(normal) * (0.12 + 0.28*skyOpen) + sun * 0.05;
     vec3 lit = fromDisplay(imageLoad(frameColor,pixel).rgb);
     outColor = vec4(toDisplay(lit * mix(vec3(1.),sky/max(sky+sun,vec3(1e-6)),visibility*shadow)),1.);
     gl_FragDepth = bodyDepth(dot(world,pc.forward.xyz));

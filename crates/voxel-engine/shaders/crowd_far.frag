@@ -3,6 +3,12 @@
 #ifdef MULTISAMPLE
 #define RESOLVE_ATLAS
 #endif
+// A figure this small has its lamps once, from its vertex shader, not at
+// every texel under every sample: each of those walks sent a ray to each
+// lamp in reach, and they were nine tenths of what drawing these views
+// cost (0.26 ms of 0.29 for 650 of them among the market's lanterns at
+// 2560x1440, 2026-12-16).
+#define FAR_LAMPS
 #include "crowd_shade.glsl"
 layout(location=0) in vec3 relative;
 layout(location=1) in vec2 uv;
@@ -11,6 +17,7 @@ layout(location=3) flat in uint style;
 layout(location=4) flat in vec2 heading;
 layout(location=5) flat in vec3 eye;
 layout(location=7) centroid in vec3 sky;
+layout(location=10) flat in uint meshShare;
 void main() {
 #ifdef MULTISAMPLE
     // Resolve the palette, depth and lighting at the same positions as
@@ -41,6 +48,8 @@ void main() {
         sum += colour.rgb * float(bitCount(bits));
         depth = max(depth,bodyDepth(dot(surface,pc.forward.xyz)));
     }
+    // (the samples the figure's mesh draws, if both are drawing it)
+    if (meshShare != 0u) mask &= ~((0xfb910 >> (tierSamples(int(meshShare))*4)) & 15);
     if (mask == 0) discard;
     gl_SampleMask[0] = mask;
     gl_FragDepth = depth;
@@ -48,6 +57,7 @@ void main() {
 #else
     uint pixel = texelOf(imageOffset,uv);
     if (pixel==0u) discard;
+    if (meshShare != 0u && tierSamples(int(meshShare)) >= 2) discard;
     vec3 normal = worldTurn(decodeNormal(pixel>>8u),heading);
     float relief = (float(pixel>>24u)*(2./255.)-1.) * cp.radius;
     vec3 surface = relative + eye*relief;

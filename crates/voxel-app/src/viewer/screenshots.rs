@@ -346,6 +346,11 @@ impl Sequence {
         self.slots[slot].shots.submitted(slot);
     }
 
+    /// A frame is being read back, or waits to be written out.
+    pub fn in_flight(&self) -> bool {
+        self.slots.iter().any(|s| s.output.is_some())
+    }
+
     // Called only on a signalled slot or with the device idle.
     pub fn ready(&mut self, slot: usize) -> Result<()> {
         use std::io::Write;

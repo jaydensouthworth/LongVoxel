@@ -11,6 +11,8 @@ use voxel_scene::graphics::TraceRate;
 mod input;
 mod latency;
 mod present_order;
+mod present_watch;
+mod stalls;
 use present_order::PresentOrder;
 mod playtest;
 mod orders;
@@ -220,12 +222,11 @@ fn shown_area(w: u32, h: u32, window: vk::Extent2D) -> vk::Rect2D {
     }
 }
 
-/// Hand a drawn image to the screen. True if the swapchain should be made
-/// anew.
-fn present_image(swap: &SwapCtx, queue: vk::Queue, idx: u32) -> Result<bool> {
+/// Hand a drawn image to the screen, once `wait` is signalled if there
+/// is one. True if the swapchain should be made anew.
+fn present_image(swap: &SwapCtx, queue: vk::Queue, idx: u32, wait: Option<&vk::Semaphore>) -> Result<bool> {
     let swapchains = [swap.surface.swapchain];
     let indices = [idx];
-    let wait = swap.surface.render_done.get(idx as usize);
     match unsafe {
         swap.surface.loader.queue_present(
             queue,
@@ -320,6 +321,7 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         orders:None,
         shots: Default::default(),
         sequence: screenshots::Sequence::configured(),
+        dump_settle: 0,
         bench_order:0,
         deferred_input: Default::default(),
         speed: 40.0,
@@ -348,15 +350,19 @@ pub fn run(event_loop: EventLoop<()>, gpu: Gpu, world: GpuWorld, live: Live, cfg
         thrown: 0,
         sim_said: std::time::Instant::now(),
         awake_wait: std::env::var_os("LV_NO_AWAKE").is_none(),
+        stalls: stalls::Stalls::default(),
+        decoys: stalls::Decoys::default(),
+        decoy_off: std::env::var_os("LV_NO_DECOYS").is_some(),
+        drawn_stalls: (0, 0, 0),
+        fallen: [0; 3],
+        present_watch: None,
         sync_after_submit: std::env::var_os("LV_SYNC").is_some(),
         dump_cams: std::env::var("LV_DUMP_CAMS").ok(),
         ray_stats: Vec::new(),
         frame_gap: std::env::var("LV_GAP_MS")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
-            .unwrap_or(0.2)
-            .clamp(0.0, 5.0)
-            * 1e-3,
+            .map(|ms| ms.clamp(0.0, 5.0) * 1e-3),
         acts: None,
         gap_on: true,
         gap_frames: 0,
@@ -429,6 +435,9 @@ struct App {
     orders: Option<orders::Orders>,
     shots: screenshots::Shots,
     sequence: Option<screenshots::Sequence>,
+    /// Frames still to pass before the governor is shown one again,
+    /// after a dump.
+    dump_settle: u8,
     bench_order:usize,
     deferred_input: std::collections::VecDeque<WindowEvent>,
     speed: f32, // m/s
@@ -453,6 +462,18 @@ struct App {
     sim_said: std::time::Instant,
     /// See the wait before a frame is presented (`draw`).
     awake_wait: bool,
+    /// The driver's regular stall is drawn early with a submission of
+    /// nothing (see `stalls`). (LV_NO_DECOYS: left to fall where it will.)
+    stalls: stalls::Stalls,
+    decoys: stalls::Decoys,
+    decoy_off: bool,
+    /// Draws that sent a decoy, the stalls that fell to them, and the
+    /// stalls that fell in a present or a submit all the same: after a
+    /// decoy, with no time for one, and before any was due.
+    drawn_stalls: (u32, u32, u32),
+    fallen: [u32; 3],
+    /// (diagnostic, LV_WATCH_PRESENT: where a long present is blocked)
+    present_watch: Option<present_watch::Watch>,
     sync_after_submit: bool,
     /// (diagnostic: LV_DUMP_CAMS=file writes every frame's camera at the
     /// end of a benchmark, for LV_REPLAY in the headless renderer)
@@ -463,7 +484,7 @@ struct App {
     /// the frames are heavy enough for it to be on, and in how many
     /// frames it was.
     acts: Option<Vec<(f32, KeyCode)>>,
-    frame_gap: f32,
+    frame_gap: Option<f32>,
     gap_on: bool,
     gap_frames: u64,
     materials_version: u64,
@@ -1122,6 +1143,8 @@ impl App {
             let step = if self.bench_present.is_some() { dt.min(0.05) } else { 0.0 };
             if t >= BENCH_WARMUP_S && self.bench_skip.is_none() {
                 self.bench_skip = Some(self.dts.len());
+                self.drawn_stalls = (0, 0, 0);
+                self.fallen = [0; 3];
                 if let Some(live)=self.live.as_mut() {
                     live.animation.formations.start_measurement();
                 }
@@ -1190,8 +1213,25 @@ impl App {
         }
         let mut rate = self.cfg.display.settings.trace_rate;
         let mut light_budget = self.cfg.light_budget;
+        // A frame read back for a dump, and the one or two after its
+        // megabytes are written out, are long for a reason that tracing
+        // less of the picture does not help. Counted, twelve dumps a
+        // second held a 1823x1028 window at a quarter of its pixels for
+        // two thirds of a run whose mean frame was 2.5 ms of a 5.3 ms
+        // budget (2026-12-16), and what was recorded was not what the
+        // game looks like.
+        if self.sequence.as_ref().is_some_and(|s| s.in_flight()) {
+            self.dump_settle = 3;
+        } else {
+            self.dump_settle = self.dump_settle.saturating_sub(1);
+        }
+        let dumping = self.dump_settle > 0;
+        if let Some(g) = self.governor.as_ref().filter(|_| dumping) {
+            rate = [TraceRate::Full, TraceRate::Half, TraceRate::Quarter,
+                TraceRate::Eighth, TraceRate::Sixteenth][g.current()];
+        }
         if self.frame_idx >= FRAMES_IN_FLIGHT as u64 {
-            if let Some(g) = self.governor.as_mut().filter(|_| !self.editor.active && !self.playtest.as_ref().is_some_and(|play| play.paused())) {
+            if let Some(g) = self.governor.as_mut().filter(|_| !dumping && !self.editor.active && !self.playtest.as_ref().is_some_and(|play| play.paused())) {
                 let times = self.gpu_times.last();
                 if let Some(t) = times {
                     g.observe_work((t.schedule + t.trace + t.shade) as f32);
@@ -1753,7 +1793,63 @@ impl App {
             // never get stuck behind an extra frame of GPU work.
             let mut wait_ms = None;
             let mut present_call_ms = None;
-            if let Some((prev_idx, prev_suboptimal, submitted)) = self.pending_present.take() {
+            let pending = self.pending_present.take();
+
+            let wait = [vk::SemaphoreSubmitInfo::default()
+                .semaphore(acquire)
+                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+            let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
+            // A frame whose end this thread waits for itself before it
+            // presents needs no semaphore between its submit and its
+            // present. NVIDIA 595.71 on Wayland enters every wait for a
+            // semaphore, every submission and three more for a present
+            // in a ring of 1024, and the call that wraps the ring spends
+            // 1.6-2.0 ms on the processor with the GPU idle
+            // (`LV_WATCH_PRESENT` finds it in libnvidia-glcore, in no
+            // system call); in some runs the five frames after it also
+            // take twice as long over their rays. Six entries a frame
+            // made that one draw in 170.67; five make it one in 204.8
+            // (fullscreen 2560x1440, 2026-12-16).
+            //   The stalls that are left are drawn early (`stalls`). What
+            // did not help: the present on a thread and queue of its own
+            // (the submit then waits for the same lock, as long); the
+            // submit before the present on one queue (this driver's
+            // present waits for everything queued, so for that frame
+            // too); the frame submitted behind the one being drawn and
+            // the present on a second queue (no stall holds a frame
+            // then, but the passes are 0.3 ms longer a frame and the
+            // slow groups that the gap below prevents come three to
+            // sixteen times in 40 s: 166 to 192 fps by the mean of the
+            // slowest 1% over eight runs of the loop above the city,
+            // against 187 to 194 over four as it is now); taking the
+            // image with a fence instead of a semaphore (as many
+            // entries); writing fewer or more timestamps (none of them
+            // entries).
+            let lean = swap.surface.order == PresentOrder::Previous && self.awake_wait;
+            let signal = swap.surface.render_done.get(img_idx as usize).filter(|_| !lean).map(|&semaphore| {
+                vk::SemaphoreSubmitInfo::default()
+                    .semaphore(semaphore)
+                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+            });
+            // The driver's regular stall, where it is due in this draw,
+            // is drawn now with submissions of nothing, while the frame
+            // before is still on the GPU and this thread would only wait
+            // (`stalls`). There has to be time for it.
+            // (the longest of this draw's calls that can stall, ms)
+            let mut driver_ms = 0f32;
+            let mut decoyed = false;
+            let watched = pending.is_some() && lean;
+            if watched && !self.decoy_off {
+                let left = self.gpu_expect - self.last_submit.elapsed().as_secs_f32();
+                if left > stalls::ROOM_S && self.stalls.due() {
+                    driver_ms = self.decoys.draw(d, gpu.queue)?;
+                    decoyed = true;
+                    self.drawn_stalls.0 += 1;
+                    self.drawn_stalls.1 += u32::from(driver_ms >= stalls::STALL_MS);
+                }
+            }
+            let caught = driver_ms >= stalls::STALL_MS;
+            if let Some((prev_idx, prev_suboptimal, submitted)) = pending {
                 presented_frame = Some(submitted);
                 // The end of the frame before is waited for here, awake:
                 // asleep in the driver until half a millisecond before
@@ -1780,14 +1876,27 @@ impl App {
                         std::hint::spin_loop();
                     }
                 }
-                let t_call = (timed || self.editor.docked()).then(Instant::now);
-                if self.awake_wait {
-                    wait_ms = t_call.map(|t| (t - t_recorded).as_secs_f32() * 1e3);
+                let t_call = Instant::now();
+                let measured = timed || self.editor.docked();
+                if self.awake_wait && measured {
+                    wait_ms = Some((t_call - t_recorded).as_secs_f32() * 1e3);
                 }
-                if present_image(swap, gpu.queue, prev_idx)? || prev_suboptimal {
+                if let Some(watch) = &self.present_watch {
+                    watch.begin();
+                }
+                // (its frame was waited for above, so no semaphore: see
+                // `lean` above)
+                let wait = swap.surface.render_done.get(prev_idx as usize).filter(|_| !self.awake_wait);
+                let again = present_image(swap, gpu.queue, prev_idx, wait)?;
+                if let Some(watch) = &self.present_watch {
+                    watch.end();
+                }
+                if again || prev_suboptimal {
                     self.needs_recreate = true;
                 }
-                present_call_ms = t_call.map(|start| start.elapsed().as_secs_f32() * 1e3);
+                let held = t_call.elapsed().as_secs_f32() * 1e3;
+                driver_ms = driver_ms.max(held);
+                present_call_ms = measured.then_some(held);
             }
             // Where frames are heavy, a fifth of a millisecond is let
             // pass between presenting one and handing over the next.
@@ -1820,7 +1929,8 @@ impl App {
             // start, before anything is known.
             //   What was tried: 0.05, 0.1 and 0.15 ms are not enough
             // (18-48 frames still stalled); 0.3 ms is no better than 0.2
-            // and costs its length (1% low 218-221); a gap in every
+            // in that window and costs its length (1% low 218-221); a
+            // gap in every
             // second or third frame only is not enough (23-40 stalled);
             // asleep for a tenth of a millisecond instead of spinning,
             // 14 still stalled; before the present instead of after it,
@@ -1844,25 +1954,35 @@ impl App {
                 self.gap_on = std::env::var_os("LV_GAP_ALWAYS").is_some();
             }
             let mut gap_started = None;
-            if self.frame_gap > 0.0 && self.gap_on && presented_frame.is_some() {
+            // How long it has to be goes by the window. In the tiled
+            // window above, on a 1920x1080 screen, 0.2 ms was enough.
+            // Fullscreen at
+            // 2560x1440, in the 40 s city flyover,
+            // 0.2 ms left seven groups of five to eight frames that each
+            // took 1.1-1.9 ms longer over the same rays, in each of two
+            // runs (1% low 198-200 fps, the mean of the slowest 1% 175);
+            // with 0.3 ms there were none in four runs (202-204 and
+            // 187-194), and none in three more with 0.3 or 0.4 ms
+            // earlier that day (2026-12-16). So the length is drawn
+            // through those two points, by the window's pixels.
+            //   The engine's own flight has no such group fullscreen at
+            // 0.2 ms, and there the longer gap only costs: 323 fps on
+            // average to 314-315 at a quarter of the image a frame, the
+            // 1% low as it was (252; 252-255).
+            let frame_gap = self.frame_gap.unwrap_or_else(|| {
+                let megapixels = (extent.width * extent.height) as f32 * 1e-6;
+                (0.115 + 0.05 * megapixels).clamp(0.2, 0.4) * 1e-3
+            });
+            if frame_gap > 0.0 && self.gap_on && presented_frame.is_some() {
                 self.gap_frames += 1;
                 let t = Instant::now();
                 gap_started = Some(t);
-                while t.elapsed().as_secs_f32() < self.frame_gap {
+                while t.elapsed().as_secs_f32() < frame_gap {
                     std::hint::spin_loop();
                 }
             }
             let t_presented = Instant::now();
-
-            let wait = [vk::SemaphoreSubmitInfo::default()
-                .semaphore(acquire)
-                .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
-            let cbi = [vk::CommandBufferSubmitInfo::default().command_buffer(cb)];
-            let signal = swap.surface.render_done.get(img_idx as usize).map(|&semaphore| {
-                vk::SemaphoreSubmitInfo::default()
-                    .semaphore(semaphore)
-                    .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-            });
+            let start = Instant::now();
             d.queue_submit2(
                 gpu.queue,
                 &[vk::SubmitInfo2::default()
@@ -1871,6 +1991,16 @@ impl App {
                     .signal_semaphore_infos(signal.as_slice())],
                 fence,
             )?;
+            driver_ms = driver_ms.max(start.elapsed().as_secs_f32() * 1e3);
+            if watched {
+                if !caught && driver_ms >= stalls::STALL_MS {
+                    self.drawn_stalls.2 += 1;
+                    // (after a decoy that drew nothing; due, with no
+                    // time for a decoy; or before any was due)
+                    self.fallen[if decoyed { 0 } else if self.stalls.due() { 1 } else { 2 }] += 1;
+                }
+                self.stalls.observe(driver_ms, decoyed, caught);
+            }
             self.shots.submitted(slot);
             if let Some(s) = &mut self.sequence { s.submitted(slot); }
             swap.bodies.mesh_frame_submitted(parity);
@@ -1889,7 +2019,8 @@ impl App {
             } else {
                 presented_frame = Some(frame_no);
                 let start = (timed || self.editor.docked() || order.probing()).then(Instant::now);
-                if present_image(swap, gpu.queue, img_idx)? || suboptimal {
+                let wait = swap.surface.render_done.get(img_idx as usize);
+                if present_image(swap, gpu.queue, img_idx, wait)? || suboptimal {
                     self.needs_recreate = true;
                 }
                 present_call_ms = start.map(|t| t.elapsed().as_secs_f32() * 1e3);
@@ -2325,6 +2456,7 @@ impl App {
         if let Some(gpu) = self.gpu.as_ref() {
             unsafe {
                 let _ = gpu.device.device_wait_idle();
+                self.decoys.destroy(&gpu.device);
                 for f in &self.frames {
                     gpu.device.destroy_semaphore(f.acquire, None);
                     gpu.device.destroy_fence(f.fence, None);
@@ -2397,6 +2529,8 @@ impl App {
         }
         .context("create surface")?;
         self.window = Some(window);
+        // (the thread that makes the window is the one that presents)
+        self.present_watch = present_watch::Watch::from_env();
         self.surface = surface;
         self.surface_loader = Some(ash::khr::surface::Instance::new(&gpu.entry, &gpu.instance));
         unsafe {
@@ -3028,10 +3162,10 @@ impl ApplicationHandler for App {
                         self.bodies_most.0, self.bodies_most.1
                     );
                 }
-                if self.frame_gap > 0.0 {
+                if self.gap_frames > 0 {
                     log::info!(
-                        "BENCH idle gap of {:.2} ms after a present: in {:.0}% of the run's frames",
-                        self.frame_gap * 1e3,
+                        "BENCH idle gap after a present ({}): in {:.0}% of the run's frames",
+                        self.frame_gap.map_or("by the window's size".into(), |s| format!("{:.2} ms", s * 1e3)),
                         self.gap_frames as f32 / (self.frame_idx.max(1)) as f32 * 100.0,
                     );
                 }
@@ -3083,9 +3217,24 @@ impl ApplicationHandler for App {
                     c.sort_by(|a, b| a.total_cmp(b));
                     let q = |p: f32| c[((c.len() as f32 * p) as usize).min(c.len() - 1)];
                     log::info!(
-                        "BENCH the present call itself: median {:.2} ms, slowest 10% {:.2}, slowest 1% {:.2}",
-                        q(0.5), q(0.9), q(0.99)
+                        "BENCH the present call itself: median {:.2} ms, slowest 10% {:.2}, slowest 1% {:.2}, slowest 0.1% {:.2}; over half a millisecond in {} of {}",
+                        q(0.5), q(0.9), q(0.99), q(0.999), c.iter().filter(|ms| **ms > 0.5).count(), c.len()
                     );
+                }
+                if self.drawn_stalls != (0, 0, 0) {
+                    log::info!(
+                        "BENCH driver stalls: decoys begin {} draws after one{}; {} draw(s) sent one, {} drew the stall; {} fell in a present or a submit ({} straight after a decoy, {} with no time for one, {} before any was due)",
+                        self.stalls.beat().map_or("?".into(), |b| b.to_string()),
+                        if self.stalls.futile() { " (given up: they draw none)" } else { "" },
+                        self.drawn_stalls.0, self.drawn_stalls.1, self.drawn_stalls.2,
+                        self.fallen[0], self.fallen[1], self.fallen[2]
+                    );
+                }
+                for (call, n) in self.present_watch.iter().flat_map(|w| w.report()) {
+                    log::info!("BENCH a late present was in {call}: {n} time(s)");
+                }
+                for line in self.present_watch.iter().flat_map(|w| w.late()) {
+                    log::info!("BENCH late present {line}");
                 }
                 // GPU-side view of the same frames: where the time goes
                 let g = &self.gpu_times[skip.min(self.gpu_times.len())..];
@@ -3096,10 +3245,12 @@ impl ApplicationHandler for App {
                         .iter()
                         .map(|t| {
                             // (after the total: the trace's parts)
+                            // (and last: all effects, then the bodies among them)
                             format!(
-                                "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
+                                "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3} {:.3}\n",
                                 t.schedule, t.trace, t.light, t.shade, t.resolve, t.total(),
-                                t.trace_parts[0], t.trace_parts[1], t.trace_parts[2], t.trace_parts[3], t.trace_parts[4]
+                                t.trace_parts[0], t.trace_parts[1], t.trace_parts[2], t.trace_parts[3], t.trace_parts[4],
+                                t.effects, t.effects_parts[1]
                             )
                         })
                         .collect();

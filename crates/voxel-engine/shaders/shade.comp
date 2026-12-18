@@ -100,6 +100,12 @@ vec3 mirrorLit(uvec2 mg, vec3 at, vec3 r, float image) {
 bool eyeInClear() { return pc.light2.w > 0.5; }
 
 
+// Set by `throughClear` for a pixel that looks through a pane.
+bool seenThroughPane = false;
+// How near a pane has to be for what is seen through it to be followed
+// at its own distance.
+const float PANE_FOLLOW_M = 40.;
+
 // What is seen through transparent matter and off its surface: `col` is
 // the radiance of what lies behind (already lit), `light` the light that
 // falls on the surface.
@@ -109,6 +115,23 @@ vec3 throughClear(vec3 col, uint word, vec3 dir, float tSurface, vec3 light, out
     code = 0.0;
     MaterialDef m = materials[(word >> 22) & 0xFFu];
     float len = clearMetres(word, VOXEL_M);
+    // (A pane's word carries how far behind it what is seen lies, not
+    // how much glass: that is a voxel, a little more on the slant -
+    // trace.comp. What is seen through it is followed from frame to
+    // frame at its own distance: followed at the pane's, a street seen
+    // through a window from a pace away slid twenty pixels a frame
+    // against its own history as the eye walked by, and stood as a
+    // stippled smear for as long as the eye moved.)
+    // (Only a pane within forty metres. Farther off, what is seen
+    // through it slides against the pane by a fraction of a pixel a
+    // frame at a walk, a window is a few pixels of the picture, and
+    // following every one of a town's windows at two distances cost a
+    // fly-over of a market four frames a second at its slowest.)
+    if (hasPane(word) && !eyeInClear() && tSurface * VOXEL_M < PANE_FOLLOW_M) {
+        code = paneCode(tSurface * VOXEL_M + len);
+        seenThroughPane = true;
+        len = 1.5 * VOXEL_M;
+    }
     // dimmed by as much of it as the eye looks through, and veiled by
     // the light its own depth scatters back
     vec3 trans = exp(-m.absorb * len);
@@ -209,7 +232,8 @@ void emit(vec3 col, float code) {
     } else {
         imageStore(rayColor, gAt, vec4(col, sways + runs));
     }
-    imageStore(stampImg, ip, vec4(stamp));
+    // (negative: the code is a pane's - frame.glsl, paneCode)
+    imageStore(stampImg, ip, vec4(seenThroughPane && code > 0. ? -stamp : stamp));
 }
 
 #include "finish.glsl"

@@ -56,8 +56,16 @@ Grain footprint(vec3 relative) {
 // A broad stain, smaller flecks and the collected dirt in a fold.
 // The seed belongs to the variant, never the transient instance slot.
 // Filter each band independently and converge to the impostor's mean.
+//
+// All of it is gone by the time a pixel is 11 mm across. A figure stops
+// being drawn with this finish where a pixel is about as wide as a cell
+// of its model (16 mm), and until 2026-12-16 the stains held to 52 mm:
+// across a market square the nearer half of the crowd was mottled and
+// the farther half plain, each figure changing as it crossed the line,
+// and flecks a centimetre across, sampled once a pixel, were a scatter
+// of pale dots on every gown.
 float weatheredMix(Grain g, float mean, float occlusion, uint variant) {
-    float fade = 1.-smoothstep(0.008,0.052,g.footprint);
+    float fade = 1.-smoothstep(0.004,0.011,g.footprint);
     if (fade<=0.) return mean;
     uint h = variant * 0x9e3779b9u;
     vec3 seed = vec3(uvec3(h,h>>8u,h>>16u)&255u) * (1./13.);
@@ -66,8 +74,8 @@ float weatheredMix(Grain g, float mean, float occlusion, uint variant) {
     vec3 p = localPoint * vec3(14.,9.,14.);
     float washing = tooth(p+seed);
     float mark = washing * 0.29 + occlusion * 0.33;
-    if (g.footprint<0.018) {
-        float detail = 1.-smoothstep(0.004,0.018,g.footprint);
+    if (g.footprint<0.006) {
+        float detail = 1.-smoothstep(0.002,0.006,g.footprint);
         vec3 fleck = p*vec3(14.,21.,14.);
         fleck += (0.5-fract(fleck))*detail*0.72;
         float splash = tooth(fleck*vec3(0.29,0.31,0.29)-seed);
