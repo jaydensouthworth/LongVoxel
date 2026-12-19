@@ -5,7 +5,7 @@ mod background;
 mod camera;
 mod editor;
 mod documents;
-mod gamepad;
+pub(crate) mod gamepad;
 mod graphics;
 use voxel_scene::graphics::TraceRate;
 mod input;
@@ -243,6 +243,7 @@ fn present_image(swap: &SwapCtx, queue: vk::Queue, idx: u32, wait: Option<&vk::S
 }
 
 struct Frame {
+    split:Option<([vk::CommandBuffer;3],[vk::Semaphore;2])>,
     cb: vk::CommandBuffer,
     acquire: vk::Semaphore,
     fence: vk::Fence,
@@ -1081,6 +1082,7 @@ impl App {
         let t_begin = Instant::now();
         let frame = &self.frames[slot];
         let (cb, acquire, fence) = (frame.cb, frame.acquire, frame.fence);
+        let split=frame.split;
         let device = &self.gpu.as_ref().unwrap().device;
         unsafe { device.wait_for_fences(&[fence], true, u64::MAX)?; }
         let t_fence = Instant::now();
@@ -1126,7 +1128,7 @@ impl App {
         // (between the last frame's end and this one's start: the event
         // loop's turn)
         let between = (t_begin - self.draw_end).as_secs_f32() * 1e3;
-        if self.cfg.bench_secs <= 0.0 && self.cfg.client.is_none() { self.poll_gamepads(); }
+        if self.cfg.bench_secs <= 0.0 { self.poll_gamepads(); }
         if self.tour_on && self.cfg.bench_secs <= 0.0 {
             self.tour_step();
         } else if self.cfg.bench_secs > 0.0 {
@@ -1547,7 +1549,9 @@ impl App {
         }
         if let Some(client) = self.cfg.client.as_mut().filter(|c| c.actors.is_some()) {
             let actors = client.actors.as_ref().unwrap();
-            client.game.actors(&mut client.batch.begin(&actors.models, self.cam, view_size)?);
+            let mut collector = client.batch.begin(&actors.models, self.cam, view_size)?;
+            collector.cull_components(renderer.environment().sun_dir);
+            client.game.actors(&mut collector);
             self.swap.as_mut().unwrap().bodies.upload_crowd(renderer.next_parity(), &client.batch)?;
         } else if live.animation.formations.any() {
             live.animation.collect_units(self.cam, view_size)?;
@@ -1676,10 +1680,22 @@ impl App {
                 particles: &swap.particles,
                 draws: &draws,
             };
-            let parity = renderer.record_scene(d, cb, &setup, true, Some(&swap.bodies), |parity, set| {
+            let sequence=std::env::var("LV_DISPATCH_AB").unwrap_or_else(|_|"2".into());
+            let mode=(sequence.as_bytes()[frame_no as usize%sequence.len()]-b'0')*u8::from(split.is_some());
+            let split=split.filter(|_|mode!=0);
+            swap.bodies.set_mode(gas_parity,mode);
+            let warm=cb;
+            if let Some((bufs,_))=split{
+                for cm in bufs {
+                    d.reset_command_buffer(cm,vk::CommandBufferResetFlags::empty())?;
+                    d.begin_command_buffer(cm,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+                }
+            }
+            let parity = renderer.record_paired(d, split.map_or(cb,|x|x.0[0]), &setup, true, Some(&swap.bodies), split.map(|s|(cb,s.0[2])), |parity, set| {
                 swap.particles.record_sim(d, cb, set, parity, frame_no, &draws);
                 // (the gases' picture needs nothing of the frame's own)
                 over.record_beside(d, cb, set, parity);
+                if mode>=3 {swap.bodies.fine_light(d,split.unwrap().0[0],set,parity);}
             })?;
 
             if let Some(g) = self.governor.as_mut().filter(|_| !self.editor.active) {
@@ -1690,6 +1706,13 @@ impl App {
             // A native frame uses the full window. A fixed canvas keeps
             // its aspect, and docked previews use their own rectangle.
             let shown_at = self.editor.viewport(renderer.width, renderer.height, swap.surface.extent);
+            let cb=if let Some(([world,pre,post],_))=split{
+                d.end_command_buffer(warm)?;
+                d.end_command_buffer(world)?;
+                swap.bodies.launch_view(d,pre,renderer.frame_set(parity),parity,shown_at);
+                d.end_command_buffer(pre)?;
+                post
+            }else{cb};
             let swap_img = swap.surface.images[img_idx as usize];
             let mut shown = swap.background(d, cb, renderer, parity, img_idx as usize, shown_at, sharpness);
             renderer.timed_effects(d, cb, parity, true, |mark| {
@@ -1795,6 +1818,7 @@ impl App {
             let mut present_call_ms = None;
             let pending = self.pending_present.take();
 
+            let sema=|s|vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
             let wait = [vk::SemaphoreSubmitInfo::default()
                 .semaphore(acquire)
                 .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
@@ -1820,7 +1844,7 @@ impl App {
             // then, but the passes are 0.3 ms longer a frame and the
             // slow groups that the gap below prevents come three to
             // sixteen times in 40 s: 166 to 192 fps by the mean of the
-            // slowest 1% over eight runs of the loop above the city,
+            // slowest 1% over eight runs of the loop above the market town,
             // against 187 to 194 over four as it is now); taking the
             // image with a fence instead of a semaphore (as many
             // entries); writing fewer or more timestamps (none of them
@@ -1957,7 +1981,7 @@ impl App {
             // How long it has to be goes by the window. In the tiled
             // window above, on a 1920x1080 screen, 0.2 ms was enough.
             // Fullscreen at
-            // 2560x1440, in the 40 s city flyover,
+            // 2560x1440, in a 40 s loop over a market town,
             // 0.2 ms left seven groups of five to eight frames that each
             // took 1.1-1.9 ms longer over the same rays, in each of two
             // runs (1% low 198-200 fps, the mean of the slowest 1% 175);
@@ -1983,10 +2007,22 @@ impl App {
             }
             let t_presented = Instant::now();
             let start = Instant::now();
+            let end;
+            let waits=if let Some(([world,pre,_],[ready,done]))=split{
+                let ibuf=|b| vk::CommandBufferSubmitInfo::default().command_buffer(b);
+                let issue=|q,b,src:&[vk::SemaphoreSubmitInfo],dst:&[vk::SemaphoreSubmitInfo]|{
+                    d.queue_submit2(q,&[vk::SubmitInfo2::default().command_buffer_infos(&[ibuf(b)])
+                        .wait_semaphore_infos(src).signal_semaphore_infos(dst)], vk::Fence::null())
+                };
+                issue(gpu.queue,warm,&[],&[sema(ready)])?;
+                issue(gpu.wave.unwrap().0,world,&[sema(ready)],&[sema(done)])?;
+                issue(gpu.queue,pre,&[],&[])?;
+                end=[sema(acquire),sema(done)]; &end[..]
+            }else{&wait[..]};
             d.queue_submit2(
                 gpu.queue,
                 &[vk::SubmitInfo2::default()
-                    .wait_semaphore_infos(&wait)
+                    .wait_semaphore_infos(waits)
                     .command_buffer_infos(&cbi)
                     .signal_semaphore_infos(signal.as_slice())],
                 fence,
@@ -2391,6 +2427,18 @@ impl App {
 
     fn poll_gamepads(&mut self) {
         use gamepad::Mode;
+        // A packaged client owns its bindings, including any menus.
+        // Never feed its controls to the editor's action map as well.
+        if let Some(client) = &mut self.cfg.client {
+            let mode = if client.input.focused { Mode::Play } else { Mode::Inactive };
+            if self.gamepads.poll(mode, &mut self.pad_changes) {
+                client.input.pad.cancel();
+            }
+            for event in self.pad_changes.drain(..) {
+                client.input.pad.set(event.control, event.value);
+            }
+            return;
+        }
         let mode = if !self.focused {
             Mode::Inactive
         } else if self.editor.graphics_open() {
@@ -2458,6 +2506,7 @@ impl App {
                 let _ = gpu.device.device_wait_idle();
                 self.decoys.destroy(&gpu.device);
                 for f in &self.frames {
+                    if let Some((_,v))=f.split {for s in v{gpu.device.destroy_semaphore(s,None);}}
                     gpu.device.destroy_semaphore(f.acquire, None);
                     gpu.device.destroy_fence(f.fence, None);
                     gpu.device.free_command_buffers(gpu.cmd_pool, &[f.cb]);
@@ -2544,7 +2593,13 @@ impl App {
                             .command_buffer_count(1),
                     )
                     .context("allocate viewer command buffer")?[0];
-                self.frames.push(Frame { cb, acquire: vk::Semaphore::null(), fence: vk::Fence::null(), timings: None });
+                let split=if let Some((_,pool))=gpu.wave {
+                    let add=|pool|->Result<_>{Ok(gpu.device.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool).level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?[0])};
+                    let sem=||gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(),None);
+                    Some(([add(pool)?,add(gpu.cmd_pool)?,add(gpu.cmd_pool)?],[sem()?,sem()?]))
+                }else{None};
+                self.frames.push(Frame { cb, split, acquire: vk::Semaphore::null(), fence: vk::Fence::null(), timings: None });
                 let slot = self.frames.last_mut().unwrap();
                 slot.acquire = gpu.device.create_semaphore(&vk::SemaphoreCreateInfo::default(), None)?;
                 slot.fence = gpu.device.create_fence(

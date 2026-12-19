@@ -2,6 +2,7 @@
 //! Each corner follows one joint. Unchanged geometry
 //! shares its original vertices. The additional surface is built once.
 mod contact;
+mod interior;
 use super::{surface, Model, Part, Vertex, MAX_PARTS};
 use anyhow::{ensure, Result};
 use glam::{Mat3, Quat, Vec3};
@@ -18,6 +19,7 @@ pub(super) struct Level {
 pub struct FineSurface {
     parts: usize,
     replaced: [bool; MAX_PARTS],
+    stamps: Vec<usize>,
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
 }
@@ -118,6 +120,7 @@ impl FineSurface {
             Ok(())
         })();
         if result.is_ok() {
+            self.stamps.push(begin/4);
             for &id in replace {
                 self.replaced[id] = true;
             }
@@ -131,7 +134,7 @@ impl FineSurface {
 
 // Reuse the same tangent codes as the regular surface. Picking the
 // dominant axis bounds rounding error at oblique angles.
-fn orient(face: u32, n: Vec3) -> u32 {
+pub(super) fn orient(face: u32, n: Vec3) -> u32 {
     let a = n.abs().max_position();
     let component = |i: usize| ((n[(a + i) % 3] * 7.).round() as i32 as u32) & 15;
     (face & 0x00fff8ff)
@@ -164,6 +167,7 @@ impl Model {
         let mut fine = FineSurface {
             parts: self.part_count(),
             replaced: [false; MAX_PARTS],
+            stamps: Vec::new(),
             vertices: Vec::new(),
             indices: Vec::new(),
         };

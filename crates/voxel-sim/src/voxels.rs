@@ -139,6 +139,22 @@ impl WorldVoxels {
         self.chunks.len()
     }
 
+    /// A separate query cache over the same source, for parallel surveys
+    /// during scene construction. Read only while source edits are paused.
+    /// Chunks and change tracking stay private to the survey worker.
+    pub fn survey(&self) -> WorldVoxels {
+        let mut world = WorldVoxels::new(self.source.clone(), self.phase);
+        world.capacity = 4096;
+        world
+    }
+
+    /// True when the underlying generator proves no drawn geometry
+    /// intersects this half-open cube. For a static survey only. This
+    /// does not check in-memory patches or buried terrain.
+    pub fn source_empty(&self, origin: [i64; 3], size: i64) -> bool {
+        self.source.classify(origin, size) == voxel_engine::source::RegionClass::Empty
+    }
+
     /// What each material is to a body.
     pub fn phases(&self) -> &[Phase; 256] {
         &self.phase
@@ -199,9 +215,11 @@ impl WorldVoxels {
         }
         let mut mx = Mixed::empty();
         let mut any = false;
+        // Keep a column together. Layered generators can reuse their
+        // survey of the same sixteen columns up the whole stack.
         for bz in 0..4usize {
-            for by in 0..4usize {
-                for bx in 0..4usize {
+            for bx in 0..4usize {
+                for by in 0..4usize {
                     let mut mats = [0u8; 64];
                     let mut normal = [0f32; 3];
                     let at = [o[0] + 4 * bx as i64, o[1] + 4 * by as i64, o[2] + 4 * bz as i64];
@@ -478,16 +496,27 @@ impl WorldVoxels {
     /// physics phase. Uniform chunks terminate immediately and mixed chunks
     /// test only the intersecting bits of their exact voxel rows.
     pub fn any_solid(&mut self, lo: [i64; 3], hi: [i64; 3]) -> bool {
-        self.solid_box::<false>(lo, hi)
+        self.solid_box::<false, false>(lo, hi, |_| true)
+    }
+
+    /// Like any_solid, accepting only solids passing a material filter.
+    /// Only test the set bits of an occupied row.
+    pub fn any_solid_where(&mut self, lo: [i64; 3], hi: [i64; 3], accept: impl Fn(u8) -> bool) -> bool {
+        self.solid_box::<false, true>(lo, hi, accept)
     }
 
     /// Whether the entire inclusive box is solid, including mixed
     /// chunks. Used to prove continuous support for a flat walk.
     pub(crate) fn all_solid(&mut self, lo: [i64; 3], hi: [i64; 3]) -> bool {
-        self.solid_box::<true>(lo, hi)
+        self.solid_box::<true, false>(lo, hi, |_| true)
     }
 
-    fn solid_box<const ALL: bool>(&mut self, lo: [i64; 3], hi: [i64; 3]) -> bool {
+    fn solid_box<const ALL: bool, const FILTER: bool>(
+        &mut self,
+        lo: [i64; 3],
+        hi: [i64; 3],
+        accept: impl Fn(u8) -> bool,
+    ) -> bool {
         if (0..3).any(|a| lo[a] > hi[a]) { return ALL; }
         let (first, last) = (lo.map(|v| v.div_euclid(CHUNK)), hi.map(|v| v.div_euclid(CHUNK)));
         for z in first[2]..=last[2] {
@@ -496,7 +525,7 @@ impl WorldVoxels {
                     let origin = [x, y, z].map(|v| v * CHUNK);
                     match &*self.chunk([x, y, z]) {
                         Chunk::Empty | Chunk::Liquid(_) => if ALL { return false; },
-                        Chunk::Solid(_) => if !ALL { return true; },
+                        Chunk::Solid(mat) => if !ALL && (!FILTER || accept(*mat)) { return true; },
                         Chunk::Mixed(m) => {
                             let a = [0, 1, 2].map(|i| lo[i].max(origin[i]) - origin[i]);
                             let b = [0, 1, 2].map(|i| hi[i].min(origin[i] + CHUNK - 1) - origin[i]);
@@ -506,6 +535,13 @@ impl WorldVoxels {
                                     let row = m.solid[(y + 16*z) as usize] & mask;
                                     if ALL {
                                         if row != mask { return false; }
+                                    } else if FILTER {
+                                        let mut bits = row;
+                                        while bits != 0 {
+                                            let i = bits.trailing_zeros() as usize + 16 * (y + 16*z) as usize;
+                                            if accept(m.mats[i]) { return true; }
+                                            bits &= bits - 1;
+                                        }
                                     } else if row != 0 {
                                         return true;
                                     }

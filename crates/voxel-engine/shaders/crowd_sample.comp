@@ -3,7 +3,10 @@
 layout(local_size_x=32) in;
 #include "frame.glsl"
 #include "body_depth.glsl"
+#define CROWD_SAMPLE
 #define CROWD_LIGHT
+#define LIGHTING_TRACE
+#define SVO_GROUP_STACK
 #include "crowd.glsl"
 #include "crowd_sun.glsl"
 #include "crowd_pose.glsl"
@@ -16,18 +19,31 @@ void main() {
     uint id = gl_LocalInvocationIndex;
     // Pose, xyz word, remaining positions, output word.
     uvec4 job = floatBitsToUint(live[cp.first+gl_WorkGroupID.x]);
+    uvec4 slot = floatBitsToUint(live[job.x]);
+    uint actor = slot.x&131071u;
+    // The proof and cull flag for this instance are available after
+    // the lighting barrier. No primary draw reads a hidden actor.
+    if (pc.sun.y <= 0. || (sunlight[units.length()+actor] & 0x80000000u)!=0u) return;
+    Unit u = units[actor];
+    vec3 shape = vec3(uintBitsToFloat(slot.y),abs(uintBitsToFloat(slot.zw)));
+    uint profile = slot.x>>31u!=0u ? slot.y : ~0u;
+    if (profile!=~0u) shape.x = live[profile].x;
+    shape *= u.scale;
+    vec3 center = u.position + vec3(0.,shape.x,0.);
+    float size = sunFootprint(center,shape.yz);
+    if (size < SUN_GRID - SUN_GUARD) return;
+    uint proof = size >= SUN_EXACT + 2.*SUN_GUARD ? sunlight[actor] : 0u;
     uint flag = 0u;
-    if (id<job.z && pc.sun.y>0.) {
+    if (id<job.z) {
         uint i = job.y+3u*id;
         vec3 p = uintBitsToFloat(uvec3(views[i],views[i+1u],views[i+2u]));
-        uvec4 slot = floatBitsToUint(live[job.x]);
-        uint profile = (slot.x>>31u)!=0u ? slot.y : ~0u;
-        Unit u = units[slot.x&65535u];
-        vec3 shape = vec3(0.), n = vec3(0.), at;
-        livePlacement(p,job.x,profile,true,0u,u,shape,n,at);
+        vec3 n = vec3(0.), at;
+        vec3 temp = vec3(0.);
+        livePlacement(p,job.x,profile,true,0u,u,temp,n,at);
         vec3 relative = u.position + worldTurn(at,unpackSnorm2x16(u.direction))*u.scale;
         // The opaque world tracer returns exactly 0 or 1.
-        flag = uint(sunVisibility(relative))<<id;
+        bool clear = provenClear(proof,relative,center,shape.yz);
+        flag = (clear ? 1u : uint(sunVisibility(relative))) << id;
     }
     hit[id] = flag;
     barrier();

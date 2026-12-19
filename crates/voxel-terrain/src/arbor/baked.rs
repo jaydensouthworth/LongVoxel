@@ -20,6 +20,7 @@ struct Span {
 /// Column runs at the engine's native voxel pitch. The model has no
 /// world position, scale or material IDs. Share it across instances.
 pub struct BakedArbor {
+    skeleton: skeleton::Skeleton,
     origin: IVec2,
     dims: UVec2,
     ranges: Box<[u32]>,
@@ -82,6 +83,7 @@ impl Arbor {
             }
         }
         Ok(BakedArbor {
+            skeleton: skeleton::Skeleton::new(self),
             origin,
             dims,
             ranges: ranges.into_boxed_slice(),
@@ -104,7 +106,7 @@ impl BakedArbor {
     }
     /// Bytes occupied by shared runs and their index.
     pub fn storage_bytes(&self) -> usize {
-        std::mem::size_of_val(&*self.ranges) + std::mem::size_of_val(&*self.data)
+        std::mem::size_of_val(&*self.ranges) + std::mem::size_of_val(&*self.data) + self.skeleton.bytes()
     }
     #[inline]
     fn spans(&self, xz: Vec2) -> &[Span] {
@@ -115,6 +117,15 @@ impl BakedArbor {
         let u = q.as_uvec2();
         let i = (u.x + u.y * self.dims.x) as usize;
         &self.data[self.ranges[i] as usize..self.ranges[i + 1] as usize]
+    }
+
+    /// Paint support for thin wood at a rotated or reduced resolution
+    /// before drawing the sampled leaves. `xz` is the column centre in
+    /// model metres and `axis` the world X direction in that same frame.
+    /// `step` is the side of the column in native voxels.
+    pub fn support(&self, xz: Vec2, axis: Vec2, base:i32, scale:f32, step:i64, wood:u8, c:&mut Pillar<'_>) {
+        debug_assert!(axis.is_normalized() && step>0 && scale>0. && wood!=0);
+        self.skeleton.cover(xz,axis,base,scale,step as f32 * VOXEL_SIZE_M,wood,c);
     }
 
     /// Paint a model-space column with the given instance palette.
@@ -198,6 +209,42 @@ mod tests {
         }
         assert!(buf.levels()[0] < 0 && buf.levels()[1] > 60);
     }
+    #[test]
+    fn column_coverage_follows_each_fork_at_arbitrary_rotation() {
+        let mut tree = Arbor::default();
+        let trunk = Vec3::new(0., 3., 0.);
+        let fork = Vec3::new(1.9, 4.5, 1.3);
+        let points = [Vec3::ZERO, trunk, fork, Vec3::new(2.2, 4., -0.8)];
+        for pair in points.windows(2) {
+            tree.limb(pair[0], pair[1], 0.09, 0.023);
+        }
+        let bake = tree.bake().unwrap();
+        let mut scratch = ColumnProbe::default();
+        for (angle, scale) in [(0.03,0.37),(1.31,0.71),(-0.52,1.4)] {
+            let axis = Vec2::from_angle(angle);
+            let back = Vec2::new(axis.x, -axis.y);
+            for step in [1,4,16] {
+                let pitch = step as f32 * VOXEL_SIZE_M / scale;
+                let offset = Vec2::new(0.283, 0.643);
+                for pair in points.windows(2) {
+                    for k in 0..=80 {
+                        let p = pair[0].lerp(pair[1], k as f32 / 80.);
+                        let cell = (back.rotate(p.xz()) / pitch - offset).round();
+                        let q = axis.rotate((cell + offset) * pitch);
+                        let mut c = scratch.begin();
+                        bake.support(q, axis, 70, scale, step, WOOD, &mut c);
+                        let y = 70 + (p.y * scale / VOXEL_SIZE_M).floor() as i32;
+                        assert!(c.runs().any(|(lo,hi,m)|lo <= y && y < hi && m == WOOD),
+                            "missing branch at {p} in {cell}, step {step}, scale {scale}");
+                    }
+                }
+            }
+        }
+        let mut c = scratch.begin();
+        bake.support(Vec2::new(-2.,0.),Vec2::X,0,1.,16,WOOD,&mut c);
+        assert!(c.top().is_none(), "the support must not fatten the stem");
+    }
+
     #[test]
     fn empty_model_leaves_the_surface_intact() {
         let b = Arbor::default().bake().unwrap();

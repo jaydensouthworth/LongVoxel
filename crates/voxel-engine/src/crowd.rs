@@ -4,10 +4,20 @@
 //! character. Nearby actors can additionally stream individual poses.
 mod atlas;
 mod components;
-pub use components::{Assembly, Bend, Crossbar, Section};
+pub use components::{Assembly, Bend, Crossbar, Fold, RigBlend, Ring, Section};
 pub(crate) use components::{Parts, Sections, SunPoints};
 mod fine;
+mod pose;
+mod reduce;
 mod surface;
+mod tracks;
+mod visibility;
+pub use visibility::SweptBounds;
+mod exposure;
+pub use exposure::{Exposure, Sight};
+
+pub(crate) const GRAIN_SIDE: u32 = 32;
+pub use tracks::{Blend, Sample, Transition};
 use crate::types::Camera;
 use anyhow::{ensure, Result};
 use bytemuck::{Pod, Zeroable};
@@ -148,6 +158,18 @@ pub struct Paint {
     pub wrap: f32,
 }
 
+/// Surface structure of a two-colour paint, resolved in joint space.
+/// The discriminants share the two spare bits of the stain colour in
+/// the GPU paint table. The distant view keeps the same mean colour.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grain {
+    Wash = 0,
+    Timber = 1,
+    Cloth = 2,
+    Metal = 3,
+}
+
 impl Paint {
     fn words(self) -> Result<[u32; 4]> {
         ensure!(
@@ -186,9 +208,16 @@ pub struct Part<'a> {
 pub struct Model {
     vertices: Vec<Vertex>,
     indices: Vec<u32>,
+    // The first indices belong to parts kept in 3D across all tiers.
+    pub(crate) retained: u32,
+    pub(crate) lens: u8,
     fine: Option<fine::Level>,
     pub(crate) sections: Vec<Sections>,
+    bounds: Vec<visibility::Bound>,
     joints: Vec<Joint>,
+    tracks: usize,
+    // Images in a layered model need not follow its first animation loop.
+    view_keys: Option<[u16; atlas::PHASES]>,
     atlas: Vec<u32>,
     phases: usize,
     pub(crate) painted: bool,
@@ -198,9 +227,21 @@ pub struct Model {
     radius: f32,
     width: f32,
     height: f32,
+    span: f32,
 }
 
 impl Model {
+    /// Fade the surface of a large foreground prop as it crosses the
+    /// lens. Shadows, lighting and placement keep using the entire mesh.
+    /// The far edge of the fade is given in metres along the view axis,
+    /// in steps of 1/32 metre. Zero (the default) disables it.
+    pub fn fade_at_eye(&mut self, metres:f32)->Result<()> {
+        ensure!(self.sections.is_empty(),"set the fade on an independent model");
+        ensure!((0.0..=255./32.).contains(&metres),"invalid foreground distance");
+        self.lens=(metres*32.).round() as u8;
+        Ok(())
+    }
+
     /// Surface extraction and view generation happen once, at asset load.
     /// A piece is a dense x-fastest array of material IDs. Zero is air.
     pub fn bake(parts: &[([u32; 3], &[u8])], poses: &[Pose]) -> Result<Self> {
@@ -214,6 +255,7 @@ impl Model {
             atlas::PHASES,
             &[],
             0,
+            None,
         )
     }
 
@@ -232,7 +274,7 @@ impl Model {
         poses: &[Pose],
         phases: usize,
     ) -> Result<Self> {
-        Self::build(parts.iter().copied(), poses, phases, &[], 0)
+        Self::build(parts.iter().copied(), poses, phases, &[], 0, None)
     }
 
     /// Bake per-vertex shading directions from the local occupancy
@@ -262,7 +304,7 @@ impl Model {
             rounding.len() == parts.len() && rounding.iter().all(|x| (0. ..=1.).contains(x)),
             "invalid per-part rounding"
         );
-        Self::build(parts.iter().copied(), poses, phases, rounding, controls)
+        Self::build(parts.iter().copied(), poses, phases, rounding, controls, None)
     }
 
     fn build<'a>(
@@ -271,6 +313,7 @@ impl Model {
         phases: usize,
         rounding: &[f32],
         controls: usize,
+        layers: Option<tracks::Layers<'_>>,
     ) -> Result<Self> {
         ensure!(
             phases.is_power_of_two() && phases <= atlas::PHASES,
@@ -281,8 +324,9 @@ impl Model {
             parts.len() != 0 && count <= MAX_PARTS,
             "invalid crowd part count"
         );
+        let tracks = layers.as_ref().map_or(1, |_| poses.len() / (count * SAMPLES));
         ensure!(
-            poses.len() == count * SAMPLES,
+            (1..=tracks::LIMIT).contains(&tracks) && poses.len() == tracks * count * SAMPLES,
             "incorrect crowd pose palette length"
         );
         let mut vertices = Vec::new();
@@ -290,20 +334,30 @@ impl Model {
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = -lo;
         let mut joints = Vec::with_capacity(poses.len());
-        for p in poses {
+        for (i,p) in poses.iter().enumerate() {
             ensure!(
                 p.translation.is_finite() && p.rotation.is_normalized(),
                 "invalid crowd transform"
             );
             joints.push(Joint {
                 rotation: p.rotation.to_array(),
-                translation: p.translation.extend(0.).to_array(),
+                translation: p.translation.extend(layers.as_ref().map_or(1., |l|l.mask[i])).to_array(),
             });
         }
         let mut radius_xz_sq: f32 = 0.;
+        let mut retained=0;
+        let keep=layers.as_ref().map_or(&[][..],|l|l.retained);
+        let mut held=[false;MAX_PARTS];
+        for &i in keep {held[i]=true;}
         for (part, piece) in parts.enumerate() {
             let start = vertices.len();
+            let first=indices.len();
             surface::extract(part as u32, piece, &mut vertices, &mut indices)?;
+            if held[part] {
+                let n=indices.len()-first;
+                indices[retained..].rotate_right(n);
+                retained+=n;
+            }
             ensure!(vertices.len() > start, "empty part {part} in crowd model");
             if !rounding.is_empty() && rounding[part] > 0. {
                 surface::sculpt(piece, &mut vertices[start..], rounding[part]);
@@ -334,18 +388,30 @@ impl Model {
             vertices,
             indices,
             fine: None,
+            retained:retained as u32,
+            lens:0,
             sections: Vec::new(),
+            bounds: Vec::new(),
             joints,
+            tracks,
+            view_keys: layers.as_ref().map(|layer| {
+                let mut keys = [0; atlas::PHASES];
+                for (key, &sample) in keys.iter_mut().zip(layer.views) {
+                    *key = sample as u16;
+                }
+                keys
+            }),
             center_y,
             radius,
             height,
             width: 2. * radius_xz_sq.sqrt(),
+            span: height.max(2. * radius_xz_sq.sqrt()),
             painted: false,
             live_parts: 0,
             pose_margin: 0.,
             atlas: Vec::new(),
         };
-        model.atlas = atlas::bake(&model)?;
+        model.atlas = atlas::bake(&model, layers.map(|l|l.views), &held)?;
         Ok(model)
     }
 
@@ -424,6 +490,21 @@ impl Model {
         stain: Vec3,
         coverage: f32,
     ) -> Result<()> {
+        self.set_grained_paint(id, paint, stain, coverage, Grain::Wash)
+    }
+
+    /// Give a surface a physical grain. Timber follows the long axis
+    /// of each plank. Cloth scatters light, and metal reflects with
+    /// the tint of the finish. Stain and coverage use the same units
+    /// as [Self::set_weathered_paint].
+    pub fn set_grained_paint(
+        &mut self,
+        id: u8,
+        paint: Paint,
+        stain: Vec3,
+        coverage: f32,
+        grain: Grain,
+    ) -> Result<()> {
         ensure!(
             stain.is_finite()
                 && stain.min_element() >= 0.
@@ -442,7 +523,7 @@ impl Model {
         self.atlas[base] = pair(r, g);
         self.atlas[base + 1] = pair(b, coverage);
         let [x, y, z] = stain.to_array().map(|v| (v.sqrt() * 1023.).round() as u32);
-        self.atlas[base + 2] = x | y << 10 | z << 20;
+        self.atlas[base + 2] = x | y << 10 | z << 20 | (grain as u32) << 30;
         self.atlas[base + 3] ^= 3 << 30;
         Ok(())
     }
@@ -465,16 +546,45 @@ impl Model {
         ]
     }
 
+    /// One low-frequency blocker per moving joint. Use the outer
+    /// dimensions of the most detailed surface, regardless of which level
+    /// happens to be on screen. The projected area of a compact object
+    /// is proportional to volume^(2/3). Long, thin items carry very
+    /// little weight and cannot turn into walls on the coarse grid.
+    pub(crate) fn joint_blockers(&self) -> Vec<[f32; 8]> {
+        if !self.sections.is_empty() { return Vec::new(); }
+        let mut bounds = vec![(Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)); self.part_count()];
+        for &id in &self.indices[self.fine_start() as usize..] {
+            let v = &self.vertices[id as usize];
+            let p = Vec3::from(v.position);
+            let (lo, hi) = &mut bounds[((v.face >> 16) & 255) as usize];
+            *lo = lo.min(p);
+            *hi = hi.max(p);
+        }
+        bounds.into_iter().map(|(lo, hi)| {
+            if !lo.is_finite() { return [0.; 8]; }
+            let size = hi-lo;
+            let area = (size.x*size.y*size.z).powf(2./3.).min(0.45);
+            let [x,y,z] = ((hi+lo)*0.5).to_array();
+            [x,y,z,area,0.,0.,0.,0.]
+        }).collect()
+    }
+
     pub(crate) fn radius(&self) -> f32 {
         self.radius
     }
 
     // Include the space swept between baked samples as well as the
     // caller's envelope for live poses. Calculated once at upload.
-    pub(crate) fn cull_radius(&self) -> f32 {
+    #[cfg(test)]
+    fn cull_radius(&self) -> f32 {
+        self.pose_bounds().0
+    }
+
+    pub(crate) fn pose_bounds(&self) -> (f32,Vec<f32>) {
         let radius = self.fine.as_ref().map_or(self.radius, |l| l.radius);
         if !self.sections.is_empty() {
-            return radius; // the silhouette owns the bound for assembled units
+            return (radius,Vec::new()); // the silhouette owns the bound for assembled units
         }
         let mut reach2 = [0.0_f32; MAX_PARTS];
         for v in &self.vertices {
@@ -483,7 +593,18 @@ impl Model {
         }
         let parts = self.part_count();
         let mut margin = self.pose_margin;
+        let mut envelope = if self.tracks>1 {vec![0f32; self.joints.len()/parts]}else{Vec::new()};
         for (i, a) in self.joints.iter().enumerate() {
+            if self.tracks>1 {
+                // Two samples from different tracks can be arbitrarily
+                // far apart. The pivot follows the line segment between
+                // them and a rotated vertex stays inside its part sphere.
+                let pivot = Vec3::from_slice(&a.translation) - Vec3::Y*self.center_y;
+                let reach = pivot.length()+reach2[i % parts].sqrt();
+                envelope[i / parts] = envelope[i / parts].max(reach);
+                margin=margin.max(reach-radius);
+                continue;
+            }
             let b = self.joints[(i + parts) % self.joints.len()];
             if a.rotation == b.rotation {
                 continue; // translation alone stays inside the convex bound
@@ -497,7 +618,7 @@ impl Model {
             let shift = Vec3::from_slice(&a.translation) - Vec3::from_slice(&b.translation);
             margin = margin.max(arc + 0.5 * shift.length());
         }
-        radius + margin
+        (radius + margin,envelope)
     }
 
     /// Actual number of animation steps in the directional image atlas.
@@ -507,7 +628,7 @@ impl Model {
 
     pub fn part_count(&self) -> usize {
         if self.sections.is_empty() {
-            self.joints.len() / SAMPLES
+            self.joints.len() / (SAMPLES * self.tracks)
         } else {
             self.sections.len()
         }
@@ -525,7 +646,7 @@ impl Model {
         self.fine.as_ref().map_or(0, |level| level.start)
     }
 
-    /// Triangle count of the surface used to make directional views.
+    /// Triangle count of the regular geometry, excluding the fine surface.
     pub fn base_triangles(&self) -> usize {
         self.fine
             .as_ref()
@@ -559,11 +680,21 @@ pub fn resident_bytes(models: &[Model], pixels: u64) -> u64 {
     let mut refined = false;
     for model in models {
         bytes = bytes.saturating_add(model.bytes() as u64);
+        if model.painted && model.has_refinement() && !model.sections.is_empty(){
+            // The profile cache keeps one rank per vertex, three
+            // words per distinct fine position and a shadow index.
+            let indices=model.sections.iter().map(|s|s[1].len() as u64).sum::<u64>();
+            let vertices=model.vertices.len() as u64;
+            bytes=bytes.saturating_add(4*(vertices+3*vertices.min(indices)+indices));
+        }
+        if model.painted && model.has_refinement() && model.sections.is_empty() {
+            bytes = bytes.saturating_add(4*(2*model.vertices.len() as u64+31+model.indices.len() as u64));
+        }
         painted |= model.painted;
         refined |= model.has_refinement();
     }
     if refined {
-        bytes = bytes.saturating_add(1536 * 1536 * 4);
+        bytes = bytes.saturating_add(1536 * 1536 * 4 + u64::from(4 * GRAIN_SIDE.pow(3)));
     }
     if painted {
         bytes = bytes.saturating_add(pixels.saturating_mul(4 * (4 + 4)));
@@ -597,7 +728,8 @@ pub(crate) struct DrawUnit {
     style: u32,
     // The slope of the ground in two signed halves. The lowest bit of
     // the first says the figure has its own near shadow map; the
-    // lowest five of the second carry the change of tier below. A
+    // next four select a view on layered tracks, and the lowest
+    // five of the second carry the change of tier below. A
     // slope is none the worse for a thousandth.
     gradient: u32,
 }
@@ -613,17 +745,18 @@ const TIER_BAND: [f32; 2] = [1., 1.25];
 /// In [DrawUnit::gradient]: the mesh's share of the figure in
 /// sixteenths while both tiers draw it (nothing when one draws it all).
 const TIER_SHARE: u32 = 15 << 16;
-/// In [DrawUnit::gradient]: the distant view of a figure whose mesh is
-/// drawn as well. The mesh casts the figure's shadow, the view none.
-const TIER_NO_SHADOW: u32 = 1 << 20;
+/// In [DrawUnit::gradient], a second picture draws the remaining
+/// samples. On an image this suppresses a duplicate shadow. On a
+/// refined mesh (bit zero set), both meshes share one shadow and pose.
+const TIER_SECOND: u32 = 1 << 20;
 
 impl DrawUnit {
     #[inline]
     fn shared(mut self, mesh_sixteenths: u32, second: bool) -> Self {
         let share = if mesh_sixteenths >= 16 { 0 } else { mesh_sixteenths };
-        self.gradient = (self.gradient & !(TIER_SHARE | TIER_NO_SHADOW))
+        self.gradient = (self.gradient & !(TIER_SHARE | TIER_SECOND))
             | (share << 16)
-            | if second { TIER_NO_SHADOW } else { 0 };
+            | if second { TIER_SECOND } else { 0 };
         self
     }
 
@@ -660,12 +793,36 @@ struct Batch {
     pieces: Vec<Parts>,
 }
 
+/// Bound in metres shared by all instances in a draw batch. Both
+/// mesh tiers of an eye fade have to use programmable coverage even
+/// when only the nearest edge can cross the foreground window.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshBound<'a> {
+    pub envelope: &'a [f32],
+    pub center_y: f32,
+    pub radius: f32,
+    pub lens: u8,
+}
+
+impl MeshBound<'_> {
+    fn centre(self, unit: &DrawUnit) -> Vec3A {
+        Vec3A::from_array(unit.position) + Vec3A::Y * (self.center_y * unit.scale)
+    }
+
+    fn may_cross(self, eye_depth: f32, scale: f32) -> bool {
+        self.lens != 0 && eye_depth < f32::from(self.lens) / 32. + self.radius * scale
+    }
+}
+
 /// Reuse across frames. Only instances intersecting the camera frustum
 /// enter the upload lists. No count-based LOD or arbitrary draw limit.
 #[derive(Default)]
 pub struct Frame {
     batches: Vec<Batch>,
     poses: Vec<PartTransform>,
+    // Only the figures crossing between unrelated clips. Separate from
+    // the live pose budget so they can never displace a nearby rig.
+    pub(crate) transitions: Vec<[u32; 4]>,
     pub(crate) profiles: Vec<[[f32; 4]; 4]>,
     attached: usize,
     culled: usize,
@@ -673,6 +830,9 @@ pub struct Frame {
     pub(crate) sight: [f32; 5],
     // Vertical span in metres at a depth of one metre.
     pub(crate) span: f32,
+    pub(crate) height: u32,
+    shadow: Option<visibility::Window>,
+    forward: Vec3A,
 }
 
 impl Frame {
@@ -717,18 +877,87 @@ impl Frame {
         area * area <= reach * reach * (x * x + z * z)
     }
 
-    pub(crate) fn regular_fade(&self, model: usize) -> bool {
-        let batch = &self.batches[model];
-        batch
-            .geometry
-            .iter()
-            .chain(&batch.refined)
-            .any(|unit| self.may_fade(unit))
+    /// A mesh pair uses one transform, light record and shadow. Keep
+    /// pairs together after other masked draws so the smaller mesh can
+    /// draw from precisely this tail of the same instance buffer.
+    pub(crate) fn write_refined(&self, model: usize, dst: &mut [u8],
+        bound: MeshBound, casts:&mut [u32;3]) -> [u32; 2] {
+        // Retain the opaque, masked, paired order. Within each group
+        // only the prefix can intersect the light's actual viewport.
+        // The upload stays shared with the colour and lighting passes.
+        let key = |u:&DrawUnit| {
+            let p = bound.centre(u);
+            let close = bound.may_cross(p.dot(self.forward),u.scale);
+            let tier=if u.gradient & TIER_SECOND != 0 { 2 }
+                else { usize::from(close || self.may_fade(u)) };
+            let miss=self.shadow.is_some_and(|w| {
+                let r = u.track_reach(bound.envelope,&self.transitions).unwrap_or(bound.radius);
+                !w.intersects(p,r*u.scale+0.012,self.forward)
+            });
+            tier*2+usize::from(miss)
+        };
+        let starts=Self::bins::<6>(&self.batches[model].refined, dst, key);
+        *casts=std::array::from_fn(|i|starts[2*i+1]-starts[2*i]);
+        [starts[2],starts[4]]
     }
 
-    #[inline]
-    pub(crate) fn component_fade(&self, source: usize, actor: u32) -> bool {
-        self.may_fade(&self.batches[source].assembled[actor as usize])
+    /// Partition ordinary meshes on upload. A single fading unit used to
+    /// put a whole regiment through programmable sample masks. Likewise,
+    /// even a tiny mesh paid the register cost of the SVO traversal for
+    /// direct sunlight. Only the contiguous middle span can use the
+    /// window-only shader. Poses use their own stream offsets and assembled
+    /// pieces reference roots *after* this span, so neither is renumbered.
+    ///
+    /// Return the starts of the window and masked spans in instances.
+    pub(crate) fn write_regular(
+        &self,
+        model: usize,
+        dst: &mut [u8],
+        bound: MeshBound,
+        half_height: f32,
+        painted: bool,
+    ) -> [u32; 2] {
+        let units = &self.batches[model].geometry;
+        // Same camera, extent, and depth as sunFootprint in crowd_sun.glsl.
+        // Stay inside SUN_GRID (0.96), leaving margin for rounding. At
+        // draw time a larger trace viewport disables this specialization.
+        let limit = if painted {440.} else {144.};
+        let reach = 2. * self.height as f32 * half_height / (self.span * limit * 0.93);
+        let key = |u: &DrawUnit| {
+            let depth = bound.centre(u).dot(self.forward);
+            if self.may_fade(u) || bound.may_cross(depth,u.scale) {
+                return 2;
+            }
+            usize::from(depth > reach * u.scale)
+        };
+        Self::partition(units, dst, key)
+    }
+
+    fn partition(units: &[DrawUnit], dst: &mut [u8], key: impl Fn(&DrawUnit) -> usize) -> [u32; 2] {
+        let [_,a,b]=Self::bins::<3>(units,dst,key);
+        [a,b]
+    }
+
+    fn bins<const N:usize>(units:&[DrawUnit],dst:&mut [u8],key:impl Fn(&DrawUnit)->usize) -> [u32;N] {
+        const BYTES: usize = std::mem::size_of::<DrawUnit>();
+        debug_assert_eq!(dst.len(), units.len()*BYTES);
+        let mut counts = [0; N];
+        for unit in units {
+            counts[key(unit)] += 1;
+        }
+        let mut total=0;
+        let starts=counts.map(|n| {let first=total;total+=n;first});
+        if counts.contains(&units.len()) {
+            dst.copy_from_slice(bytemuck::cast_slice(units));
+        } else {
+            let mut cursor = starts.map(|n|n*BYTES);
+            for unit in units {
+                let at = &mut cursor[key(unit)];
+                dst[*at..*at+BYTES].copy_from_slice(bytemuck::bytes_of(unit));
+                *at += BYTES;
+            }
+        }
+        starts.map(|n| n as u32)
     }
 
     pub(crate) fn components(&self) -> impl ExactSizeIterator<Item = &[Parts]> {
@@ -756,13 +985,15 @@ impl Frame {
             .iter()
             .zip(models)
             .map(|(b, m)| {
-                b.geometry.len() * m.base_triangles()
+                let pairs = b.refined.iter().filter(|u| u.gradient & TIER_SECOND != 0).count();
+                (b.geometry.len() + pairs) * m.base_triangles()
                     + b.refined.len() * m.triangle_count()
+                    + b.distant.len() * (m.retained as usize / 3)
                     + b.pieces
                         .iter()
                         .zip(&m.sections)
                         .map(|(draws, parts)| {
-                            (draws[0].len() * parts[0].len() + draws[1].len() * parts[1].len()) / 3
+                            (draws[0].len() * parts[0].len() + draws[1].iter().filter(|p| p.bin != 2).count() * parts[1].len()) / 3
                         })
                         .sum::<usize>()
             })
@@ -794,7 +1025,9 @@ impl Frame {
             b.distant.clear();
         }
         self.poses.clear();
+        self.transitions.clear();
         self.attached = 0;
+        self.shadow = None;
         self.profiles.clear();
         self.culled = 0;
         self.sight = [0.; 5];
@@ -829,11 +1062,14 @@ impl Frame {
         let basis = camera.basis();
         let y = (camera.fov_y * 0.5).tan();
         self.span = 2. * y;
+        self.height = h;
+        self.forward = basis.z_axis.into();
         let x = y * w as f32 / h as f32;
         Ok(Collector {
             frame: self,
             live_parts: live_capacity(models)?,
             models,
+            window: None,
             eye: camera.pos,
             right: basis.x_axis.into(),
             up: basis.y_axis.into(),
@@ -845,10 +1081,58 @@ impl Frame {
     }
 }
 
+/// A copy of the draw frustum for animation jobs. This can go to a worker
+/// without borrowing the current frame or its pose buffers.
+#[derive(Clone, Copy)]
+pub struct AnimationView {
+    eye: DVec3,
+    right: Vec3A,
+    up: Vec3A,
+    forward: Vec3A,
+    tan: Vec2,
+    margin: Vec2,
+    focal: f32,
+}
+
+/// Visibility of a swept bound, before evaluating any joints.
+#[derive(Clone, Copy, Debug)]
+pub struct Projection {
+    pub distance_squared: f32,
+    /// Pixel height of a camera-facing metre through the centre.
+    pub pixels_per_metre: f32,
+    /// Squared screen-space offset, normalized to unit half-extents.
+    /// Can exceed one for objects crossing an edge.
+    pub eccentricity: f32,
+}
+
+impl AnimationView {
+    #[inline]
+    pub fn eye(&self) -> DVec3 { self.eye }
+
+    /// Include the weapon, limbs, and any motion since the last sample
+    /// in the radius. Eye-relative subtraction happens in double precision.
+    #[inline]
+    pub fn project(&self, center: DVec3, radius: f32) -> Option<Projection> {
+        debug_assert!(radius.is_finite() && radius >= 0.);
+        let p = (center - self.eye).as_vec3a();
+        let z = self.forward.dot(p);
+        if z < -radius { return None; }
+        let xy = Vec2::new(self.right.dot(p), self.up.dot(p)).abs();
+        let bounds = self.tan * z;
+        if xy.cmpgt(bounds + self.margin * radius).any() { return None; }
+        Some(Projection {
+            distance_squared: p.length_squared(),
+            pixels_per_metre: if z > 0. { self.focal / z } else { f32::INFINITY },
+            eccentricity: (xy / bounds.max(Vec2::splat(0.001))).length_squared(),
+        })
+    }
+}
+
 /// Built once per view. Call push for each simulation instance.
 pub struct Collector<'a> {
     frame: &'a mut Frame,
     live_parts: usize,
+    window: Option<visibility::Window>,
     models: &'a [Model],
     eye: DVec3,
     right: Vec3A,
@@ -864,6 +1148,13 @@ impl Collector<'_> {
     /// third-person booms which can be well away from the controlled body.
     pub fn eye(&self) -> DVec3 {
         self.eye
+    }
+
+    pub fn animation_view(&self) -> AnimationView {
+        AnimationView {
+            eye: self.eye, right: self.right, up: self.up, forward: self.forward,
+            tan: self.tan, margin: self.margin, focal: self.detail * detail_px(),
+        }
     }
 
     /// Conservative view test for a procedural group before expanding
@@ -883,7 +1174,7 @@ impl Collector<'_> {
     pub fn needs_pose(&self, model: usize, at: DVec3, scale: f32) -> bool {
         let m = &self.models[model];
         let center = (at - self.eye).as_vec3a() + Vec3A::Y * (m.center_y * scale);
-        self.detailed(m, self.forward.dot(center), scale)
+        m.retained!=0 || self.detailed(m, self.forward.dot(center), scale)
     }
 
     #[inline]
@@ -964,7 +1255,7 @@ impl Collector<'_> {
         if let Some((draw, depth, radius)) =
             self.project(model, unit, gradient, palette, false, scale)
         {
-            self.queue(model, draw, depth, radius, None::<fn(&mut [PartTransform])>);
+            self.queue(model, draw, depth, radius, true, None::<fn(&mut [PartTransform])>);
         }
     }
 
@@ -1000,7 +1291,7 @@ impl Collector<'_> {
         else {
             return false;
         };
-        self.queue(model, draw, depth, radius, pose)
+        self.queue(model, draw, depth, radius, true, pose)
     }
 
     #[inline]
@@ -1029,11 +1320,11 @@ impl Collector<'_> {
             self.frame.culled += 1;
             return None;
         };
-        let phase = if unit.phase.is_sign_negative() {
+        // Normal phases never use either tag bit, even at the end
+        // of a very long playback or for a reversed cycle.
+        let phase = if unit.phase.is_finite() {
             unit.phase.rem_euclid(1.).abs()
-        } else {
-            unit.phase
-        };
+        } else {0.};
         let [src, dst] = unit.uniform;
         let draw = DrawUnit {
             position: delta.into(),
@@ -1053,7 +1344,7 @@ impl Collector<'_> {
 
     #[inline]
     fn detailed(&self, m: &Model, z: f32, scale: f32) -> bool {
-        z < (m.height.max(m.width) * self.detail + m.radius) * scale
+        z < (m.span * self.detail + m.radius) * scale
     }
 
     /// How much of a figure its mesh draws, in sixteenths; its distant
@@ -1069,7 +1360,7 @@ impl Collector<'_> {
     /// the other leaves, so one gives way to the other by degrees.
     #[inline]
     fn mesh_share(&self, m: &Model, z: f32, scale: f32) -> u32 {
-        let change = (m.height.max(m.width) * self.detail + m.radius) * scale;
+        let change = (m.span * self.detail + m.radius) * scale;
         let size = change / z.max(1e-3);
         if tier_band_off() {
             return if size > 1. { 16 } else { 0 };
@@ -1085,6 +1376,7 @@ impl Collector<'_> {
         mut draw: DrawUnit,
         z: f32,
         radius: f32,
+        refine: bool,
         pose: Option<impl FnOnce(&mut [PartTransform])>,
     ) -> bool {
         let m = &self.models[model];
@@ -1105,12 +1397,30 @@ impl Collector<'_> {
                     write(&mut self.frame.poses[start..end]);
                     let sample = (phase * 128.).round() as u32 & 127;
                     draw.motion = LIVE | (sample << 24) | start as u32;
+                } else {
+                    draw = m.view_pose(draw);
                 }
             }
-            if m.fine
-                .as_ref()
-                .is_some_and(|l| !fine_off() && z - radius < l.error_m * detail_px() * self.detail * draw.scale * fine_reach())
-            {
+            let limit = m.fine.as_ref().filter(|_| refine && !fine_off())
+                .map(|l| {
+                    let boundary = radius + l.error_m * detail_px() * self.detail * draw.scale * fine_reach();
+                    // The image starts to contribute when the projected
+                    // size drops below the upper ratio in TIER_BAND. End
+                    // the fine transition by then to avoid a third draw,
+                    // even for a tiny object or through a wide lens.
+                    let image = (m.span * self.detail + m.radius) * draw.scale;
+                    boundary.min(if tier_band_off() { image } else { image / TIER_BAND[1] })
+                });
+            if let Some(boundary) = limit.filter(|&depth| z < depth) {
+                let width = boundary * 0.16;
+                if z > boundary - width && !tier_band_off() {
+                    let part = ((boundary - z) * (16. / width)).clamp(0., 16.).round() as u32;
+                    if part == 0 {
+                        batch.geometry.push(draw);
+                        return draw.motion & LIVE != 0;
+                    }
+                    if part < 16 { draw = draw.shared(part, true); }
+                }
                 draw.gradient |= 1;
                 &mut batch.refined
             } else {
@@ -1136,6 +1446,66 @@ fn pack_pair(v: Vec2) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cast_prefix_keeps_grazing_poses_and_partitions_without_duplicates() {
+        let unit = |style, x, z, gradient| DrawUnit {
+            position: [x, 0., z], motion: 0, direction: 0, scale: 1., style, gradient,
+        };
+        let mut frame=Frame {
+            batches:vec![Batch::default()],
+            forward:Vec3A::X, ..Frame::default()
+        };
+        let second=TIER_SHARE|TIER_SECOND;
+        frame.batches[0].refined=vec![
+            unit(0,22.,0.,second), unit(1,8.75,0.,0),
+            unit(2,0.,-5.55,TIER_SHARE), unit(3,0.,-5.505,TIER_SHARE),
+            unit(4,7.75,0.,0), unit(5,0.,5.49,second),
+        ];
+        let mut casts=[0;3];
+        let mut dst=[DrawUnit::zeroed();6];
+        let mut sort=|f:&Frame|{
+            assert_eq!(f.write_refined(0,bytemuck::cast_slice_mut(&mut dst),MeshBound{envelope:&[],center_y:0.,radius:1.,lens:0},&mut casts),[2,4]);
+            (casts,dst.map(|u|u.style))
+        };
+        assert_eq!(sort(&frame),([2;3],[1,4,2,3,0,5]));
+        frame.shadow=Some(visibility::Window::new(Vec3::Y));
+        assert_eq!(sort(&frame),([1;3],[4,1,3,2,5,0]));
+    }
+
+    #[test]
+    fn regular_draws_isolate_masks_and_keep_the_entire_sun_blend() {
+        let mut frame = Frame {
+            span: 2.,
+            height: 1080,
+            forward: Vec3A::X,
+            batches: vec![Batch::default()],
+            sight: [1., 8., 0., 0., 0.7],
+            ..Frame::default()
+        };
+        let unit = |id: u32, pixels: f32, scale: f32| DrawUnit {
+            position: [1080. * scale / pixels, 0., 2.],
+            motion: LIVE | id, direction: 0, scale, style: id, gradient: 0,
+        };
+        let mut blocker = unit(4, 180., 1.);
+        blocker.position[2] = 0.;
+        let mut transition = unit(5, 32., 1.);
+        transition.gradient = TIER_SHARE;
+        frame.batches[0].geometry = vec![
+            unit(0, 380., 1.), unit(1, 430., 1.6), unit(2, 96., 1.),
+            unit(3, 438., 0.6), blocker, transition, unit(6, 460., 1.),
+        ];
+        let mut dst = [DrawUnit::zeroed(); 7];
+        let mut order = |painted: bool| {
+            let split = frame.write_regular(0,bytemuck::cast_slice_mut(&mut dst),MeshBound{envelope:&[],center_y:0.,radius:1.,lens:0},1.,painted);
+            for unit in dst {
+                assert_eq!(unit.motion, LIVE | unit.style);
+            }
+            (split, dst.map(|unit| unit.style))
+        };
+        assert_eq!(order(true), ([3,5], [1,3,6,0,2,4,5]));
+        assert_eq!(order(false), ([4,5], [0,1,3,6,2,4,5]));
+    }
 
     #[test]
     fn occlusion_bounds_cover_midstep_and_cycle_wrap() -> Result<()> {
@@ -1196,6 +1566,13 @@ mod tests {
             let edge = make(16.).at + DVec3::Y * 10.;
             assert!(!out.sphere_visible(edge, 0.));
             assert!(out.sphere_visible(edge, 2.));
+            let view = out.animation_view();
+            assert!(view.project(edge, 0.).is_none());
+            assert!(view.project(make(-6.).at, 3.).is_none());
+            let clip = view.project(edge, 2.).unwrap();
+            assert!(clip.eccentricity > 1.);
+            assert_eq!(clip.pixels_per_metre, out.pixels_per_metre(edge));
+            assert!(view.project(make(16.).at, 2.).unwrap().eccentricity < 0.01);
             assert!(out.needs_pose(0, make(1.).at, 1.));
             assert!(!out.needs_pose(0, make(101.).at, 1.));
             let size = out.pixels_per_metre(make(1.).at);
@@ -1235,6 +1612,58 @@ mod tests {
     }
 
     #[test]
+    fn mesh_transition_reuses_one_pose_and_one_shadow() -> Result<()> {
+        let pose = Pose { translation: Vec3::ZERO, rotation: Quat::IDENTITY };
+        let mut m = Model::bake(&[([1; 3], &[2])], &[pose; SAMPLES])?;
+        m.reserve_poses(1, 0.)?;
+        m.detail_span(0.5)?;
+        // Only the projected threshold matters here. The two surfaces
+        // can be identical, which also gives an exact GPU reference.
+        let fine = m.indices.clone();
+        m.fine = Some(fine::Level {start: fine.len() as u32, error_m: 0.01, radius:m.radius});
+        m.indices.extend(fine);
+        let models = [m];
+        let camera = Camera { pos: DVec3::ZERO, yaw: 0., pitch: 0., fov_y: 1. };
+        let mut frame = Frame::default();
+        let mut last = 16;
+        let mut count = 0;
+        for i in 0..500 {
+            let mut out = frame.begin(&models, camera, [1920,1080])?;
+            let actor = Instance {
+                at: DVec3::X * (7.+i as f64*0.01),
+                facing: Vec2::X, phase:0.47, uniform:[0;2], selected:false,
+            };
+            assert!(out.push_posed(0,actor, Vec2::ZERO, 0, |_| {}));
+            assert_eq!(frame.posed_parts(),1);
+            assert_eq!(frame.counts().submitted(), 1);
+            let batch = &frame.batches[0];
+            let share = if let Some(draw) = batch.refined.first() {
+                let mut dst = [DrawUnit::zeroed()];
+                let split = frame.write_refined(0, bytemuck::cast_slice_mut(&mut dst),MeshBound{envelope:&[],center_y:0.,radius:1.,lens:0},&mut [0;3]);
+                assert_eq!(draw.gradient&1, 1);
+                if draw.in_part() {
+                    count+=1;
+                    assert_ne!(draw.gradient&TIER_SECOND, 0);
+                    assert_eq!(split, [0,0]);
+                    assert_eq!(frame.geometry_triangles(&models), 2*models[0].base_triangles());
+                    (draw.gradient&TIER_SHARE)>>16
+                } else {
+                    assert_eq!(split, [1,1]);
+                    16
+                }
+            } else {
+                assert_eq!(batch.geometry.len(),1);
+                assert!(!batch.geometry[0].in_part());
+                0
+            };
+            assert!(last==share || last==share+1);
+            last=share;
+        }
+        assert!(count>80 && last==0);
+        Ok(())
+    }
+
+    #[test]
     fn a_figure_changes_tier_by_degrees() -> Result<()> {
         let p = Pose {
             translation: Vec3::new(0., 0.3, 0.1),
@@ -1268,20 +1697,20 @@ mod tests {
             let batch = &frame.batches[0];
             let share = match (batch.geometry.as_slice(), batch.distant.as_slice()) {
                 ([mesh], []) => {
-                    assert!(!mesh.in_part() && mesh.gradient & TIER_NO_SHADOW == 0);
-                    assert!(!frame.regular_fade(0));
+                    assert!(!mesh.in_part() && mesh.gradient & TIER_SECOND == 0);
+                    assert!(!frame.may_fade(mesh));
                     16
                 }
                 ([], [view]) => {
-                    assert!(!view.in_part() && view.gradient & TIER_NO_SHADOW == 0);
+                    assert!(!view.in_part() && view.gradient & TIER_SECOND == 0);
                     0
                 }
                 ([mesh], [view]) => {
                     // Each on the samples the other leaves, and one shadow.
                     assert_eq!(mesh.gradient & TIER_SHARE, view.gradient & TIER_SHARE);
-                    assert!(mesh.in_part() && frame.regular_fade(0));
-                    assert_eq!(mesh.gradient & TIER_NO_SHADOW, 0);
-                    assert_eq!(view.gradient & TIER_NO_SHADOW, TIER_NO_SHADOW);
+                    assert!(mesh.in_part() && frame.may_fade(mesh));
+                    assert_eq!(mesh.gradient & TIER_SECOND, 0);
+                    assert_eq!(view.gradient & TIER_SECOND, TIER_SECOND);
                     (mesh.gradient & TIER_SHARE) >> 16
                 }
                 other => panic!("{:?}", (other.0.len(), other.1.len())),
@@ -1429,6 +1858,12 @@ mod tests {
         assert_eq!(soft.atlas[at + 1] >> 16, 32768);
         assert_eq!(soft.atlas[at + 2], 512 | 1023 << 20);
         assert_eq!(old[at + 3] ^ soft.atlas[at + 3], 3 << 30);
+        for finish in [Grain::Timber, Grain::Cloth, Grain::Metal, Grain::Wash] {
+            soft.set_grained_paint(199, paint, Vec3::new(0.25, 0., 1.), 0.5, finish)?;
+            assert_eq!(soft.atlas[at + 2], 512 | 1023 << 20 | (finish as u32) << 30);
+            assert_eq!(soft.atlas[at + 3] >> 30, 1);
+            assert_eq!(soft.palettes(), 2);
+        }
         soft.set_paint(199, paint)?;
         assert_eq!(soft.atlas, old);
         assert_eq!(

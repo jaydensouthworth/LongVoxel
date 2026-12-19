@@ -4,28 +4,26 @@ layout(location=8) in vec3 localPoint;
 layout(location=9) in vec2 cornerUV;
 layout(location=12) in vec3 centrePoint;
 
-vec4 fibre(uvec4 h) {
-    h ^= h>>16u;
-    h *= 0x7feb352du;
-    h ^= h>>15u;
-    h *= 0x846ca68bu;
-    return vec4(h)*(2./4294967296.)-1.;
+layout(set=1,binding=11) uniform sampler3D fibres;
+
+// Keep interpolation in lattice space so every octave has the same
+// continuous slope, including where the 32-cube wraps. Explicit level
+// zero also makes this usable inside divergent material branches.
+vec4 grainField(vec3 p) {
+    vec3 t = fract(p);
+    vec3 at = floor(p) + t*t*(3.-2.*t) + 0.5;
+    return textureLod(fibres,at/32.,0.)*2.-1.;
 }
 
 float tooth(vec3 p) {
-    uvec3 d = uvec3(0x692d484du,0x9e3779b9u,0xb5297a4du);
-    uvec3 a = uvec3(ivec3(floor(p))) * d;
-    uvec4 h = (a.x+a.y+a.z) + uvec4(0,d.x,d.y,d.x+d.y);
-    vec3 t = fract(p);
-    t = t*t*(3.-2.*t);
-    vec4 q = mix(fibre(h),fibre(h+d.z),t.z);
-    vec2 x = mix(q.xz,q.yw,t.x);
-    return mix(x.x,x.y,t.y);
+    return grainField(p).x;
 }
 
 struct Grain {
     vec3 roll;
     float footprint;
+    vec3 along;
+    vec3 across;
 };
 
 Grain footprint(vec3 relative) {
@@ -49,8 +47,20 @@ Grain footprint(vec3 relative) {
                 * clamp(radius+0.5-dist,0.,min(radius,1.));
     vec3 u = x*uy.y - y*ux.y;
     vec3 v = y*ux.x - x*uy.x;
-    weight *= inversesqrt(max(vec2(dot(u,u),dot(v,v)),vec2(1.e-28)));
-    return Grain((weight.x*u+weight.y*v)*sign(ux.x*uy.y-ux.y*uy.x),diameter);
+    vec2 size = max(vec2(dot(u,u),dot(v,v)),vec2(1.e-28));
+    vec2 inv = inversesqrt(size) * sign(ux.x*uy.y-ux.y*uy.x);
+    vec3 roll = u*(weight.x*inv.x)+v*(weight.y*inv.y);
+
+    // Tangents have the same scale factor (the UV determinant), so
+    // the longer edge of a face stays the longer edge as it turns.
+    // Use the original part coordinates for the fibre direction and
+    // the posed cross-grain for the small changes of surface normal.
+    // Taper the directional terms to zero on nearly square facets.
+    bool horizontal = size.x>size.y;
+    vec3 along = horizontal ? (dx*uy.y-dy*ux.y)*inv.x : (dy*ux.x-dx*uy.x)*inv.y;
+    vec3 across = horizontal ? v*inv.y : u*inv.x;
+    float elongated = 1.-smoothstep(0.23,0.79,min(size.x,size.y)/max(size.x,size.y));
+    return Grain(roll,diameter,along*elongated,across*elongated);
 }
 
 // A broad stain, smaller flecks and the collected dirt in a fold.
@@ -101,4 +111,53 @@ void finishEdge(Grain g, inout vec3 n, inout vec3 albedo, float rough, float wra
         }
         albedo *= 1.+nap*(0.025+0.073*rough);
     }
+}
+
+
+// Surface finishes for rigid articles. Their fields are larger than
+// those on a face or sleeve. Keep the colour of the wide bands after
+// the relief of individual fibres has become too fine to resolve.
+// Always evaluate at a point on the part, never the world or screen.
+void workedFinish(uint kind, Grain g, uint variant, float occlusion,
+                  inout vec3 normal, inout MaterialDef m) {
+    float visible = 1.-smoothstep(0.009,0.024,g.footprint);
+    if (visible<=0.) return;
+    uint h = variant*0x85ebca6bu;
+    vec3 seed = vec3(uvec3(h,h>>8u,h>>16u)&255u)*(1./19.);
+    vec3 p = localPoint;
+    float wash = tooth(p*6.2+seed);
+    float edge = min(1.,dot(g.roll,g.roll)*1.45);
+    float detail = 1.-smoothstep(0.003,0.010,g.footprint);
+    float fine = 1.-smoothstep(0.001,0.0042,g.footprint);
+    float relief, change;
+    if (kind==1u) {
+        // Long, slightly wandering cuts on rails, spokes and planks.
+        // Resolve the narrow dark fibres only when their width permits.
+        vec3 q = p - 0.89 * dot(p,g.along)*g.along;
+        vec3 cut = q*28. + seed + 0.49*wash;
+        float streak = tooth(cut);
+        float pore = detail*tooth(cut*2.51+streak*0.71);
+        float line = fine*tooth(cut*5.7+streak);
+        change = 0.17*wash + 0.26*streak + 0.24*pore + 0.16*line + 0.21*edge;
+        relief = 0.039*pore + 0.031*line;
+        m.roughness += visible*(0.058*streak-0.097*edge);
+    } else if (kind==2u) {
+        // Fading in a bolt of linen, then the rougher tufts of fibre.
+        float thread = detail*tooth(p*44.-seed);
+        float lint = fine*tooth(p*141.+wash);
+        change = 0.19*wash + 0.19*thread + 0.21*lint;
+        relief = 0.021*lint;
+    } else {
+        // The raised edges of the metal wear brighter and smoother.
+        // Darker, rougher oxide survives at the base of each fitting.
+        float hammer = tooth(p*24.-seed);
+        float pits = detail*tooth(p*71.+seed);
+        float worn = edge - occlusion;
+        change = 0.128*wash + 0.098*hammer + 0.155*pits + 0.21*worn;
+        relief = 0.041*hammer + 0.029*pits;
+        m.roughness += visible*(0.059*hammer - 0.16*worn);
+    }
+    m.roughness = clamp(m.roughness,0.32,1.);
+    m.albedo *= 1.+visible*change;
+    normal = normalize(normal + visible*(relief*g.across + (kind==2u ? 0. : 0.29)*g.roll));
 }

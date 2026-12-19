@@ -1,0 +1,44 @@
+#version 460
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x=128) in;
+layout(std430,set=1,binding=3) buffer Flags {uint data[];};
+layout(push_constant) uniform Cull {layout(offset=96) uvec4 list; uvec4 work;} cp;
+shared uint totals[4];
+
+void main(){
+    uint lane=gl_SubgroupInvocationID;
+    uint thread=32u*gl_SubgroupID+lane;
+    uint first=gl_WorkGroupID.x*16384u;
+    uint command=cp.list.w+5u*gl_WorkGroupID.x;
+    uint base=cp.work.w+first;
+    uint begin=thread*128u+first;
+    uvec4 bits=uvec4(0u);
+    for(uint i=0u;i<4u;++i){
+        uint j=begin+i*32u;
+        if(j<cp.list.x*cp.work.y) bits[i]=data[cp.work.z+(j>>5u)];
+    }
+    uvec4 n=bitCount(bits);
+    uint count=n.x+n.y+n.z+n.w;
+    uint prefix=subgroupExclusiveAdd(count);
+    if(lane==31u)totals[gl_SubgroupID]=prefix+count;
+    barrier();
+    for(uint i=0u;i<gl_SubgroupID;i++)prefix+=totals[i];
+    if(thread==127u){
+        data[command]=6u*(prefix+count);
+        data[command+1u]=1u;
+        data[command+2u]=0u;
+        data[command+3u]=4u*base;
+        data[command+4u]=0u;
+    }
+    uint dst=base+prefix;
+    for(uint i=0u;i<4u;i++){
+        uint mask=bits[i];
+        while(mask!=0u){
+            uint q=begin+i*32u+uint(findLSB(mask));
+            data[dst++]=((q/cp.list.x)<<16u)|(q%cp.list.x);
+            mask&=mask-1u;
+        }
+    }
+}

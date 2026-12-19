@@ -1,0 +1,96 @@
+#version 460
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_EXT_mesh_shader : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#include "frame.glsl"
+#include "body_depth.glsl"
+#include "crowd.glsl"
+#include "crowd_pose.glsl"
+#include "crowd_tracks.glsl"
+
+layout(local_size_x=32) in;
+layout(triangles,max_vertices=64,max_primitives=64) out;
+layout(std430,set=1,binding=2) readonly buffer Geometry {uvec4 src[];};
+
+#ifdef CLIP_KEY
+#include "crowd_sight.glsl"
+layout(location=3) flat perprimitiveEXT out int maskCode[];
+#endif
+shared float cx[64],cy[64];
+vec2 getP(uint j){return vec2(cx[j],cy[j]);}
+float turn(vec2 a,vec2 b){return a.x*b.y-a.y*b.x;}
+bool mayCover(uvec4 corners){
+    vec2 x=getP(corners.x),y=getP(corners.y),z=getP(corners.z),w=getP(corners.w);
+    vec2 halfSize=cp.target*.5;
+    vec2 lo=min(min(x,y),min(z,w)),hi=max(max(x,y),max(z,w));
+    vec2 span=hi-lo;
+    if(any(lessThan(hi+.02,-halfSize))||any(greaterThan(lo-.02,halfSize)))return false;
+    float epsilon=.033*(span.x+span.y)+.001;
+    return min(turn(y-x,z-x),turn(z-x,w-x))<=epsilon;
+}
+
+void main(){
+    uint index=cp.work.x+gl_WorkGroupID.y;
+    uint offset=cp.first+index*4u;
+    uint profile=0xffffffffu;
+    bool component=cp.phases==0u;
+    vec3 shape=vec3(0.);
+    if(component){
+        vec4 record=live[offset];
+        index=floatBitsToUint(record.x);
+        if((index&0x80000000u)!=0u)profile=floatBitsToUint(record.y);
+        index&=131071u;
+    }
+    if (hasPaint()&&(sunlight[units.length()+index]&0x80000000u)!=0u) {
+        SetMeshOutputsEXT(0u,0u);
+        return;
+    }
+    uint head=cp.work.w+gl_WorkGroupID.x*4u;
+    uint data=views[head],record=views[head+1u],first=views[head+2u];
+    uint n=record&255u,q=(record>>8u)&255u,part=record>>16u;
+    Unit u=units[index];
+    uint lane=gl_SubgroupInvocationID;
+    vec2 heading=unpackSnorm2x16(u.direction);
+    bool nearClip=false;
+    vec4 ca,cb;
+    for(uint i=lane;i<n;i+=32u){
+        uint id=views[data+i];
+        vec3 point=uintBitsToFloat(src[cp.list.z+id].xyz);
+        vec3 normal=vec3(0.),at;
+        if(component||(u.motion&0x80000000u)!=0u){
+            livePlacement(point,offset,profile,component,part,u,shape,normal,at);
+        }else animatedPlacement(point,part,u,index,normal,at);
+        vec3 relative=u.position+worldTurn(at,heading)*u.scale;
+        vec4 pt=projectPoint(relative);
+        if(i<32u)ca=pt;else cb=pt;
+        vec2 k=cp.target*.5*(pt.xy/pt.w);
+        cx[i]=k.x;cy[i]=k.y;nearClip=nearClip||pt.w<=BODY_NEAR+.001;
+    }
+    uint k=views[data+n+min(lane,q-1u)];
+    uvec4 p=(uvec4(k)>>uvec4(0,8,16,24))&255u;
+    barrier();
+    bool caution=subgroupAny(nearClip);
+    bool draw=lane<q&&(caution||mayCover(p));
+    uvec4 yes=subgroupBallot(draw);
+    uint count=subgroupBallotBitCount(yes);
+    uint slot=subgroupBallotExclusiveBitCount(yes);
+    SetMeshOutputsEXT(count>0u?n:0u,count*2u);
+    if(count==0u)return;
+    if(lane<n)gl_MeshVerticesEXT[lane].gl_Position=ca;
+    if(lane+32u<n)gl_MeshVerticesEXT[lane+32u].gl_Position=cb;
+    if(draw){
+        uint key=cp.work.z*32u+gl_WorkGroupID.y*cp.list.x+first+lane;
+        gl_PrimitiveTriangleIndicesEXT[slot*2u]=p.xyz;
+        gl_PrimitiveTriangleIndicesEXT[slot*2u+1u]=p.xzw;
+#ifdef CLIP_KEY
+        uint share=(u.gradient>>16u)&(cp.list.w==0u ? 31u : 15u);
+        int code=int(sightCoverage(u.position)*4.+.5) + int((share<<3u)|lensMask());
+        maskCode[2u*slot]=code;
+        maskCode[2u*slot+1u]=code;
+#endif
+        gl_MeshPrimitivesEXT[2u*slot].gl_PrimitiveID=int(key);
+        gl_MeshPrimitivesEXT[2u*slot+1u].gl_PrimitiveID=int(key);
+    }
+}

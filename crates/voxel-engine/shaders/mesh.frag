@@ -46,7 +46,7 @@ void main() {
         if (pp.nodeCount > 0u && bodyBlocksRay(relative, pc.sun.xyz, 1e30, 0xFFFFFFFFu)) direct = 0.0;
     }
     vec3 light = pc.sunColor.rgb * direct;
-    light += skyAmbient(n) * visibility.y + pc.ambDown.rgb * (0.55 * (1.0 - visibility.y));
+    light += surfaceAmbient(n,visibility.y,false);
     if (meshPointLights && pc.localLights.x > 0u) {
         vec3 pos = (pc.pos.xyz + relative) / VOXEL_M;
         light += sampleBodyLocalLights(pos, n, false, relative, 0xFFFFFFFFu);

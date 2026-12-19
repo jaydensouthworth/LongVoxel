@@ -28,6 +28,13 @@ void main() {
     vec2 a = x+3.*y, b = 3.*x-y;
     uvec4 samples = uvec4(texelOf(imageOffset,uv-a), texelOf(imageOffset,uv+b),
                           texelOf(imageOffset,uv-b), texelOf(imageOffset,uv+a));
+    // Reject samples before summing colour and depth. Normalising
+    // four contributions by a one-sample mask made changing figures
+    // flash up to four times brighter along the mesh boundary.
+    if (meshShare != 0u) {
+        uint taken = (0xfb910u >> (tierSamples(int(meshShare))*4)) & 15u;
+        samples = mix(samples, uvec4(0), notEqual(uvec4(taken)&uvec4(1,2,4,8),uvec4(0)));
+    }
     if (all(equal(samples, uvec4(0)))) discard;
     int mask = 0;
     vec3 sum = vec3(0.);
@@ -48,8 +55,6 @@ void main() {
         sum += colour.rgb * float(bitCount(bits));
         depth = max(depth,bodyDepth(dot(surface,pc.forward.xyz)));
     }
-    // (the samples the figure's mesh draws, if both are drawing it)
-    if (meshShare != 0u) mask &= ~((0xfb910 >> (tierSamples(int(meshShare))*4)) & 15);
     if (mask == 0) discard;
     gl_SampleMask[0] = mask;
     gl_FragDepth = depth;
@@ -57,7 +62,7 @@ void main() {
 #else
     uint pixel = texelOf(imageOffset,uv);
     if (pixel==0u) discard;
-    if (meshShare != 0u && tierSamples(int(meshShare)) >= 2) discard;
+    if (meshShare != 0u && tierSamples(int(meshShare)) >= 1) discard;
     vec3 normal = worldTurn(decodeNormal(pixel>>8u),heading);
     float relief = (float(pixel>>24u)*(2./255.)-1.) * cp.radius;
     vec3 surface = relative + eye*relief;

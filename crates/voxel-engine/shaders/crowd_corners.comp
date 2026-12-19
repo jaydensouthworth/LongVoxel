@@ -1,0 +1,53 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+layout(local_size_x=32) in;
+#include "frame.glsl"
+#include "body_depth.glsl"
+#define CROWD_SAMPLE
+#define CROWD_LIGHT
+#define LIGHTING_TRACE
+#define SVO_GROUP_STACK
+#include "crowd.glsl"
+#include "crowd_sun.glsl"
+#include "crowd_pose.glsl"
+#include "crowd_tracks.glsl"
+
+shared uint hit[32];
+
+// One workgroup per 32 distinct posed corners. A colour seam adds no
+// samples. The same word also supplies both meshes during a transition.
+void main() {
+    uint actor = cp.corners.x + gl_WorkGroupID.y;
+    if (pc.sun.y<=0. || (sunlight[units.length()+actor] & 0x80000000u)!=0u) return;
+    Unit u = units[actor];
+    vec2 extent = cp.extent*u.scale;
+    vec3 center = u.position + vec3(0.,cp.centerY*u.scale,0.);
+    float size = sunFootprint(center,extent);
+    if (size < SUN_GRID - SUN_GUARD) return;
+    uint proof = size >= SUN_EXACT + 2.*SUN_GUARD ? sunlight[actor] : 0u;
+    uint id = gl_LocalInvocationIndex;
+    // cp.phases addresses the representative table for this pass.
+    uint word = views[cp.phases+gl_GlobalInvocationID.x];
+    uint flag = 0u;
+    if (word!=0xffffffffu) {
+        vec3 position = uintBitsToFloat(uvec3(views[word],views[word+1u],views[word+2u]));
+        uint part = (views[word+3u]>>16u)&255u;
+        vec3 n = vec3(0.), at;
+        if ((u.motion&0x80000000u)!=0u) {
+            vec3 shape = vec3(0.);
+            livePlacement(position,0u,0xffffffffu,false,part,u,shape,n,at);
+        } else {
+            animatedPlacement(position,part,u,actor,n,at);
+        }
+        vec3 p = u.position + worldTurn(at,unpackSnorm2x16(u.direction))*u.scale;
+        bool clear = provenClear(proof,p,center,extent);
+        flag = (clear ? 1u : uint(sunVisibility(p))) << id;
+    }
+    hit[id] = flag;
+    barrier();
+    if (id==0u) {
+        uint mask = 0u;
+        for (uint i=0u;i<32u;i++) mask |= hit[i];
+        sunlight[cp.corners.z+gl_WorkGroupID.y*cp.corners.w+gl_WorkGroupID.x] = mask;
+    }
+}

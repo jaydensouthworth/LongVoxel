@@ -6,12 +6,16 @@ layout(push_constant) uniform CrowdPass {
     vec2 origin;
     float centerY;
     float radius;
-    uint parts; // bit 31 enables model-local paints and overhead cover
+    uint parts; // low 16 count, 16..23 foreground fade, 31 paints and overhead cover
     uint first; // first unit for compute, first live part for drawing
     vec2 extent; // horizontal radius and vertical half extent
     uint phases;
     float sightHeight;
     vec4 sight; // eye-relative actor anchor, radius in metres
+    uvec4 corners; // first unit, count, first visibility mask, masks per unit
+    uvec4 rig; // first actor, count, first cached joint, density grid offset
+    uvec4 list; // quads per draw, index and vertex bases, indirect list
+    uvec4 work; // first instance, count, first word of bitset, output offset
 } cp;
 
 // Atlas units have no mesh-lighting lattice. Instead, store the two
@@ -23,10 +27,11 @@ float casterY(float height, float scale) {
 
 bool hasPaint() { return (cp.parts & 0x80000000u) != 0u; }
 uint partCount() { return cp.parts & 0xffffu; }
+uint lensMask() { return (cp.parts >> 8u) & 0xff00u; }
 
 struct Unit {
     vec3 position;
-    uint motion; // float phase, or 1 | fallback phase (7) | pose offset (24)
+    uint motion; // 00: phase, 01: layered tracks, 1: fallback (7) and live pose offset (24)
     uint direction;
     float scale;
     uint style;
@@ -34,7 +39,9 @@ struct Unit {
 };
 struct PartPose { vec4 rotation; vec4 translation; };
 layout(std430, set = 1, binding = 0) readonly buffer Instances { Unit units[]; };
-#ifdef CROWD_LIGHT
+#ifdef CROWD_SAMPLE
+layout(std430,set=1,binding=3) buffer Lighting {uint sunlight[];};
+#elif defined(CROWD_LIGHT)
 layout(std430,set=1,binding=3) writeonly buffer Lighting {uint sunlight[];};
 #else
 layout(std430,set=1,binding=3) readonly buffer Lighting {uint sunlight[];};
@@ -78,7 +85,9 @@ uint viewOf(Unit u, vec3 toward, vec3 right) {
     uint yaw = uint(int(round(atan(s,c) * (16.0 / 6.28318530718)))) & 15u;
     uint elev = uint(round(asin(clamp(toward.y, -1., 1.)) * (8.0 / 3.14159265359) + 4.0));
     float t = (u.motion & 0x80000000u) != 0u
-            ? float((u.motion >> 24u) & 127u) / 128. : fract(uintBitsToFloat(u.motion));
+            ? float((u.motion >> 24u) & 127u) / 128.
+            : (u.motion & 0x40000000u) != 0u
+            ? float((u.gradient >> 1u) & 15u) / 16. : fract(uintBitsToFloat(u.motion));
     uint phase = uint(round(t * float(cp.phases))) & (cp.phases - 1u);
     return ((phase * 9u + elev) * 16u + yaw) * 1028u;
 }
@@ -88,8 +97,12 @@ vec4 viewRectangle(uint offset) {
 }
 
 uint texelOf(uint offset, vec2 uv) {
-    uvec2 p = uvec2(clamp(uv*32.0, vec2(0.), vec2(31.)));
-    return views[offset + 4u + p.y*32u + p.x];
+    // One material and depth, four occupancy bits. Match the
+    // quadrants of the rotated sample grid in crowd/atlas.rs.
+    uvec2 p = uvec2(clamp(uv*64., vec2(0.), vec2(63.)));
+    uint pixel = views[offset + 4u + (p.y>>1u)*32u + (p.x>>1u)];
+    uint quadrant = (p.x&1u) + 2u*(p.y&1u);
+    return ((pixel >> (20u + quadrant)) & 1u) != 0u ? pixel : 0u;
 }
 
 // Share a sliding lamp grid. Choose a whole number of cells every

@@ -3602,8 +3602,9 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
     let budget = |gpu: &Gpu, plan: world_budget::DisplayPlan| gpu.memory_available().map(|free| {
         plan.budget(free).with_actors(client.as_ref().and_then(|c| c.actors.as_ref()))
     });
+    let headroom = client.as_ref().map_or(0, |c| c.game.transition_headroom());
     let (built, placements, shared_materials) = if let Some((_, gpu, plan)) = &early_gpu {
-        world_budget::streamed(&scene, &open, || budget(gpu, *plan))?
+        world_budget::streamed(&scene, &open, || budget(gpu, *plan).map(|b| b.initial_cut(headroom)))?
     } else {
         let (mut built, placements) = if cached_start {
             scene.build_streamed_voxels(&open)?
@@ -3706,6 +3707,7 @@ fn execute(mut args: Args, code: Registry, mut client: Option<runtime::Client>) 
     let budget = budget(&gpu, plan);
     // Speculative growth for a larger window needs a known heap ceiling.
     let room = plan.room(&world, room, !args.no_stream && budget.is_some());
+    let budget = budget.map(|b| b.leave_for_next(&world, headroom));
     let [node_cap, mat_cap] = world_budget::capacities(&world, room, budget, adapt, gpu.props.limits.max_storage_buffer_range)
         .context("initial world allocation at the requested render resolution and quality")?;
     if !deferred.is_empty() {

@@ -2,6 +2,7 @@
 //! limbs and groups of leaves in model metres. Instances can share a
 //! model with distinct scales, orientations and material palettes.
 mod baked;
+mod skeleton;
 use super::Pillar;
 pub use baked::BakedArbor;
 use glam::{Vec2, Vec3, Vec3Swizzles};

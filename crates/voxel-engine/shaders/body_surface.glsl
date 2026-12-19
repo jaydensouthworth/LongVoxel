@@ -68,8 +68,7 @@ vec3 bodyRadiance(BodyInst b, uint self, uint m, ivec3 dims, vec3 ro, vec3 rl, i
         sunVis = 0.8 * sunVis + (1.0 - 0.8 * sunVis) * 0.07;
         skyVis += (1.0 - skyVis) * 0.22;
     }
-    vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * 0.55;
-    vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
+    vec3 light = pc.sunColor.rgb * (diff * sunVis) + surfaceAmbient(n,skyVis,false);
     if (bodyPointLights && pc.localLights.x > 0u) {
         // Stable within a voxel face as the camera or the light moves. Bias
         // just outside the face, leaving neighbouring voxels able to occlude.

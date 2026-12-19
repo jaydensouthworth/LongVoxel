@@ -7,11 +7,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 pub(crate) struct Buffers {
     device: ash::Device,
     heap: Arc<Mutex<Allocator>>,
+    pub(super) families: Option<[u32;2]>,
 }
 
 impl Buffers {
-    pub(super) fn new(device: &ash::Device, heap: Allocator) -> Self {
+    pub(super) fn new(device: &ash::Device, heap: Allocator, families: Option<[u32;2]>) -> Self {
         Self {
+            families,
             device: device.clone(),
             heap: Arc::new(Mutex::new(heap)),
         }
@@ -30,7 +32,9 @@ impl Buffers {
     ) -> Result<Buffer> {
         unsafe {
             let buffer = self.device.create_buffer(
-                &vk::BufferCreateInfo::default().size(size).usage(usage),
+                &(if let Some(families)=&self.families {
+                    vk::BufferCreateInfo::default().sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families)
+                }else{ vk::BufferCreateInfo::default() }).size(size).usage(usage),
                 None,
             )?;
             let requirements = self.device.get_buffer_memory_requirements(buffer);

@@ -54,10 +54,12 @@ struct Settings {
 pub(super) struct Generated {
     world: World,
     room: [f64; 2],
+    bias: f64,
     launch: Launch,
 }
 
 pub(super) struct Launch {
+    animation: Box<crate::animation::AnimatedDraw>,
     shared_materials: SharedMaterials,
     staged: Candidate,
     trees: Vec<TreeDesc>,
@@ -78,7 +80,7 @@ impl Settings {
     fn generate(self, plan: RebuildPlan) -> Result<Generated> {
         let staged = Candidate::Edit(Box::new(plan.run()?));
         let built = staged.scene().build_voxels_at(self.at, self.angle)?;
-        Ok(self.generated(staged, built))
+        self.generated(staged, built, 1.)
     }
 
     fn open(self, load: documents::Load, effects: bool) -> Result<Generated> {
@@ -165,19 +167,35 @@ impl Settings {
             }
             built
         };
-        Ok(self.generated(staged, built))
+        self.generated(staged, built, initial_bias)
     }
 
-    fn generated(self, staged: Candidate, mut built: voxel_scene::Built) -> Generated {
+    fn generated(self, staged: Candidate, mut built: voxel_scene::Built, bias: f64) -> Result<Generated> {
+        // Geometry and the incoming draw library must be known before
+        // budgeting the simultaneous worlds. Do this once on the builder,
+        // without creating a renderer or touching the active scene.
+        let scene = staged.scene();
+        let mut animation = Box::<crate::animation::AnimatedDraw>::default();
+        animation.actors = if matches!(staged, Candidate::Game(..)) {
+            scene.animations()?
+        } else {
+            scene.preview_animations()?
+        };
+        if staged.opening() {
+            animation.meshes = scene.meshes()?;
+        }
+        animation.formations = crate::animation::Formations::new(scene.crowd()?);
         let shared_materials = if self.options.streaming {
             world_budget::compact(&mut built)
         } else {
             SharedMaterials::default()
         };
-        Generated {
+        Ok(Generated {
             world: built.world,
             room: built.room,
+            bias,
             launch: Launch {
+                animation,
                 shared_materials,
                 staged,
                 trees: built.trees,
@@ -185,7 +203,7 @@ impl Settings {
                 info: built.info,
                 settings: self,
             },
-        }
+        })
     }
 }
 
@@ -196,11 +214,6 @@ impl Launch {
         let s = self.settings;
         let scene = self.staged.scene();
         let editing = !matches!(self.staged, Candidate::Game(..));
-        let actors = if editing {
-            scene.preview_animations()?
-        } else {
-            scene.animations()?
-        };
         let simulation = if let Some(preview) = s.preview {
             let mut replacement = scene_sim::simulation(scene)?;
             preview.restore(&mut replacement.sim.world)?;
@@ -230,11 +243,7 @@ impl Launch {
             }
         }
         let mut live = Live::new(streamer, s.options);
-        live.animation.actors = actors;
-        if self.staged.opening() {
-            live.animation.meshes = scene.meshes()?;
-        }
-        live.animation.formations = crate::animation::Formations::new(scene.crowd()?);
+        live.animation = *self.animation;
         live.edit_mode(editing);
         if let Some(sim) = simulation {
             live.simulate(sim, Run::Apart, s.sun, s.wind);
@@ -409,7 +418,7 @@ impl App {
             })?)));
             return Ok(());
         }
-        let gpu = self.gpu.as_mut().context("no renderer device")?;
+        let gpu = self.gpu.as_ref().context("no renderer device")?;
         match self.rebuild.as_deref().context("missing world rebuild")? {
             Pending::Generating(rx) => {
                 let Some(result) = poll(rx)? else {
@@ -419,6 +428,18 @@ impl App {
                     Candidate::Edit(staged) => {
                         staged.check(&self.scene)?;
                         gpu.memory_available().map(Budget::replacement)
+                    }
+                    Candidate::Game(scene, actors, _) if self.can_reuse_draws(
+                        scene,
+                        actors,
+                        &result.launch.animation,
+                        result.launch.settings.simulate || result.launch.settings.preview.is_some(),
+                        result.world.prefabs.as_deref(),
+                        result.world.material_pairs || voxel_engine::world::material_pairs_enabled(),
+                    ) => {
+                        // The renderer, resident palette and instance streams
+                        // are already charged to the live heap.
+                        WorldUpload::replacement_budget(gpu).map(Budget::replacement)
                     }
                     Candidate::Open(..) | Candidate::Game(..) => {
                         WorldUpload::replacement_budget(gpu)
@@ -434,6 +455,32 @@ impl App {
                             })
                     }
                 };
+                if matches!(result.launch.staged, Candidate::Game(..))
+                    && result.launch.settings.options.streaming
+                {
+                    if let Some(bias) = budget.and_then(|b| b.retry_bias(&result.world, result.bias)) {
+                        log::info!("scene change: resizing initial cut to {bias:.1}x to fit concurrent worlds");
+                        let effects = self.cfg.effects_enabled;
+                        self.rebuild = Some(Box::new(Pending::Generating(worker(move || {
+                            // Keep the prepared destination and the original
+                            // ticket. Never rerun the game's arrival closure.
+                            let Generated { world, launch, .. } = result;
+                            drop(world);
+                            let Launch { settings, staged, shared_materials, trees, .. } = launch;
+                            drop((shared_materials, trees));
+                            let at = settings.at;
+                            settings.build(staged, effects, None, Some(at), bias)
+                        })?)));
+                        return Ok(());
+                    }
+                }
+                // The outgoing world is not available for this upload.
+                // It does count towards spare capacity for the *following*
+                // visit once publication has drained its last readers.
+                let retired = self.world.as_ref().map_or(0, GpuWorld::bytes);
+                let headroom = self.cfg.client.as_ref()
+                    .map_or(0, |c| c.game.transition_headroom()).saturating_sub(retired);
+                let budget = budget.map(|b| b.leave_for_next(&result.world, headroom));
                 let [nodes, mats] = world_budget::capacities(
                     &result.world,
                     world_budget::room_at_height(&result.world, result.room, self.cfg.generation_height, self.cfg.height),
@@ -441,10 +488,12 @@ impl App {
                     true,
                     gpu.props.limits.max_storage_buffer_range,
                 )?;
+                let gpu = self.gpu.as_mut().context("no renderer device")?;
                 WorldUpload::request(gpu, result.world, nodes, mats)?;
                 self.rebuild = Some(Box::new(Pending::Reserving(Box::new(result.launch))));
             }
             Pending::Reserving(_) => {
+                let gpu = self.gpu.as_mut().context("no renderer device")?;
                 let Some(transfer) = WorldUpload::poll(gpu)? else {
                     return Ok(());
                 };
@@ -475,6 +524,7 @@ impl App {
                 }
             }
             Pending::Uploading { .. } => {
+                let gpu = self.gpu.as_mut().context("no renderer device")?;
                 let Pending::Uploading { transfer, launch } = *self.rebuild.take().unwrap() else {
                     unreachable!()
                 };

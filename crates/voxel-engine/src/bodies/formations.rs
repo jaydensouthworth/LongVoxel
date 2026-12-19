@@ -1,10 +1,13 @@
 //! The rig and directional views stay in device-local memory. Two
 //! independent ranges in the mapped instance stream match frame fences.
+mod profile;
+mod grain;
+mod compact;
 use super::coverage::{Layer, COLOR, SAMPLES};
 use super::sun::SunMap;
 use super::{BodyRenderer, LightingPipelines, Program, STAGES};
 use crate::{
-    crowd::{live_capacity, DrawUnit, Frame, Model, PartTransform, SunPoints},
+    crowd::{live_capacity, DrawUnit, Frame, MeshBound, Model, PartTransform, SunPoints},
     gpu::{Buffer, Gpu},
 };
 use anyhow::{ensure, Context, Result};
@@ -45,13 +48,18 @@ impl CrowdPipelines {
 
 struct Pipelines {
     detail: CrowdPipelines,
+    window: Option<LightingPipelines>,
     distant: LightingPipelines,
     ground: vk::Pipeline,
     light: LightingPipelines,
     sample: Option<vk::Pipeline>,
+    corners: Option<vk::Pipeline>,
+    joints: Option<vk::Pipeline>,
+    cull: Option<compact::Cull>,
     depth: Option<vk::Pipeline>,
     contact: Option<(vk::Pipeline, CrowdPipelines, vk::Pipeline)>,
     resolve: Option<vk::Pipeline>,
+    cached: Option<vk::Pipeline>,
 }
 
 impl Pipelines {
@@ -117,10 +125,10 @@ impl Pipelines {
         };
         let ground = match BodyRenderer::surface(
             &gpu.compiler(),
-            layout,
+            layer.map_or(layout, |x| x.underlay),
             format,
             depth,
-            Program::Footprint,
+            Program::Footprint(layer.is_some()),
             None,
         ) {
             Ok(p) => p,
@@ -145,15 +153,27 @@ impl Pipelines {
         };
         let mut out = Self {
             detail,
+            window: None,
             distant,
             ground,
             light,
             sample: None,
+            corners: None,
+            joints: None,
+            cull: None,
             contact: None,
             depth: None,
             resolve: None,
+            cached: None,
         };
         if let Some(layer) = layer {
+            match lit(Program::CrowdWindow) {
+                Ok(p) => out.window = Some(p),
+                Err(e) => {
+                    out.destroy(&gpu.device);
+                    return Err(e);
+                }
+            }
             match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_DEPTH, None)
             {
                 Ok(p) => out.depth = Some(p),
@@ -170,7 +190,15 @@ impl Pipelines {
                 Program::Resolve,
                 None,
             ) {
-                Ok(p) => out.resolve = Some(p),
+                Ok(p) => {
+                    out.resolve = Some(p);
+                    if layer.has_cache() {
+                        match BodyRenderer::surface(&gpu.compiler(),layer.layout,format,depth,Program::ResolveCached,None){
+                            Ok(p) => out.cached=Some(p),
+                            Err(e)=>{out.destroy(&gpu.device);return Err(e);}
+                        }
+                    }
+                }
                 Err(e) => {
                     out.destroy(&gpu.device);
                     return Err(e);
@@ -178,9 +206,29 @@ impl Pipelines {
             }
         }
         if refined {
+            if let Some(layer)=layer{
+                match compact::Cull::new(gpu,layout,layer,lit){
+                    Ok(p)=>out.cull=p,
+                    Err(e)=>{out.destroy(&gpu.device);return Err(e);}
+                }
+            }
             match BodyRenderer::compute(&gpu.compiler(), layout, crate::shaders::CROWD_SAMPLE, None)
             {
                 Ok(p) => out.sample = Some(p),
+                Err(e) => {
+                    out.destroy(&gpu.device);
+                    return Err(e);
+                }
+            }
+            match BodyRenderer::compute(&gpu.compiler(),layout,crate::shaders::CROWD_JOINTS,None) {
+                Ok(p) => out.joints = Some(p),
+                Err(e) => {
+                    out.destroy(&gpu.device);
+                    return Err(e);
+                }
+            }
+            match BodyRenderer::compute(&gpu.compiler(),layout,crate::shaders::CROWD_CORNERS,None) {
+                Ok(p) => out.corners = Some(p),
                 Err(e) => {
                     out.destroy(&gpu.device);
                     return Err(e);
@@ -199,10 +247,10 @@ impl Pipelines {
                     .inspect_err(|_| unsafe { gpu.device.destroy_pipeline(cast, None) })?;
                 let ground = BodyRenderer::surface(
                     &gpu.compiler(),
-                    layout,
+                    layer.map_or(layout, |x| x.underlay),
                     format,
                     depth,
-                    Program::LiveGround,
+                    Program::LiveGround(layer.is_some()),
                     None,
                 );
                 match ground {
@@ -229,16 +277,21 @@ impl Pipelines {
 
     fn destroy(self, d: &ash::Device) {
         self.detail.destroy(d);
+        if let Some(p)=self.cull{p.destroy(d);}
+        if let Some(p) = self.window { p.destroy(d); }
         self.distant.destroy(d);
         self.light.destroy(d);
         unsafe {
             d.destroy_pipeline(self.ground, None);
+            if let Some(pass) = self.joints { d.destroy_pipeline(pass,None); }
+            if let Some(pass) = self.corners { d.destroy_pipeline(pass,None); }
             if let Some(sample) = self.sample {
                 d.destroy_pipeline(sample, None);
             }
             if let Some(depth) = self.depth {
                 d.destroy_pipeline(depth, None);
             }
+            if let Some(resolve)=self.cached {d.destroy_pipeline(resolve,None);}
             if let Some(resolve) = self.resolve {
                 d.destroy_pipeline(resolve, None);
             }
@@ -258,7 +311,9 @@ struct Range {
     detail: u32,
     assembled: u32,
     distant: u32,
-    fade: bool,
+    fine: [u32; 2],
+    casts: [u32; 3],
+    regular: [u32; 2],
 }
 
 struct Slice {
@@ -266,6 +321,7 @@ struct Slice {
     first: u32,
     count: u32,
     fade: bool,
+    layer: u8,
 }
 impl Slice {
     fn draw(&self, d: &ash::Device, cb: vk::CommandBuffer) {
@@ -285,8 +341,16 @@ impl Slice {
 // Each job tests 32 unique positions for a placed part and writes
 // one visibility mask. Reuse the gap between poses and profiles.
 // A full stream or oversized model takes the vertex shader fallback.
-const RAY_WORDS: u32 = 16384;
+// 16-bit job index, with zero reserved. At most 65535 workgroups.
+// A metre-spaced optical density grid, in a separate slot for each
+// in-flight frame. Keep dimensions in sync with crowd_density.glsl.
+const DENSITY_WORDS: u32 = 64 * 64 * 20;
+const RAY_WORDS: u32 = 65536;
 const PROBE_WORDS: u64 = 1 + 2 * 8 + 1; // lamp count, eight leaf/mask pairs, previous sun
+// Visibility words for repeated joints and positions, separate from
+// the scheduled component jobs. Each frame slot gets its own range.
+const CORNER_WORDS:u32 = 524288;
+const CORNER_BYTES:u64 = CORNER_WORDS as u64 * 4;
 const RAY_BYTES: u64 = RAY_WORDS as u64 * 4;
 
 struct RayJobs {
@@ -318,7 +382,7 @@ impl RayJobs {
         if self.count + waves > self.limit {
             return 0;
         }
-        // The low 16 bits address the actor in either parity. Bit 31
+        // The low 17 bits address the actor in either parity. Bit 31
         // remains the profile flag. A zero batch means trace directly.
         let first = self.count + 1;
         for i in 0..waves {
@@ -332,7 +396,16 @@ impl RayJobs {
             dst[to..to + 16].copy_from_slice(bytemuck::bytes_of(&work));
             self.count += 1;
         }
-        first << 16
+        first
+    }
+
+    // Preserve the low 17 actor bits and the top profile bit. Extents
+    // are nonnegative, so their sign bits carry the high two job bits.
+    fn pack(record:&mut [u32;4], first:u32){
+        debug_assert!(first<RAY_WORDS);
+        record[0]|=(first&16383)<<17;
+        record[2]|=(first&16384)<<17;
+        record[3]|=(first&32768)<<16;
     }
 }
 
@@ -341,14 +414,25 @@ fn packed_sun_jobs_keep_the_actor_profile_and_fit_the_unused_stream() {
     let mut data = [0xff; 256];
     let mut jobs = RayJobs::new(64, 192, 1, 512);
     let one = SunPoints {
+        shadow:0,
         first: 500,
         count: 53,
     };
     assert_eq!(jobs.next(), 4);
-    for (n, actor) in [0, 0x8000ffff].into_iter().enumerate() {
-        let key = actor | jobs.schedule(&mut data, 3, one);
-        assert_eq!(key & 0x8000ffff, actor);
-        assert_eq!((key >> 16) & 32767, 1 + 2 * n as u32);
+    for (n, actor) in [0, 0x8001ffff].into_iter().enumerate() {
+        let mut record=[actor,0,0,0];
+        RayJobs::pack(&mut record,jobs.schedule(&mut data, 3, one));
+        let key=record[0];
+        assert_eq!(key & 0x8001ffff, actor);
+        assert_eq!((key >> 17) & 16383, 1 + 2 * n as u32);
+    }
+    for address in [0,1,16384,32769,65535] {
+        let mut record=[0x8001ffff,17,1f32.to_bits(),0.5f32.to_bits()];
+        RayJobs::pack(&mut record,address);
+        assert_eq!(record[0]&0x8001ffff,0x8001ffff);
+        assert_eq!(record[1],17);
+        assert_eq!([record[2],record[3]].map(|b|f32::from_bits(b).abs()),[1.,0.5]);
+        assert_eq!(((record[0]>>17)&16383) | ((record[2]>>31)<<14) | ((record[3]>>31)<<15),address);
     }
     assert_eq!(jobs.next(), 8);
     assert_eq!(jobs.schedule(&mut data, 3, one), 0);
@@ -365,15 +449,25 @@ fn packed_sun_jobs_keep_the_actor_profile_and_fit_the_unused_stream() {
 struct Resident {
     points: Vec<SunPoints>,
     jobs: [std::ops::Range<u32>; 2],
+    regular: Option<SunPoints>,
+    corners: [[u32;4];2],
+    rig: [[u32;4];2],
+    stream:[Vec<compact::Batch>;2],
+    blockers: bool,
+    spans:Vec<compact::Span>,
+    words:[u32;2],
     buffer: Buffer,
     set: vk::DescriptorSet,
     vertex_offset: u64,
     index_offset: u64,
     count: u32,
     fine_start: u32,
+    retained: u32,
     center_y: f32,
     radius: f32,
     cull_radius: f32,
+    envelope: Vec<f32>,
+    lens:u8,
     parts: u32,
     painted: bool,
     phases: u32,
@@ -381,6 +475,7 @@ struct Resident {
     ranges: [Range; 2],
     sections: Vec<crate::crowd::Sections>,
     slices: [[Vec<Slice>; 2]; 2],
+    casters: [Vec<Slice>; 2],
 }
 
 impl Resident {
@@ -388,7 +483,7 @@ impl Resident {
         [
             self.center_y.to_bits(),
             self.radius.to_bits(),
-            self.parts | (u32::from(self.painted) << 31),
+            self.parts | (u32::from(self.lens)<<16) | (u32::from(self.painted) << 31),
             first,
             self.extent[0].to_bits(),
             self.extent[1].to_bits(),
@@ -406,21 +501,38 @@ impl Resident {
         cache: bool,
     ) -> Result<Self> {
         let [pose, images, vertices, indices] = source.buffers();
-        let vertex_offset = (pose.len() + images.len()) as u64;
-        let index_offset = vertex_offset + vertices.len() as u64;
+        let (cull_radius, envelope)=source.pose_bounds();
+
         let (point_table, points) = if cache {
             source.sun_points(gpu.props.limits.max_storage_buffer_range as usize)
         } else {
             (Vec::new(), Vec::new())
         };
+        let (point_table,regular) = if cache && source.sections.is_empty() {
+            source.mesh_corners(gpu.props.limits.max_storage_buffer_range as usize)
+        } else { (point_table,None) };
+        let mut point_table=point_table;
+        let spans=if gpu.clusters.is_some(){
+            compact::pack(source,&mut point_table,gpu.props.limits.max_storage_buffer_range.into())
+        }else{vec![]};
         let extra: &[u8] = bytemuck::cast_slice(&point_table);
         // Views starts at the paint atlas. Extend it to the tail only
         // for a component library with packed samples and vertex ranks.
-        let bytes = source.bytes() + extra.len();
+        // Keep the view and vertex offsets relative to Views unchanged.
+        // Static geometry and an asset at the storage limit opt out.
+        let samples = if cache && source.painted && source.sections.is_empty()
+            && source.bytes() + extra.len() + source.part_count()*32 <= gpu.props.limits.max_storage_buffer_range as usize {
+            source.joint_blockers()
+        } else { Vec::new() };
+        let tail: &[u8] = bytemuck::cast_slice(&samples);
+        let joint_bytes = pose.len() + tail.len();
+        let vertex_offset = (joint_bytes + images.len()) as u64;
+        let index_offset = vertex_offset + vertices.len() as u64;
+        let bytes = source.bytes() + extra.len() + tail.len();
         let view_bytes = if extra.is_empty() {
             images.len()
         } else {
-            bytes - pose.len()
+            bytes - joint_bytes
         };
         ensure!(
             bytes <= gpu.props.limits.max_storage_buffer_range as usize,
@@ -438,7 +550,7 @@ impl Resident {
         if let Err(error) = gpu.upload_to_buffer(
             &buffer,
             0,
-            &[pose, images, vertices, indices, extra].concat(),
+            &[pose, tail, images, vertices, indices, extra].concat(),
         ) {
             gpu.destroy_buffer(buffer);
             return Err(error);
@@ -449,10 +561,10 @@ impl Resident {
                 .range(unit_bytes)],
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer.raw)
-                .range(pose.len() as u64)],
+                .range(joint_bytes as u64)],
             [vk::DescriptorBufferInfo::default()
                 .buffer(buffer.raw)
-                .offset(pose.len() as u64)
+                .offset(joint_bytes as u64)
                 .range(view_bytes as u64)],
             [vk::DescriptorBufferInfo::default()
                 .buffer(sun.raw)
@@ -481,13 +593,17 @@ impl Resident {
         Ok(Self {
             buffer,
             set,
+            blockers: !samples.is_empty(),
             vertex_offset,
             index_offset,
             count: (indices.len() / size_of::<u32>()) as u32,
             fine_start: source.fine_start(),
+            retained: source.retained,
             center_y: source.center_y(),
             radius: source.radius(),
-            cull_radius: source.cull_radius(),
+            cull_radius,
+            envelope,
+            lens:source.lens,
             parts: source.part_count() as u32,
             painted: source.painted,
             phases: source.view_phases() as u32,
@@ -496,12 +612,22 @@ impl Resident {
             sections: source.sections.clone(),
             points,
             jobs: Default::default(),
+            regular,
+            corners: Default::default(),
+            rig: Default::default(),
+            stream:Default::default(),
+            spans,
+            words:[((images.len()+vertices.len())/4) as u32,
+                if !extra.is_empty() && images.len()%16==0{(images.len()/16) as u32}else{0}],
             slices: Default::default(),
+            casters: Default::default(),
         })
     }
 }
 
 pub(super) struct CrowdDraw {
+    clusters: Option<ash::ext::mesh_shader::Device>,
+    profile:Option<profile::Profile>,
     capacity: usize,
     live_parts: usize,
     stride: usize,
@@ -509,17 +635,30 @@ pub(super) struct CrowdDraw {
     // Address of the first assembled figure, centre and probe extents.
     roots: Vec<[u32; 4]>,
     instances: Buffer,
+    resident: Option<Buffer>,
+    transfers:[Vec<vk::BufferCopy>;2],
+    // Placement probes, profiles and transforms are interleaved, indexed
+    // writes. Combine them in host memory before streaming to the GPU.
+    placements: Vec<u8>,
     sun: Buffer,
     sample_start: Option<u64>,
+    density: [u32;2],
+    joint_range: [u32;2],
+    storage:compact::Storage,
     contact: Option<SunMap>,
+    grain: Option<grain::Grain>,
     pub(super) layer: Option<Layer>,
     pool: vk::DescriptorPool,
     models: Vec<Resident>,
     pipelines: Pipelines,
     visible: [bool; 2],
     reduce_depth: [bool; 2],
+    pub(super) staged: [std::sync::atomic::AtomicU8; 2],
+    mode:[std::sync::atomic::AtomicU8;2],
+    cache_depth: [bool; 2],
     sight: [[f32; 5]; 2],
     span: [f32; 2],
+    height: [u32; 2],
 }
 
 impl CrowdDraw {
@@ -534,6 +673,9 @@ impl CrowdDraw {
         let live_parts = live_capacity(sources)?;
         let placement = sources.iter().any(|m| !m.sections.is_empty());
         let stride = live_parts * (size_of::<PartTransform>() + if placement { 16 } else { 0 });
+        // At most one track transition per submitted figure. Keep a
+        // separate tail of vec4s in each of the two live buffer ranges.
+        let stride = stride + capacity * 16;
         let pose_bytes = 2 * stride;
         ensure!(
             unit_bytes.max(pose_bytes) <= gpu.props.limits.max_storage_buffer_range as usize,
@@ -547,7 +689,7 @@ impl CrowdDraw {
         let instances = gpu.create_buffer(
             "crowd-units",
             bytes as u64,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
             MemoryLocation::CpuToGpu,
         )?;
         // One visibility word per instance and frame slot. Painted models
@@ -568,18 +710,38 @@ impl CrowdDraw {
         // Append two disjoint 32-bit visibility mask ranges after a
         // complete lamp table. When either index field or buffer would
         // overflow, keep direct vertex rays and the original layout.
-        let cache = all <= 65536
+        let cache = all <= 131072 && !Self::skip('j')
             && light_bytes > all * 8
             && sources
                 .iter()
-                .any(|m| !m.sections.is_empty() && m.painted && m.has_refinement())
-            && light_bytes + 2 * RAY_BYTES <= u64::from(gpu.props.limits.max_storage_buffer_range);
+                .any(|m| m.painted && m.has_refinement())
+            && light_bytes + 2 * (CORNER_BYTES + RAY_BYTES) <= u64::from(gpu.props.limits.max_storage_buffer_range);
+        // Each parity has its own joint buffer. Cache a prefix of the
+        // geometric actors, with identical inline sampling on overflow.
+        let available=(gpu.props.limits.max_storage_buffer_range as u64)
+            .saturating_sub(light_bytes+2*(CORNER_BYTES+RAY_BYTES)+64*131072);
+        let (storage,light_bytes)=compact::Storage::reserve(gpu,light_bytes,if cache{available}else{0},capacity);
+        let density = if cache && !Self::skip('D') && !Self::skip('l')
+            && light_bytes + 2*(CORNER_BYTES+RAY_BYTES) + u64::from(DENSITY_WORDS)*8 + 64*4096
+                <= u64::from(gpu.props.limits.max_storage_buffer_range) {
+            [0,1].map(|p| (light_bytes/4) as u32 + p*DENSITY_WORDS)
+        } else { [0; 2] };
+        let light_bytes = if density[0] == 0 { light_bytes } else {
+            light_bytes + u64::from(DENSITY_WORDS)*8
+        };
+        let budget = (gpu.props.limits.max_storage_buffer_range as u64)
+            .saturating_sub(light_bytes+2*(CORNER_BYTES+RAY_BYTES))/64;
+        let joints=if cache && !Self::skip('k') {
+            (capacity as u64*6).clamp(4096,131072).min(budget)
+        } else {0};
+        let joint_range=[(light_bytes/32) as u32,joints as u32];
+        let light_bytes = light_bytes + 64*joints + if cache {2 * CORNER_BYTES} else {0};
         let sample_start = cache.then_some(light_bytes);
         let light_bytes = light_bytes + if cache { 2 * RAY_BYTES } else { 0 };
         let sun = match gpu.create_buffer(
             "crowd-sun",
             light_bytes,
-            vk::BufferUsageFlags::STORAGE_BUFFER,
+            vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::INDEX_BUFFER | vk::BufferUsageFlags::INDIRECT_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
             MemoryLocation::GpuOnly,
         ) {
             Ok(b) => b,
@@ -598,7 +760,7 @@ impl CrowdDraw {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                descriptor_count: n,
+                descriptor_count: 2 * n,
             },
         ];
         let pool = match unsafe {
@@ -616,10 +778,18 @@ impl CrowdDraw {
                 return Err(error.into());
             }
         };
+        let resident=if !Self::skip('v') && capacity>=1024 && bytes<=128*1024*1024 &&
+                gpu.props.device_type==vk::PhysicalDeviceType::DISCRETE_GPU {
+            gpu.create_buffer("crowd-pose-resident",bytes as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+                MemoryLocation::GpuOnly).ok()
+        }else{None};
         let mut models = Vec::with_capacity(sources.len());
         let mut contact = None;
+        let mut grain = None;
         let mut layer = None;
         let init = (|| -> Result<Pipelines> {
+            storage.upload(gpu,&sun)?;
             let layouts = vec![bodies.set_layout; sources.len()];
             let sets = unsafe {
                 gpu.device.allocate_descriptor_sets(
@@ -631,8 +801,10 @@ impl CrowdDraw {
             if sources.iter().any(|m| m.fine_start() != 0) {
                 // Keep this resolution in sync with crowd_near.glsl.
                 contact = Some(SunMap::new(gpu, "crowd-contact", 1536)?);
+                grain = Some(grain::Grain::new(gpu)?);
             }
             for (source, set) in sources.iter().zip(sets) {
+                if let Some(g)=&grain {g.bind(&gpu.device,set);}
                 if let Some(map) = contact.as_ref() {
                     let info = [vk::DescriptorImageInfo::default()
                         .sampler(map.sampler)
@@ -649,7 +821,7 @@ impl CrowdDraw {
                 }
                 models.push(Resident::new(
                     gpu,
-                    &instances,
+                    resident.as_ref().unwrap_or(&instances),
                     unit_bytes as u64,
                     &sun,
                     set,
@@ -658,7 +830,7 @@ impl CrowdDraw {
                 )?);
             }
             if sources.iter().any(|m| m.painted) {
-                layer = Layer::new(gpu, &bodies.depth)?;
+                layer = Layer::new(gpu, &bodies.depth, [bodies.frame_layout, bodies.set_layout],storage.enabled())?;
             }
             Pipelines::new(
                 gpu,
@@ -671,23 +843,36 @@ impl CrowdDraw {
         })();
         match init {
             Ok(pipelines) => Ok(Self {
+                clusters: gpu.clusters.clone(),
+                profile:if layer.is_some()&&!Self::skip('m'){profile::Profile::new(gpu)}else{None},
                 capacity,
                 live_parts,
                 stride,
                 offset: [0; 2],
                 roots: vec![[0; 4]; sources.len()],
                 instances,
+                resident,
+                transfers:Default::default(),
+                placements:Vec::new(),
                 sun,
                 sample_start,
+                density,
+                joint_range,
+                storage,
                 contact,
+                grain,
                 layer,
                 pool,
                 models,
                 pipelines,
                 visible: [false; 2],
                 reduce_depth: [false; 2],
+                staged: Default::default(),
+                mode:Default::default(),
+                cache_depth: [false; 2],
                 sight: [[0.; 5]; 2],
                 span: [0.; 2],
+                height: [0; 2],
             }),
             Err(error) => {
                 unsafe {
@@ -696,9 +881,11 @@ impl CrowdDraw {
                 if let Some(layer) = layer {
                     layer.destroy(gpu);
                 }
+                if let Some(g)=grain{g.destroy(gpu);}
                 if let Some(map) = contact {
                     map.destroy(gpu);
                 }
+                if let Some(b)=resident{gpu.destroy_buffer(b);}
                 for resident in models {
                     gpu.destroy_buffer(resident.buffer);
                 }
@@ -729,6 +916,7 @@ impl CrowdDraw {
     }
 
     fn upload(&mut self, parity: usize, frame: &Frame) -> Result<()> {
+        if let Some(profiler)=&mut self.profile{profiler.collect(parity);}
         self.visible[parity] = false;
         let count = frame.counts().submitted();
         if count == 0 {
@@ -765,13 +953,30 @@ impl CrowdDraw {
                 refined.is_empty() || model.fine_start > 0,
                 "missing fine crowd surface"
             );
+            let mut casts=[0;3];
+            let bound = MeshBound {
+                envelope: &model.envelope,
+                center_y: model.center_y,
+                radius: model.cull_radius,
+                lens: model.lens,
+            };
             model.ranges[parity] = Range {
                 first: first as u32,
                 refined: (refined.len() / bytes) as u32,
                 detail: ((refined.len() + near.len() + assembled.len()) / bytes) as u32,
                 assembled: (assembled.len() / bytes) as u32,
                 distant: (far.len() / bytes) as u32,
-                fade: frame.regular_fade(i),
+                fine: {
+                    let start = first * bytes;
+                    frame.write_refined(i, &mut dst[start..start+refined.len()],
+                        bound, &mut casts)
+                },
+                casts,
+                regular: {
+                    let start = first * bytes + refined.len();
+                    frame.write_regular(i, &mut dst[start..start+near.len()],
+                        bound, model.extent[1], model.painted)
+                },
             };
             if model.painted {
                 painted += model.ranges[parity].detail + model.ranges[parity].distant;
@@ -782,10 +987,33 @@ impl CrowdDraw {
                 model.extent[0].to_bits(),
                 model.extent[1].to_bits(),
             ];
-            for data in [refined, near, assembled, far] {
+            first += (refined.len() + near.len()) / bytes;
+            for data in [assembled, far] {
                 let start = first * bytes;
                 dst[start..start + data.len()].copy_from_slice(data);
                 first += data.len() / bytes;
+            }
+        }
+        let mut written = 0;
+        let [first_joint,joints]=self.joint_range;
+        let mut reserved=0;
+        for m in &mut self.models {
+            m.rig[parity]=[0,0,0,self.density[parity]];
+            if m.sections.is_empty() && m.parts>0 {
+                let range=m.ranges[parity];
+                let count=range.detail.min((joints-reserved)/m.parts);
+                m.rig[parity]=[range.first,count,first_joint+parity as u32*joints+reserved,self.density[parity]];
+                reserved+=count*m.parts;
+            }
+            m.corners[parity] = [0;4];
+            if let (Some(mesh),Some(base)) = (m.regular,self.sample_start) {
+                let slot = ((base - (2-parity as u64)*CORNER_BYTES)/4) as u32;
+                let waves = mesh.count.div_ceil(32);
+                let range = m.ranges[parity];
+                let skip=if self.storage.enabled(){range.fine[0]}else{0};
+                let count = (range.refined-skip+range.regular[0]).min((CORNER_WORDS-written)/waves).min(65535);
+                m.corners[parity] = [range.first+skip,count,slot+written,waves];
+                written += count*waves;
             }
         }
         let poses = frame.pose_bytes();
@@ -796,11 +1024,17 @@ impl CrowdDraw {
         // to refer to the full figure's instance and lighting. Hidden
         // and unused components never enter either stream.
         self.offset[parity] = ((parity * self.stride + poses.len()) / 16) as u32;
-        let start = at + poses.len();
+        let start = poses.len();
+        let stream=dst;
+        if self.placements.len()<self.stride{self.placements.resize(self.stride,0);}
+        let dst=&mut self.placements[..];
         // Put profiles at the other end of this frame's pool. Each
         // occupies one slot. Plain placements keep the same layout.
-        let end = at + self.stride - frame.profiles.len() * 64;
-        let profile_base = ((parity * self.stride + end - at) / 16) as u32;
+        let tracks = self.stride - self.capacity * 16;
+        let transitions = bytemuck::cast_slice(&frame.transitions);
+        stream[at + tracks..at + tracks + transitions.len()].copy_from_slice(transitions);
+        let end = tracks - frame.profiles.len() * 64;
+        let profile_base = ((parity * self.stride + end) / 16) as u32;
         let (spare, slot) = match self.sample_start {
             Some(base) => (
                 self.live_parts - frame.posed_parts(),
@@ -808,10 +1042,12 @@ impl CrowdDraw {
             ),
             None => (0, 0),
         };
-        let mut jobs = RayJobs::new(2 * self.capacity * bytes, end, spare, slot);
+        let mut jobs = RayJobs::new(0, end, spare, slot);
+        jobs.first+=(parity*self.stride/16) as u32;
         let mut n = 0;
         for (model, groups) in self.models.iter_mut().zip(frame.components()) {
             model.jobs[parity] = jobs.next()..jobs.next();
+            model.casters[parity].clear();
             let lists = &mut model.slices[parity];
             for list in lists.iter_mut() {
                 list.clear();
@@ -830,82 +1066,149 @@ impl CrowdDraw {
                         continue;
                     }
                     ensure!(!parts[level].is_empty(), "missing component geometry");
-                    // Only pieces which might cross the sight line, or
-                    // which are changing over to their distant view,
-                    // need the expensive programmable mask. Those go
-                    // after the rest of their surface, so that a
-                    // surface is two draws at most: taken in the order
-                    // they came, a few such figures among many cut
-                    // every surface into a run for each, a draw and a
-                    // change of pipeline apiece. (`o` of LV_CROWD_SKIP
-                    // keeps the order they came in, to measure by.)
-                    let mut push = |first: u32, end: u32, fade| {
-                        lists[level].push(Slice {
-                            indices: parts[level].clone(),
+                    let mut push = |first: u32, end: u32, fade:bool, shadow:bool,layer:u8| {
+                        if first == end {return;}
+                        let slice = Slice {
+                            indices: if shadow && !model.points.is_empty() {
+                                let begin=model.points[section].shadow;
+                                begin..begin+parts[level].len() as u32
+                            }else{parts[level].clone()},
                             first,
                             count: end - first,
-                            fade,
-                        });
+                            fade,layer,
+                        };
+                        if shadow {model.casters[parity].push(slice);}
+                        else {lists[level].push(slice);}
                     };
-                    let turns: &[Option<bool>] = if kept_order() { &[None] } else { &[Some(false), Some(true)] };
-                    for &turn in turns {
+                    let original = kept_order() && !placements.iter().any(|p| p.bin == 2);
+                    // Subdivide the first two bins into short ranges. The
+                    // cast pass can still consume one contiguous slice.
+                    const LAYERS: usize = 7;
+                    let key = |bin:u8,depth:u8| match bin {
+                        0 | 1 => LAYERS*bin as usize+(depth as usize).min(LAYERS-1),
+                        _ => 2*LAYERS+bin as usize-2,
+                    };
+                    let mut cursor = [0; 2*LAYERS + 3];
+                    if original {
                         let mut first = n;
-                        let mut fade = turn.unwrap_or(false);
+                        let mut fade = placements[0].bin >= 3;
+                        for (j, selected) in placements.iter().enumerate() {
+                            if (selected.bin >= 3) != fade {
+                                push(first,n + j as u32,fade,false,0);
+                                first = n + j as u32;
+                                fade = !fade;
+                            }
+                        }
+                        let end = n + placements.len() as u32;
+                        push(first,end,fade,false,0);
+                        if level==1 {push(n,end,false,true,0);}
+                        cursor[0] = n;
+                        n=end;
+                    } else {
+                        // Stable counting sort directly into the host
+                        // placement stream. The shadow interval overlaps
+                        // both colour intervals (crowd/visibility.rs).
                         for selected in placements {
-                            // (Asked of every piece, whether or not
-                            // anything stands in the line of sight this
-                            // frame: a figure changing over to its
-                            // distant view is drawn on a share of the
-                            // samples as well.)
-                            let active = frame.component_fade(selected.source, selected.instance);
-                            match turn {
-                                Some(wanted) if active != wanted => continue,
-                                None if n != first && active != fade => {
-                                    push(first, n, fade);
-                                    first = n;
+                            cursor[key(selected.bin,selected.layer)] += 1;
+                        }
+                        for c in &mut cursor {
+                            let size = *c;
+                            *c=n;
+                            n+=size;
+                        }
+                        if level==1 {
+                            for start in [0,LAYERS] {
+                                for j in 0..LAYERS {
+                                    push(cursor[start+j],cursor[start+j+1],false,false,j as u8);
                                 }
-                                _ => {}
                             }
-                            fade = active;
-                            let offset = start + n as usize * 64;
-                            let mut data = self.roots[selected.source];
-                            data[0] += selected.instance;
-                            if let Some(i) = selected.profile {
-                                let mut profile = frame.profiles[i as usize];
-                                profile[0][0] = f32::from_bits(data[1]);
-                                let to = end + i as usize * 64;
-                                dst[to..to + 64].copy_from_slice(bytemuck::bytes_of(&profile));
-                                data[0] |= 1 << 31;
-                                data[1] = profile_base + i * 4;
-                            }
-                            if level == 1 && selected.probe && !model.points.is_empty() {
-                                data[0] |= jobs.schedule(
-                                    dst,
-                                    self.offset[parity] + 4 * n,
-                                    model.points[section],
-                                );
-                            }
-                            dst[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&data));
-                            dst[offset + 16..offset + 64]
-                                .copy_from_slice(bytemuck::bytes_of(&selected.transform));
-                            n += 1;
+                            push(cursor[LAYERS],cursor[2*LAYERS+2],false,true,0);
+                        } else {
+                            push(cursor[0],cursor[2*LAYERS],false,false,0);
                         }
-                        if n != first {
-                            push(first, n, fade);
+                        push(cursor[2*LAYERS+1],n,true,false,0);
+                    }
+                    for selected in placements {
+                        let bin = if original {0}else{key(selected.bin,selected.layer)};
+                        let n = cursor[bin];
+                        cursor[bin] += 1;
+                        let offset = start + n as usize * 64;
+                        let mut data = self.roots[selected.source];
+                        data[0] += selected.instance;
+                        if let Some(i) = selected.profile {
+                            let mut profile = frame.profiles[i as usize];
+                            profile[0][0] = f32::from_bits(data[1]);
+                            let to = end + i as usize * 64;
+                            dst[to..to + 64].copy_from_slice(bytemuck::bytes_of(&profile));
+                            data[0] |= 1 << 31;
+                            data[1] = profile_base + i * 4;
                         }
+                        if level == 1 && selected.bin != 2 && selected.probe && !model.points.is_empty()
+                            && (!self.storage.enabled()||selected.bin>=3) {
+                            RayJobs::pack(&mut data,jobs.schedule(
+                                dst,
+                                self.offset[parity] + 4 * n,
+                                model.points[section],
+                            ));
+                        }
+                        dst[offset..offset + 16].copy_from_slice(bytemuck::bytes_of(&data));
+                        dst[offset + 16..offset + 64]
+                            .copy_from_slice(bytemuck::bytes_of(&selected.transform));
                     }
                 }
             }
+            lists[1].sort_by_key(|s|s.layer);
             model.jobs[parity].end = jobs.next();
         }
-        debug_assert!(start + n as usize * 64 <= jobs.begin);
+        self.storage.plan(parity,&mut self.models);
+        if let Some(p)=&self.profile{p.geometry(&self.models,parity);}
+        let live=start+n as usize*64;
+        debug_assert!(live <= jobs.begin);
+        let jobs_end=jobs.begin+jobs.count as usize*16;
+        debug_assert!(jobs_end<=end);
+        for span in [start..live,jobs.begin..jobs_end,end..tracks]{
+            if !span.is_empty(){stream[at+span.start..at+span.end].copy_from_slice(&dst[span]);}
+        }
+        if self.resident.is_some(){
+            let copies=&mut self.transfers[parity];
+            copies.clear();
+            for range in [parity*self.capacity*bytes..first*bytes,at..at+live,
+                at+jobs.begin..at+jobs_end,at+end..at+tracks+transitions.len()] {
+                if range.is_empty(){continue;}
+                copies.push(vk::BufferCopy::default()
+                    .src_offset(range.start as u64).dst_offset(range.start as u64).size(range.len() as u64));
+            }
+        }
         // At small counts the full-screen reduction costs more than
         // it saves. Only painted units have a sky visibility record.
-        self.reduce_depth[parity] = painted >= 64;
+        self.staged[parity].store(0,std::sync::atomic::Ordering::Relaxed);
+        self.reduce_depth[parity] = painted>=64;
+        // Count visible fine placements. Unlike total population this
+        // excludes distant formations and the shadow-only interval.
+        let close = self.models.iter().flat_map(|m|&m.slices[parity][1])
+            .map(|s|s.count).sum::<u32>();
+        self.cache_depth[parity]=close>=2800;
         self.visible[parity] = true;
         self.sight[parity] = frame.sight;
         self.span[parity] = frame.span;
+        self.height[parity] = frame.height;
         Ok(())
+    }
+
+    pub(super) fn can_stage(&self,parity:usize)->bool{
+        self.pipelines.cull.is_some() && self.models.iter().any(|m|!m.stream[parity].is_empty()) && !Self::skip('m')
+    }
+    pub(super) fn begin_selection(&self,d:&ash::Device,cb:vk::CommandBuffer,layout:vk::PipelineLayout,
+        set:vk::DescriptorSet,parity:usize,pass:[f32;4]){
+        unsafe{
+            d.cmd_push_constants(cb,layout,STAGES,0,bytemuck::bytes_of(&pass));
+            d.cmd_push_constants(cb,layout,STAGES,44,bytemuck::bytes_of(&self.sight[parity]));
+        }
+        self.staged[parity].store(2,std::sync::atomic::Ordering::Relaxed);
+        assert!(self.cull(d,cb,layout,set,parity,pass));
+    }
+    pub(super) fn cache_depth(&self,parity:usize)->bool{
+        self.cache_depth[parity] && self.pipelines.cached.is_some()
     }
 
     pub(super) fn visible(&self, parity: usize) -> bool {
@@ -923,7 +1226,7 @@ impl CrowdDraw {
     /// both drawn. o is not a part left out: it keeps the order pieces
     /// were drawn in before masked ones were put after the rest.)
     ///
-    /// Among the city market stalls at 2560x1440, 151 meshes
+    /// Among a town’s market stalls at 2560x1440, 151 meshes
     /// and 650 distant views (2026-12-16): 1.35 ms in all, of which the
     /// meshes 0.96 (0.8 of that the seven figures nearest the eye, by
     /// the pixels they cover: their fine geometry, their lamps and the
@@ -966,7 +1269,7 @@ impl CrowdDraw {
         let mut active = false;
         for m in &self.models {
             let range = m.ranges[parity];
-            if range.refined == 0 && m.slices[parity][1].is_empty() {
+            if range.refined == 0 && m.slices[parity][1].is_empty() && m.casters[parity].is_empty() {
                 continue;
             }
             unsafe {
@@ -988,6 +1291,7 @@ impl CrowdDraw {
                     self.offset[parity]
                 });
                 d.cmd_push_constants(cb, layout, STAGES, 16, bytemuck::bytes_of(&shape));
+                d.cmd_push_constants(cb, layout, STAGES, 80, bytemuck::bytes_of(&m.rig[parity]));
                 d.cmd_bind_descriptor_sets(
                     cb,
                     vk::PipelineBindPoint::GRAPHICS,
@@ -998,17 +1302,14 @@ impl CrowdDraw {
                 );
                 d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
                 d.cmd_bind_index_buffer(cb, m.buffer.raw, m.index_offset, vk::IndexType::UINT32);
-                if range.refined > 0 {
-                    d.cmd_draw_indexed(
-                        cb,
-                        m.count - m.fine_start,
-                        range.refined,
-                        m.fine_start,
-                        0,
-                        range.first,
-                    );
+                let [masked,pairs]=range.fine;
+                for (offset,count) in [0,masked,pairs].into_iter().zip(range.casts) {
+                    if count!=0 {
+                        d.cmd_draw_indexed(cb,m.count-m.fine_start,count,
+                            m.regular.map_or(m.fine_start,|mesh|mesh.shadow),0,range.first+offset);
+                    }
                 }
-                for draw in &m.slices[parity][1] {
+                for draw in &m.casters[parity] {
                     draw.draw(d, cb);
                 }
             }
@@ -1026,15 +1327,17 @@ impl CrowdDraw {
         parity: usize,
         pass: [f32; 4],
         multisampled: bool,
+        frame_set:vk::DescriptorSet,
     ) {
         let layout = bodies.layout;
         let lit = bodies.point_lights[parity] && !Self::skip('p');
+        let resolve=if self.cache_depth(parity){self.pipelines.cached}else{self.pipelines.resolve};
         let ground = if !multisampled
             && bodies.sun_up[parity]
             && self
                 .models
                 .iter()
-                .any(|m| m.ranges[parity].refined > 0 || !m.slices[parity][1].is_empty())
+                .any(|m| m.ranges[parity].refined > 0 || !m.slices[parity][1].is_empty() || !m.casters[parity].is_empty())
         {
             self.pipelines.contact.as_ref().map(|p| p.2)
         } else {
@@ -1042,6 +1345,13 @@ impl CrowdDraw {
         }
         .unwrap_or(self.pipelines.ground);
         unsafe {
+            if !multisampled && bodies.sun_up[parity] && !Self::skip('g')
+               && !Self::skip('r') && self.storage.enabled(){
+                if let (Some(layer),Some(resolve))=(&self.layer,resolve){
+                    layer.overlay(d,cb,resolve,pass,-self.span[parity]);
+                    d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,layout,0,&[frame_set],&[]);
+                }
+            }
             d.cmd_push_constants(cb, layout, STAGES, 0, bytemuck::bytes_of(&pass));
             d.cmd_push_constants(
                 cb,
@@ -1085,6 +1395,10 @@ impl CrowdDraw {
                         continue;
                     }
                     if !bound {
+                        if let Some(layer) = &self.layer {
+                            d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS,
+                                layer.underlay, 2, &[layer.set], &[]);
+                        }
                         d.cmd_bind_pipeline(cb, vk::PipelineBindPoint::GRAPHICS, ground);
                         bound = true;
                     }
@@ -1092,6 +1406,7 @@ impl CrowdDraw {
                     d.cmd_draw(cb, 4, detail + distant, 0, first);
                 }
             }
+            if !multisampled{self.mark(cb,parity,8);}
             if multisampled || self.layer.is_none() {
                 // The meshes: what keeps its coverage before what has a
                 // programmable mask, and the near pieces before the
@@ -1104,65 +1419,90 @@ impl CrowdDraw {
                         .as_ref()
                         .map_or(ordinary, |(_, pass, _)| pass);
                     let lit = lit && !Self::skip('P');
-                    for (masked, pass, level) in [
-                        (false, receive, 1),
-                        (false, ordinary, 0),
-                        (true, receive, 1),
-                        (true, ordinary, 0),
+                    let staged=self.staged[parity].load(std::sync::atomic::Ordering::Relaxed)>=2;
+                    if !staged {self.mark(cb,parity,2);}
+                    let use_window = self.pipelines.window.is_some()
+                        && bodies.trace_height[parity] <= self.height[parity];
+                    let culling=multisampled&&self.cull(d,cb,layout,frame_set,parity,pass);
+                    for (masked, pass, level, window) in [
+                        (false, receive, 1, false),
+                        (false, ordinary, 0, false),
+                        (false, ordinary, 0, true),
+                        (true, receive, 1, false),
+                        (true, ordinary, 0, false),
                     ] {
+                        if window && !use_window { continue; }
                         let mut bound = false;
                         for m in &self.models {
                             let Range {
-                                first,
-                                refined,
-                                detail,
-                                assembled,
-                                fade,
-                                ..
+                                first, refined, detail, assembled, fine: [fine_mask, pair_start],
+                                regular: [grid_start, mask_start], ..
                             } = m.ranges[parity];
                             let regular = detail - assembled;
-                            if regular == 0 && m.sections.is_empty() {
+                            let held = masked && level == 0 && m.retained!=0 && m.ranges[parity].distant!=0;
+                            if !held && regular == 0 && m.sections.is_empty() {
                                 continue;
                             }
-                            // (whole figures: the fine geometry of the
-                            // nearest with the near pieces, the rest
-                            // with the ordinary ones)
                             let whole = if level == 1 {
-                                (refined != 0).then(|| Slice {
+                                let (begin, end) = if masked { (fine_mask, refined) } else { (0, fine_mask) };
+                                (end > begin).then(|| Slice {
                                     indices: m.fine_start..m.count,
-                                    first,
-                                    count: refined,
-                                    fade,
+                                    first: first + begin,
+                                    count: end - begin,
+                                    fade: masked, layer: 0,
                                 })
                             } else {
-                                (regular > refined).then(|| Slice {
-                                    indices: 0..if m.fine_start == 0 {
-                                        m.count
-                                    } else {
-                                        m.fine_start
-                                    },
-                                    first: first + refined,
-                                    count: regular - refined,
-                                    fade,
+                                let (begin, end) = if masked {
+                                    (mask_start, regular - refined)
+                                } else if window {
+                                    (grid_start, mask_start)
+                                } else {
+                                    (0, if use_window { grid_start } else { mask_start })
+                                };
+                                (end > begin).then(|| Slice {
+                                    indices: 0..if m.fine_start == 0 { m.count } else { m.fine_start },
+                                    first: first + refined + begin,
+                                    count: end - begin,
+                                    fade: masked, layer: 0,
                                 })
                             };
+                            let paired = (level == 0 && masked && pair_start < refined).then(|| Slice {
+                                indices: 0..m.fine_start,
+                                first: first + pair_start,
+                                count: refined - pair_start,
+                                fade: true, layer: 0,
+                            });
                             let mut slices = whole
                                 .iter()
-                                .chain(&m.slices[parity][level])
-                                .filter(|slice| slice.fade == masked)
+                                .chain(paired.iter())
+                                .chain(m.slices[parity][level].iter().filter(|s| !window && s.fade == masked))
                                 .peekable();
-                            if slices.peek().is_none() {
+                            let stage=2*masked as u8+u8::from(level==0);
+                            let use_gather=culling&&m.stream[parity].iter().any(|v|v.stage==stage);
+                            if use_gather && window{continue;}
+                            if !use_gather && !held && slices.peek().is_none() {
                                 continue;
+                            }
+                            if use_gather{
+                                place(m);
+                                d.cmd_push_constants(cb,layout,STAGES,64,bytemuck::bytes_of(&m.corners[parity]));
+                                d.cmd_push_constants(cb,layout,STAGES,80,bytemuck::bytes_of(&m.rig[parity]));
+                                self.emit(d,cb,layout,parity,m,lit,stage);
+                                bound=false;
+                                if !held{continue;}
                             }
                             if !bound {
                                 d.cmd_bind_pipeline(
                                     cb,
                                     vk::PipelineBindPoint::GRAPHICS,
-                                    pass.get(lit, masked),
+                                    if window { self.pipelines.window.as_ref().unwrap().get(lit) }
+                                    else { pass.get(lit, masked) },
                                 );
                                 bound = true;
                             }
                             place(m);
+                            d.cmd_push_constants(cb, layout, STAGES, 64, bytemuck::bytes_of(&m.corners[parity]));
+                            d.cmd_push_constants(cb, layout, STAGES, 80, bytemuck::bytes_of(&m.rig[parity]));
                             d.cmd_bind_vertex_buffers(cb, 0, &[m.buffer.raw], &[m.vertex_offset]);
                             d.cmd_bind_index_buffer(
                                 cb,
@@ -1170,9 +1510,19 @@ impl CrowdDraw {
                                 m.index_offset,
                                 vk::IndexType::UINT32,
                             );
-                            for slice in slices {
+                            if !use_gather {for slice in slices {
                                 slice.draw(d, cb);
+                            }}
+                            if held {
+                                // Same palette, frame slot, joint bank and MSAA fade.
+                                // Fetch the two sun samples of this instance's image.
+                                let atlas=[0u32,0,u32::MAX,0];
+                                d.cmd_push_constants(cb,layout,STAGES,64,bytemuck::bytes_of(&atlas));
+                                d.cmd_draw_indexed(cb,m.retained,m.ranges[parity].distant,0,0,first+detail);
                             }
+                        }
+                        if masked || level == 1 || !use_window || window {
+                            self.mark(cb,parity,3 + 2*usize::from(masked) + (1-level));
                         }
                     }
                 }
@@ -1198,14 +1548,17 @@ impl CrowdDraw {
                 }
             }
         }
+        if multisampled{self.mark(cb,parity,7);}
         if !multisampled && !Self::skip('r') {
-            if let (Some(layer), Some(resolve)) = (&self.layer, self.pipelines.resolve) {
+            if let (Some(layer), Some(resolve)) = (&self.layer, resolve) {
                 layer.overlay(d, cb, resolve, pass, self.span[parity]);
             }
         }
+        if !multisampled{self.mark(cb,parity,9);}
     }
 
     pub(super) fn destroy(self, gpu: &mut Gpu) {
+        if let Some(p)=self.profile{p.destroy();}
         self.pipelines.destroy(&gpu.device);
         if let Some(layer) = self.layer {
             layer.destroy(gpu);
@@ -1213,10 +1566,12 @@ impl CrowdDraw {
         unsafe {
             gpu.device.destroy_descriptor_pool(self.pool, None);
         }
+        if let Some(g)=self.grain{g.destroy(gpu);}
         if let Some(map) = self.contact {
             map.destroy(gpu);
         }
         gpu.destroy_buffer(self.instances);
+        if let Some(b)=self.resident{gpu.destroy_buffer(b);}
         gpu.destroy_buffer(self.sun);
         for resident in self.models {
             gpu.destroy_buffer(resident.buffer);
@@ -1302,10 +1657,24 @@ impl BodyRenderer {
         parity: usize,
         area: Option<vk::Extent2D>,
     ) {
-        let Some(draw) = self.crowd.as_ref().filter(|draw| draw.visible(parity) && !CrowdDraw::skip('l')) else {
+        let Some(draw) = self.crowd.as_ref().filter(|draw| draw.visible(parity)) else {
             return;
         };
-        let depth = draw.pipelines.depth.filter(|_| draw.reduce_depth[parity]);
+        if area.is_none() && !draw.transfers[parity].is_empty() {
+            if let Some(target)=&draw.resident {
+                use vk::{PipelineStageFlags2 as S,AccessFlags2 as A};
+                unsafe{
+                    d.cmd_copy_buffer(cb,draw.instances.raw,target.raw,&draw.transfers[parity]);
+                    let fence=vk::MemoryBarrier2::default().src_stage_mask(S::COPY)
+                        .src_access_mask(A::TRANSFER_WRITE)
+                        .dst_stage_mask(S::COMPUTE_SHADER|S::ALL_GRAPHICS)
+                        .dst_access_mask(A::SHADER_STORAGE_READ);
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&[fence]));
+                }
+            }
+        }
+        if CrowdDraw::skip('l'){return;}
+        let depth = draw.pipelines.depth.filter(|_| draw.reduce_depth[parity]&&draw.mode[parity].load(std::sync::atomic::Ordering::Relaxed)==0);
         if depth.is_some() != area.is_some() {
             return;
         }
@@ -1384,9 +1753,113 @@ impl BodyRenderer {
                     }
                 }
             }
-            // Each dispatch writes separate words. Neither it nor the
-            // vertex fallback needs any other actor lighting as input.
+            if let Some(pass) = draw.pipelines.joints {
+                let grid = draw.density[parity];
+                if grid != 0 {
+                    use vk::{PipelineStageFlags2 as S,AccessFlags2 as A};
+                    d.cmd_fill_buffer(cb,draw.sun.raw,u64::from(grid)*4,u64::from(DENSITY_WORDS)*4,0);
+                    let ready=vk::MemoryBarrier2::default()
+                        .src_stage_mask(S::ALL_TRANSFER).src_access_mask(A::TRANSFER_WRITE)
+                        .dst_stage_mask(S::COMPUTE_SHADER | S::FRAGMENT_SHADER)
+                        .dst_access_mask(A::SHADER_STORAGE_READ | A::SHADER_STORAGE_WRITE);
+                    d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().memory_barriers(&[ready]));
+                }
+                let mut bound=false;
+                for m in &draw.models {
+                    let mut info=m.rig[parity];
+                    if !m.blockers {info[3]=0;}
+                    let n = if info[3]!=0 {m.ranges[parity].detail} else {info[1]};
+                    if n==0 || m.parts==0 { continue; }
+                    if !bound {
+                        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pass);
+                        bound=true;
+                    }
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE,
+                        self.layout,0,&[frame_set,m.set],&[]);
+                    let params=m.params((parity*draw.stride/16) as u32);
+                    d.cmd_push_constants(cb,self.layout,STAGES,16,bytemuck::bytes_of(&params));
+                    d.cmd_push_constants(cb,self.layout,STAGES,80,bytemuck::bytes_of(&info));
+                    // The bounded joint cache is independent of lighting.
+                    // Even actors beyond it contribute to the same volume.
+                    let mut begin=0;
+                    while begin<n {
+                        let count=(n-begin).min(65535*64/m.parts);
+                        d.cmd_push_constants(cb,self.layout,STAGES,96,bytemuck::bytes_of(&[begin,count]));
+                        d.cmd_dispatch(cb,(count*m.parts).div_ceil(64),1,1);
+                        begin+=count;
+                    }
+                }
+            }
+            if draw.mode[parity].load(std::sync::atomic::Ordering::Relaxed)<3 {
+                self.fine_light(d,cb,frame_set,parity);
+            }
+            if any {
+                let barrier = vk::BufferMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_GRAPHICS|vk::PipelineStageFlags2::COMPUTE_SHADER)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .buffer(draw.sun.raw)
+                    .offset((parity * draw.capacity * 4) as u64)
+                    .size((draw.capacity * 4) as u64);
+                // Fence only this frame slot. The other parity may still
+                // be reading its own sun, sky and lamp samples.
+                let words = (draw.capacity * 4) as u64;
+                let mut barriers = [barrier; 7];
+                let mut count = 1;
+                if draw.sun.size > 2 * words {
+                    barriers[1].offset += 2 * words;
+                    count = 2;
+                }
+                if draw.sun.size > 4 * words {
+                    let slot = words * PROBE_WORDS;
+                    barriers[2].offset = 4 * words + parity as u64 * slot;
+                    barriers[2].size = slot;
+                    barriers[2].dst_stage_mask |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
+                    count = 3;
+                }
+                if let Some(base) = draw.sample_start {
+                    barriers[3].offset = base + parity as u64 * RAY_BYTES;
+                    barriers[3].size = RAY_BYTES;
+                    barriers[4].offset = base - (2-parity as u64)*CORNER_BYTES;
+                    let joints=u64::from(draw.joint_range[1])*32;
+                    barriers[4].size = CORNER_BYTES;
+                    count = 5;
+                    if draw.density[parity]!=0 {
+                        barriers[count].offset=u64::from(draw.density[parity])*4;
+                        barriers[count].size=u64::from(DENSITY_WORDS)*4;
+                        count+=1;
+                    }
+                    if joints>0 {
+                        barriers[count].offset = 32*u64::from(draw.joint_range[0])+parity as u64*joints;
+                        barriers[count].size = joints;
+                        count += 1;
+                    }
+                }
+                d.cmd_pipeline_barrier2(
+                    cb,
+                    &vk::DependencyInfo::default().buffer_memory_barriers(&barriers[..count]),
+                );
+            }
+        }
+    }
+
+    pub fn fine_light(&self, d:&ash::Device,cb:vk::CommandBuffer,frame_set:vk::DescriptorSet,parity:usize) {
+        let Some(draw)=self.crowd.as_ref().filter(|d|d.visible(parity))else{return;};
+        unsafe{
+            // The per-position pass reads each root's visibility and
+            // proof of unobstructed sunlight from the lighting pass.
             if let Some(sample) = draw.pipelines.sample {
+                if draw.models.iter().any(|m| !m.jobs[parity].is_empty() || m.corners[parity][1]>0) {
+                    let barrier = [vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)];
+                    d.cmd_pipeline_barrier2(cb, &vk::DependencyInfo::default().memory_barriers(&barrier));
+                }
                 for m in &draw.models {
                     let jobs = &m.jobs[parity];
                     if jobs.is_empty() {
@@ -1411,46 +1884,30 @@ impl BodyRenderer {
                     d.cmd_dispatch(cb, jobs.len() as u32, 1, 1);
                 }
             }
-            if any {
-                let barrier = vk::BufferMemoryBarrier2::default()
-                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
-                    .src_access_mask(vk::AccessFlags2::SHADER_STORAGE_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::VERTEX_SHADER)
-                    .dst_access_mask(vk::AccessFlags2::SHADER_STORAGE_READ)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .buffer(draw.sun.raw)
-                    .offset((parity * draw.capacity * 4) as u64)
-                    .size((draw.capacity * 4) as u64);
-                // Fence only this frame slot. The other parity may still
-                // be reading its own sun, sky and lamp samples.
-                let words = (draw.capacity * 4) as u64;
-                let mut barriers = [barrier; 4];
-                let mut count = 1;
-                if draw.sun.size > 2 * words {
-                    barriers[1].offset += 2 * words;
-                    count = 2;
+            if let Some(pass) = draw.pipelines.corners {
+                let mut bound=false;
+                for m in &draw.models {
+                    let info = m.corners[parity];
+                    if info[1] == 0 {continue;}
+                    if !bound {
+                        d.cmd_bind_pipeline(cb,vk::PipelineBindPoint::COMPUTE,pass);
+                        bound=true;
+                    }
+                    d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::COMPUTE,
+                        self.layout, 0, &[frame_set,m.set], &[]);
+                    let mut shape = m.params((parity*draw.stride/16) as u32);
+                    shape[6] = m.regular.unwrap().first;
+                    d.cmd_push_constants(cb,self.layout,STAGES,16,bytemuck::bytes_of(&shape));
+                    d.cmd_push_constants(cb,self.layout,STAGES,64,bytemuck::bytes_of(&info));
+                    d.cmd_push_constants(cb,self.layout,STAGES,80,bytemuck::bytes_of(&m.rig[parity]));
+                    d.cmd_dispatch(cb,info[3],info[1],1);
                 }
-                if draw.sun.size > 4 * words {
-                    let slot = words * PROBE_WORDS;
-                    barriers[2].offset = 4 * words + parity as u64 * slot;
-                    barriers[2].size = slot;
-                    barriers[2].dst_stage_mask |= vk::PipelineStageFlags2::FRAGMENT_SHADER;
-                    count = 3;
-                }
-                if let Some(base) = draw.sample_start {
-                    barriers[3].offset = base + parity as u64 * RAY_BYTES;
-                    barriers[3].size = RAY_BYTES;
-                    count = 4;
-                }
-                d.cmd_pipeline_barrier2(
-                    cb,
-                    &vk::DependencyInfo::default().buffer_memory_barriers(&barriers[..count]),
-                );
             }
         }
     }
-
+    pub fn set_mode(&self,parity:usize,mode:u8) {
+        if let Some(d)=&self.crowd{d.mode[parity].store(mode,std::sync::atomic::Ordering::Relaxed);}
+    }
     pub(crate) fn has_crowd(&self, parity: usize) -> bool {
         self.crowd.as_ref().is_some_and(|draw| draw.visible(parity))
     }

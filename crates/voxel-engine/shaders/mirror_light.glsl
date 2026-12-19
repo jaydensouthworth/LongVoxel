@@ -19,7 +19,6 @@ vec3 mirrorDaylight(uvec2 mg, vec3 at, bool finished) {
     } else {
         diff = max(ndl, 0.0);
     }
-    vec3 bounce = pc.ambDown.rgb * (1.0 - skyVis) * (finished ? 0.19 : 0.55);
-    vec3 light = pc.sunColor.rgb * (diff * sunVis) + skyAmbient(n) * skyVis + bounce;
+    vec3 light = pc.sunColor.rgb * (diff * sunVis) + surfaceAmbient(n,skyVis,finished);
     return light;
 }

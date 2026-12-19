@@ -117,6 +117,7 @@ pub struct BodyRenderer {
     crowd: Option<formations::CrowdDraw>,
     layout: vk::PipelineLayout,
     pipeline: LightingPipelines,
+    frame_layout: vk::DescriptorSetLayout,
     set_layout: vk::DescriptorSetLayout,
     pool: vk::DescriptorPool,
     set: vk::DescriptorSet,
@@ -127,6 +128,7 @@ pub struct BodyRenderer {
     bounds_count: [u32; 2],
     bounds_root: [Option<([f32; 3], [f32; 3])>; 2],
     reflected_shade: LightingPipelines,
+    trace_height: [u32; 2],
     point_lights: [bool; 2],
     sun_up: [bool; 2],
     /// The world's prefabs, for bodies that are one (body_common.glsl).
@@ -166,11 +168,7 @@ fn where_key(cam: &[f64; 3], b: &BodyInstance) -> u64 {
     h
 }
 
-const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::from_raw(
-    vk::ShaderStageFlags::VERTEX.as_raw()
-        | vk::ShaderStageFlags::FRAGMENT.as_raw()
-        | vk::ShaderStageFlags::COMPUTE.as_raw(),
-);
+const STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL;
 
 /// Lighting variants selected by boolean specialization constant 2.
 /// Keep the local-light BVH walk out of sunlight-only scenes and the
@@ -210,7 +208,7 @@ impl LightingPipelines {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd { refined: bool, fade: bool }, CrowdCast, Distant, Footprint, LiveGround, Resolve }
+enum Program { Voxels, MeshReceiver, Mesh, MeshEarly, MeshSun, Ground, Crowd { refined: bool, fade: bool }, CrowdCast, CrowdCompact, CrowdGather{refined:bool,fade:bool}, CrowdKeys, CrowdCluster, CrowdMask, CrowdWindow, Distant, Footprint(bool), LiveGround(bool), Resolve, ResolveCached }
 
 impl BodyRenderer {
     fn compute(gpu: &Compiler, layout: vk::PipelineLayout, code: &[u8], spec: Option<&vk::SpecializationInfo>) -> Result<vk::Pipeline> {
@@ -247,28 +245,38 @@ impl BodyRenderer {
         // A ray-query module costs fragment time even when specialization
         // removes its lamp loop. Sunlight uses the ordinary depth map.
         let queries = gpu.triangle_queries && spec.is_some_and(|(_, lamps)| lamps);
+        let clusters = matches!(program,Program::CrowdCluster|Program::CrowdMask);
         let (vertex, fragment) = match program {
             Program::Mesh if queries => (shaders::MESH_VERT, shaders::MESH_QUERY_FRAG),
             Program::MeshEarly if queries => (shaders::MESH_VERT, shaders::MESH_QUERY_EARLY_FRAG),
             Program::MeshEarly => (shaders::MESH_VERT, shaders::MESH_EARLY_FRAG),
             Program::MeshReceiver if queries => (voxel_vert, shaders::BODY_QUERY_FRAG),
             Program::Mesh | Program::MeshSun => (shaders::MESH_VERT, shaders::MESH_FRAG),
+            Program::CrowdMask=>(shaders::CROWD_MASK,shaders::CROWD_MASK_FRAG),
+            Program::CrowdGather{refined:true,..}=>(shaders::CROWD_COMPACT,shaders::CROWD_RECEIVE),
+            Program::CrowdGather{refined:false,fade}=>(shaders::CROWD_GATHER,if fade{shaders::CROWD_FRAG}else{shaders::CROWD_OPAQUE}),
+            Program::CrowdCluster => (shaders::CROWD_CLUSTER,shaders::CROWD_CLUSTER_FRAG),
+            Program::CrowdKeys => (shaders::CROWD_KEYS,shaders::CROWD_KEY_FRAG),
+            Program::CrowdCompact => (shaders::CROWD_COMPACT,shaders::CROWD_OPAQUE_RECEIVE),
+            Program::CrowdWindow => (shaders::CROWD_WINDOW, shaders::CROWD_OPAQUE),
             Program::CrowdCast => (shaders::CROWD_CAST, shaders::CROWD_FRAG),
             Program::Crowd { refined: true, fade } => (shaders::CROWD_REFINED,
                 if fade { shaders::CROWD_RECEIVE } else { shaders::CROWD_OPAQUE_RECEIVE }),
             Program::Crowd { refined: false, fade } => (shaders::CROWD_VERT,
                 if fade { shaders::CROWD_FRAG } else { shaders::CROWD_OPAQUE }),
+            Program::ResolveCached => (shaders::CROWD_RESOLVE_VERT, shaders::CROWD_RESOLVE_CACHED),
             Program::Resolve => (shaders::CROWD_RESOLVE_VERT, shaders::CROWD_RESOLVE_FRAG),
-            Program::LiveGround => (shaders::CROWD_GROUND_VERT, shaders::CROWD_LIVE_GROUND),
+            Program::LiveGround(under) => (shaders::CROWD_GROUND_VERT, if under { shaders::CROWD_LIVE_UNDER } else { shaders::CROWD_LIVE_GROUND }),
             Program::Distant if samples == coverage::SAMPLES => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_COVERAGE),
             Program::Distant => (shaders::CROWD_FAR_VERT, shaders::CROWD_FAR_FRAG),
-            Program::Footprint => (shaders::CROWD_GROUND_VERT, shaders::CROWD_GROUND_FRAG),
+            Program::Footprint(under) => (shaders::CROWD_GROUND_VERT, if under { shaders::CROWD_UNDER } else { shaders::CROWD_GROUND_FRAG }),
             Program::Ground => (shaders::MESH_GROUND_VERT, shaders::MESH_GROUND_FRAG),
             Program::MeshReceiver => (voxel_vert, shaders::BODY_MESH_FRAG),
             Program::Voxels => (voxel_vert, shaders::BODY_FRAG),
         };
         gpu.surface_pipeline(vertex, fragment, |stages| unsafe {
             let mut stages = [stages[0], stages[1]];
+            if clusters { stages[0]=stages[0].stage(vk::ShaderStageFlags::MESH_EXT); }
             if let Some((spec, _)) = spec { stages[1] = stages[1].specialization_info(spec); }
             let bindings = [vk::VertexInputBindingDescription::default()
                 .stride(size_of::<crate::mesh::Vertex>() as u32).input_rate(vk::VertexInputRate::VERTEX)];
@@ -282,17 +290,24 @@ impl BodyRenderer {
             let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
             if triangles {
                 vertex_input = vertex_input.vertex_binding_descriptions(&bindings).vertex_attribute_descriptions(&attributes);
-            } else if matches!(program,Program::Crowd { .. } | Program::CrowdCast) {
+            } else if matches!(program,Program::Crowd { .. } | Program::CrowdWindow | Program::CrowdKeys | Program::CrowdCast) {
                 vertex_input = vertex_input.vertex_binding_descriptions(&crowd_binding).vertex_attribute_descriptions(&crowd_attributes);
             }
-            let topology = if matches!(program, Program::Distant | Program::Footprint | Program::LiveGround) {
+            let topology = if matches!(program, Program::Distant | Program::Footprint(_) | Program::LiveGround(_)) {
                 vk::PrimitiveTopology::TRIANGLE_STRIP
             } else { vk::PrimitiveTopology::TRIANGLE_LIST };
             let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
             let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
             let raster = vk::PipelineRasterizationStateCreateInfo::default()
                 .polygon_mode(vk::PolygonMode::FILL)
-                .cull_mode(if matches!(program, Program::Crowd { .. }) { vk::CullModeFlags::BACK } else { vk::CullModeFlags::NONE })
+                .cull_mode(if matches!(program, Program::Crowd { .. } | Program::CrowdWindow | Program::CrowdKeys | Program::CrowdCluster | Program::CrowdCompact | Program::CrowdGather{..} | Program::CrowdMask) {
+                    vk::CullModeFlags::BACK
+                } else if matches!(program, Program::CrowdCast) {
+                    // The sun projection reverses winding relative to the camera.
+                    vk::CullModeFlags::FRONT
+                } else {
+                    vk::CullModeFlags::NONE
+                })
                 .front_face(vk::FrontFace::COUNTER_CLOCKWISE)
                 .line_width(1.0);
             let multisample =
@@ -308,7 +323,7 @@ impl BodyRenderer {
             }
             let blend_att = [vk::PipelineColorBlendAttachmentState::default()
                 .color_write_mask(mask)
-                .blend_enable(program == Program::Resolve)
+                .blend_enable(matches!(program,Program::Resolve|Program::ResolveCached))
                 .src_color_blend_factor(vk::BlendFactor::ONE)
                 .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)];
             let colors = usize::from(!depth_only);
@@ -335,6 +350,10 @@ impl BodyRenderer {
                 .dynamic_state(&dynamic_state)
                 .layout(layout)
                 .push_next(&mut rendering);
+            if clusters {
+                info.p_vertex_input_state=std::ptr::null();
+                info.p_input_assembly_state=std::ptr::null();
+            }
             if coarse {
                 info = info.push_next(&mut rate);
             }
@@ -416,12 +435,12 @@ impl BodyRenderer {
         gpu.one_shot(|d, cb| unsafe { d.cmd_fill_buffer(cb, raw_light, 0, vk::WHOLE_SIZE, 0) })?;
         unsafe {
             let d = &gpu.device;
-            let bindings = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|b| {
+            let bindings = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map(|b| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
-                    .descriptor_type(if b == 7 { vk::DescriptorType::COMBINED_IMAGE_SAMPLER } else { vk::DescriptorType::STORAGE_BUFFER })
+                    .descriptor_type(if b == 7 || b == 11 { vk::DescriptorType::COMBINED_IMAGE_SAMPLER } else { vk::DescriptorType::STORAGE_BUFFER })
                     .descriptor_count(1)
-                    .stage_flags(if b == 7 { vk::ShaderStageFlags::FRAGMENT } else { STAGES })
+                    .stage_flags(if b == 7 || b == 11 { vk::ShaderStageFlags::FRAGMENT } else { STAGES })
             });
             let set_layout = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
@@ -433,7 +452,7 @@ impl BodyRenderer {
                     descriptor_count: 10,
                 }, vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                    descriptor_count: 1,
+                    descriptor_count: 2,
                 }]),
                 None,
             )?;
@@ -455,7 +474,7 @@ impl BodyRenderer {
                 .collect();
             d.update_descriptor_sets(&writes, &[]);
 
-            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(64)];
+            let push = [vk::PushConstantRange::default().stage_flags(STAGES).size(128)];
             let layouts = [frame_layout, set_layout];
             let layout = d.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default().set_layouts(&layouts).push_constant_ranges(&push),
@@ -473,10 +492,12 @@ impl BodyRenderer {
                 bounds_count: [0; 2],
                 bounds_root: [None; 2],
                 reflected_shade,
+                trace_height: [u32::MAX; 2],
                 point_lights: [true; 2],
                 sun_up: [true; 2],
                 layout,
                 pipeline,
+                frame_layout,
                 set_layout,
                 pool,
                 set,
@@ -646,6 +667,7 @@ impl BodyRenderer {
     ) -> u32 {
         let parity = renderer.next_parity();
         let count = self.upload_with_sun(parity, cam, bodies, Some(renderer.environment().sun_dir));
+        self.trace_height[parity] = renderer.height;
         self.point_lights[parity] = renderer.has_point_lights();
         count
     }
@@ -660,6 +682,7 @@ impl BodyRenderer {
         bodies: &[BodyInstance],
         sun: Option<glam::Vec3>,
     ) -> u32 {
+        self.trace_height[parity] = u32::MAX;
         self.point_lights[parity] = true; // Unspecified lights use the general pipeline.
         self.sun_up[parity] = sun.is_none_or(|direction| direction.y > 0.02);
         // Nearest first (and, of more than there is room for, the
@@ -856,6 +879,28 @@ impl BodyRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn launch_view(&self,d:&ash::Device,cb:vk::CommandBuffer,set:vk::DescriptorSet,parity:usize,area:vk::Rect2D) {
+        let Some(draw)=self.crowd.as_ref().filter(|c|c.visible(parity)) else{return;};
+        let n=std::env::var("LV_WAVE").ok().and_then(|n|n.parse::<u8>().ok()).unwrap_or_default();
+        if n==0{return;}
+        unsafe{
+            d.cmd_bind_descriptor_sets(cb,vk::PipelineBindPoint::GRAPHICS,self.layout,0,&[set,self.set],&[]);
+            draw.mark(cb,parity,0);
+            draw.cast(d,cb,self.layout,parity,self.sun_up[parity]);
+            draw.mark(cb,parity,1);
+            draw.staged[parity].store(1,std::sync::atomic::Ordering::Relaxed);
+            if n>=2 {
+                if let Some(layer)=&draw.layer {
+                    let pass=[area.extent.width as f32,area.extent.height as f32,area.offset.x as f32,area.offset.y as f32];
+                    if draw.can_stage(parity){
+                        draw.mark(cb,parity,2);
+                        layer.begin(d,cb,area);
+                        draw.begin_selection(d,cb,self.layout,set,parity,pass);
+                    }
+                }
+            }
+        }
+    }
     pub(crate) fn record_lit(
         &self,
         d: &ash::Device,
@@ -922,8 +967,10 @@ impl BodyRenderer {
                 .clear_value(vk::ClearValue { depth_stencil: vk::ClearDepthStencilValue { depth: 0.0, stencil: 0 } });
             d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
             let crowd = self.crowd.as_ref().filter(|c| c.visible(parity));
-            if let Some(crowd) = crowd {
+            if let Some(crowd) = crowd.filter(|c|c.staged[parity].load(std::sync::atomic::Ordering::Relaxed)==0) {
+                crowd.mark(cb,parity,0);
                 crowd.cast(d,cb,self.layout,parity,self.sun_up[parity]);
+                crowd.mark(cb,parity,1);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 1, &[self.set], &[]);
             }
             let mesh = self.meshes.as_ref().filter(|_| self.has_meshes(parity));
@@ -938,9 +985,10 @@ impl BodyRenderer {
             ];
             if let Some(draw) = crowd {
                 if let Some(layer) = &draw.layer {
-                    layer.begin(d, cb, area);
-                    draw.record(d, cb, self, parity, pass, true);
+                    if draw.staged[parity].load(std::sync::atomic::Ordering::Relaxed)<3 {layer.begin(d, cb, area);}
+                    draw.record(d, cb, self, parity, pass, true,frame_set);
                     layer.finish(d, cb);
+                    if draw.cache_depth(parity) { layer.prepare_depth(d,cb,pass); }
                 }
             }
             d.cmd_begin_rendering(
@@ -965,7 +1013,7 @@ impl BodyRenderer {
             );
             d.cmd_set_scissor(cb, 0, &[area]);
             if let Some(draw) = crowd {
-                draw.record(d, cb, self, parity, pass, false);
+                draw.record(d, cb, self, parity, pass, false,frame_set);
                 d.cmd_bind_descriptor_sets(cb, vk::PipelineBindPoint::GRAPHICS, self.layout, 0, &[frame_set, self.set], &[]);
             }
             if let Some(draw) = mesh {

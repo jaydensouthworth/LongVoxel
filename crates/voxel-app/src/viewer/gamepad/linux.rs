@@ -10,7 +10,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const DEAD_ZONE: f32 = 0.18;
-const CONTROL_COUNT: usize = PadControl::RightStickDown as usize + 1;
+const CONTROL_COUNT: usize = PadControl::COUNT;
 const ABS_HAT0X: u8 = 16;
 const ABS_HAT0Y: u8 = 17;
 

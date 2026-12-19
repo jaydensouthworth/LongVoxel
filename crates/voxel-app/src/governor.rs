@@ -30,7 +30,7 @@ const BURST: usize = 12;
 /// Frames that are this far over the floor, this many running, are not
 /// waited out to eight of twelve. A view that turns heavy at a rate that
 /// held a moment ago does it from one frame to the next (the loop over
-/// the city at half the image a frame, 2026-12-16: 3.8 ms, then eleven
+/// a market town at half the image a frame, 2026-12-16: 3.8 ms, then eleven
 /// frames of 7.4 to 7.7 before the rate was cut); two more frames are in
 /// flight whenever the cut comes.
 const FAR: f32 = 1.2;

@@ -10,6 +10,7 @@ use gpu_allocator::MemoryLocation;
 struct Slot {
     vertices: Option<Buffer>,
     count: u32,
+    pictures: super::sprite::Bank,
 }
 
 /// Batches ordered HUD primitives into a single instanced draw. Each frame in
@@ -50,6 +51,7 @@ impl OverlayRenderer {
                 .map(|_| Slot {
                     vertices: None,
                     count: 0,
+                    pictures: Default::default(),
                 })
                 .collect(),
         })
@@ -93,6 +95,7 @@ impl OverlayRenderer {
                 .expect("mapped overlay buffer")[..bytes.len()]
                 .copy_from_slice(bytes);
         }
+        slot.pictures.prepare(gpu, &list.pictures, slot.vertices.as_mut())?;
         slot.count = count;
         Ok(())
     }
@@ -164,6 +167,7 @@ impl OverlayRenderer {
 
     pub fn destroy(self, gpu: &mut Gpu) {
         for slot in self.slots {
+            slot.pictures.destroy(gpu);
             if let Some(buf) = slot.vertices {
                 gpu.destroy_buffer(buf);
             }
@@ -198,6 +202,7 @@ fn pipeline(gpu: &Gpu, format: vk::Format, layout: vk::PipelineLayout) -> Result
                 attribute(2, vk::Format::R32G32_SFLOAT, offset_of!(Quad, down)),
                 attribute(3, vk::Format::R8G8B8A8_UNORM, offset_of!(Quad, color)),
                 attribute(4, vk::Format::R32G32B32A32_UINT, offset_of!(Quad, mask)),
+                attribute(5, vk::Format::R32_UINT, offset_of!(Quad, kind)),
             ];
             let inputs = vk::PipelineVertexInputStateCreateInfo::default()
                 .vertex_binding_descriptions(&binding)
@@ -244,3 +249,6 @@ fn pipeline(gpu: &Gpu, format: vk::Format, layout: vk::PipelineLayout) -> Result
         },
     )
 }
+
+#[cfg(test)]
+mod tests;

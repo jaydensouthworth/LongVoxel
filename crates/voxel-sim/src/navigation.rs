@@ -1,11 +1,15 @@
 //! Bounded local navigation for a grounded voxel character.
 pub(crate) mod changes;
 pub mod avoid;
+pub mod flow;
+pub mod layers;
+pub mod height;
 mod discs;
 pub use discs::DiscMotion;
 mod proximity;
 pub use proximity::Proximity;
 pub mod traffic;
+pub mod search;
 use crate::character::{sweep_box, Character};
 use crate::voxels::WorldVoxels;
 use crate::VOXEL_M;

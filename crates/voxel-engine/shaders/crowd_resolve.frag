@@ -4,6 +4,9 @@
 #extension GL_EXT_samplerless_texture_functions : require
 layout(binding=0) uniform texture2DMS colour;
 layout(binding=1) uniform texture2DMS depth;
+#ifdef CACHED_RECEIVERS
+layout(binding=2) uniform texture2D receivers;
+#endif
 layout(location=0) out vec4 outColor;
 layout(push_constant) uniform Window {
     vec4 bounds;
@@ -18,8 +21,12 @@ float elevation(ivec2 p, float z, float r2, float reach) {
     p = clamp(p, ivec2(window.bounds.xy), ivec2(window.bounds.zw));
     // A rejected world sample is transparent even if it won the early
     // depth test. Treat it exactly like clear depth for nearby creases.
-    float depth0 = texelFetch(depth,p,0).x;
-    float d = clamp(z-bodyForward(depth0*texelFetch(colour,p,0).a), -reach, reach);
+#ifdef CACHED_RECEIVERS
+    float depth0 = abs(texelFetch(receivers,p,0).x);
+#else
+    float depth0 = texelFetch(depth,p,0).x * texelFetch(colour,p,0).a;
+#endif
+    float d = clamp(z-bodyForward(depth0), -reach, reach);
     float light = d * inversesqrt(r2+d*d);
     return mix(light, d < 0.? -1. : 0., smoothstep(reach*0.28, reach, abs(d)));
 }
@@ -44,11 +51,30 @@ float crease(ivec2 p, float z, float pitch) {
 
 void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
+#ifdef CACHED_RECEIVERS
+    if (window.pixel<0.) {
+        float d=texelFetch(receivers,p,0).x;
+        if (d>=0.) discard;
+        outColor=vec4(0.);
+        gl_FragDepth=-.999*d;
+        return;
+    }
+#endif
     // Clear samples are black and transparent. The background is already
     // resolved by the terrain pass, so supply premultiplied coverage.
     vec4 a = texelFetch(colour,p,0), b = texelFetch(colour,p,1);
     vec4 c = texelFetch(colour,p,2), d = texelFetch(colour,p,3);
     vec4 sum = a + b + c + d;
+#ifndef CACHED_RECEIVERS
+    if (window.pixel<0.) {
+        // Seed reverse Z just behind a fully covered sample. Its max
+        // in the actual resolve always wins, even if the surface moved.
+        if(sum.a<4.)discard;
+        outColor=vec4(0.);
+        gl_FragDepth=0.999*texelFetch(depth,p,0).r;
+        return;
+    }
+#endif
     if (sum.a==0.) discard;
     // Early depth can include terrain-rejected samples. Each layer
     // sample has binary alpha, including at partially covered pixels.

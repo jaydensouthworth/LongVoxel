@@ -1,5 +1,6 @@
 //! Orthographic directional views of the posed voxel surface. Each
-//! texel carries a material ID, octahedral local normal and signed depth.
+//! A texel packs paint (8 bits), a local octahedral normal (6+6 bits),
+//! four coverage samples and signed depth (8 bits) in one word.
 //! Sunlight, team colours and fog are applied at draw time.
 use super::{Model, SAMPLES};
 use anyhow::{ensure, Result};
@@ -50,8 +51,9 @@ fn oct(n: Vec3) -> u32 {
         let sign = Vec2::select(p.cmplt(Vec2::ZERO), Vec2::NEG_ONE, Vec2::ONE);
         p = (Vec2::ONE - p.yx().abs()) * sign;
     }
-    let v = ((p + Vec2::ONE) * 127.5).round().as_uvec2();
-    v.x | v.y << 8
+    // Leave 63 unused. The six cardinal directions then encode exactly.
+    let v = ((p + Vec2::ONE) * 31.).round().as_uvec2();
+    v.x | v.y << 6
 }
 
 // Projected origin and two edges of a parallelogram. Rasterising one
@@ -66,16 +68,17 @@ struct Quad {
 fn image(
     model: &Model,
     normals: &[Vec3],
-    phase: usize,
+    sample: usize,
     view: Basis,
     quads: &mut Vec<Quad>,
     out: &mut [u32],
 ) -> Result<()> {
-    let frame = phase * (SAMPLES / model.phases) * model.part_count();
+    let frame = sample * model.part_count();
     let mut low = Vec2::splat(f32::INFINITY);
     let mut high = -low;
     quads.clear();
     for (f, &shading) in model.vertices.chunks_exact(4).zip(normals) {
+        if shading==Vec3::ZERO {continue;}
         let j = model.joints[frame + ((f[0].face >> 16) & 255) as usize];
         let q = Quat::from_array(j.rotation);
         let at = Vec3::from_array([
@@ -116,33 +119,50 @@ fn image(
     let image = &mut out[4..];
     let scale = Vec2::splat(SIDE as f32) / span;
     let depth_scale = 127.5 / model.radius;
+    // Each lane is in a different quadrant. The rotated pattern
+    // separates both rows and columns even on near-axial slivers.
+    use glam::Vec4;
+    const X: Vec4 = Vec4::new(-0.125,0.375,-0.375,0.125);
+    const Y: Vec4 = Vec4::new(-0.375,-0.125,0.125,0.375);
     for f in quads.iter() {
         let p = (f.origin.truncate() - low) * scale - Vec2::splat(0.5);
         let u = f.u.truncate() * scale;
         let v = f.v.truncate() * scale;
-        let start = (p + u.min(Vec2::ZERO) + v.min(Vec2::ZERO) - Vec2::splat(0.0001))
+        let start = (p + u.min(Vec2::ZERO) + v.min(Vec2::ZERO) - Vec2::splat(0.3751))
             .ceil()
             .as_uvec2();
-        let end = (p + u.max(Vec2::ZERO) + v.max(Vec2::ZERO) + Vec2::splat(0.0001))
+        let end = (p + u.max(Vec2::ZERO) + v.max(Vec2::ZERO) + Vec2::splat(0.3751))
             .floor()
             .as_uvec2();
         let det = u.perp_dot(v);
         if det <= 0. {
             continue;
         }
+        let ds = (X*v.y - Y*v.x)/det;
+        let dt = (Y*u.x - X*u.y)/det;
         for y in start.y..=end.y.min(SIDE as u32 - 1) {
             for x in start.x..=end.x.min(SIDE as u32 - 1) {
                 let d = Vec2::new(x as f32, y as f32) - p;
                 let a = d.perp_dot(v) / det;
                 let b = u.perp_dot(d) / det;
-                if a.min(b) < -1e-5 || a.max(b) > 1.00001 {
-                    continue;
-                }
-                let z = f.origin.z + a * f.u.z + b * f.v.z;
-                let depth = (z * depth_scale + 127.5).round().clamp(0., 255.) as u32;
+                let hit = (ds + Vec4::splat(a-0.5)).abs().max((dt + Vec4::splat(b-0.5)).abs());
+                let mask = hit.cmple(Vec4::splat(0.50001)).bitmask();
+                if mask == 0 {continue;}
+                // Prefer a particular sample of the four, alternating
+                // over a 2x2 patch. Keep its nearest surface. A tiny
+                // foreground triangle mustn't paint an entire texel.
                 let dst = &mut image[x as usize + y as usize * SIDE];
-                if depth >= *dst >> 24 {
-                    *dst = f.surface | depth << 24;
+                let previous = (*dst >> 20)&15;
+                let choice = (x & 1) | ((y & 1)<<1);
+                let bits = mask | previous;
+                let i = (((bits | (bits<<4))>>choice).trailing_zeros()+choice)&3;
+                *dst |= mask<<20;
+                if mask & (1<<i) == 0 { continue; }
+                let i=i as usize;
+                let z = f.origin.z + (a+ds[i])*f.u.z + (b+dt[i])*f.v.z;
+                let depth = (z * depth_scale + 127.5).round().clamp(0., 255.) as u32;
+                if previous & (1<<i)==0 || depth >= *dst >> 24 {
+                    *dst = f.surface | depth << 24 | bits<<20;
                 }
             }
         }
@@ -150,13 +170,14 @@ fn image(
     Ok(())
 }
 
-pub(super) fn bake(model: &Model) -> Result<Vec<u32>> {
+pub(super) fn bake(model: &Model, samples: Option<&[usize]>, held:&[bool]) -> Result<Vec<u32>> {
     // The average direction belongs to the paint. Winding and
     // visibility above always use the actual plane of the rectangle.
     let normals = model
         .vertices
         .chunks_exact(4)
         .map(|f| {
+            if held[((f[0].face>>16)&255) as usize] {return Vec3::ZERO;}
             let avg = f
                 .iter()
                 .map(|v| super::surface::normal(v.face))
@@ -170,10 +191,12 @@ pub(super) fn bake(model: &Model) -> Result<Vec<u32>> {
         Vec::new,
         |quads, (index, out)| {
             let view = Basis::new(index % AZIMUTHS, (index / AZIMUTHS) % ELEVATIONS);
+            let phase=index/(AZIMUTHS*ELEVATIONS);
+            let sample=samples.map_or(phase*(SAMPLES/model.phases),|v|v[phase]);
             image(
                 model,
                 &normals,
-                index / (AZIMUTHS * ELEVATIONS),
+                sample,
                 view,
                 quads,
                 out,
@@ -223,6 +246,53 @@ mod tests {
     }
 
     #[test]
+    fn a_thin_blade_survives_between_texel_centres() -> Result<()> {
+        // Width of the bounding box is two metres. The edge-on blade
+        // covers 0.32 of a texel at the very right edge, missing every
+        // centre. It should still cover a fraction of each row, and the
+        // shadow must see the same area as the actor.
+        let parts = [
+            crate::crowd::Part {
+                dims: [2, 16, 4],
+                cells: &[1; 128],
+                voxel_size_m: 0.125,
+            },
+            crate::crowd::Part {
+                dims: [1, 50, 1],
+                cells: &[2; 50],
+                voxel_size_m: 0.02,
+            },
+        ];
+        let poses = [
+            Pose { rotation: Quat::IDENTITY, translation: Vec3::new(0., 0., 0.5) },
+            Pose { rotation: Quat::IDENTITY, translation: Vec3::new(0., 0.5, -1.) },
+        ].repeat(SAMPLES);
+        let model = Model::bake_parts(&parts, &poses)?;
+        let front = 4 * AZIMUTHS * WORDS + 4;
+        let side = &model.atlas[front..front+SIDE*SIDE];
+        for row in 8..24 {
+            let blade = side[row*SIDE+31];
+            assert_eq!(blade & 255, 2);
+            assert_eq!(blade >> 20 & 15, 2);
+            assert_eq!(side[row*SIDE+30], 0);
+        }
+        // A rigid track can instead retain this part in 3D. Its
+        // triangles are reused at the start of the base level. It
+        // must be absent from every directional view to avoid ghosts.
+        let retained=Model::bake_tracks_retaining(&parts,&poses,&[0],&[0.;2],&[1.;2*SAMPLES],&[1])?;
+        assert_eq!(retained.retained,36);
+        assert_eq!(retained.indices.len(),model.indices.len());
+        for &i in &retained.indices[..36] {
+            assert_eq!((retained.vertices[i as usize].face>>16)&255,1);
+        }
+        for v in retained.atlas.chunks_exact(WORDS) {
+            assert!(!v[4..].iter().any(|&p| p&255==2));
+        }
+        assert!(Model::bake_tracks_retaining(&parts,&poses,&[0],&[0.;2],&[1.;2*SAMPLES],&[2]).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn depth_tracks_the_nearest_material_on_all_six_sides() -> Result<()> {
         let mut grid = [0u8; 8];
         for (i, v) in grid.iter_mut().enumerate() {
@@ -261,6 +331,7 @@ mod tests {
             assert!((f32::from_bits(view[2]) - 0.0625).abs() < 1e-6);
             for &pixel in &view[4..] {
                 assert_ne!(pixel & 255, 0);
+                assert_eq!(pixel >> 20 & 15, 15);
                 assert_eq!(((pixel & 255) - 1) >> axis & 1, positive as u32);
                 assert!(pixel >> 24 > 128);
             }

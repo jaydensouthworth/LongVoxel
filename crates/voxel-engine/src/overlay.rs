@@ -4,6 +4,8 @@ mod canvas;
 pub use canvas::{Canvas, Clip};
 mod font;
 mod renderer;
+mod sprite;
+pub use sprite::Sprite;
 
 use crate::types::Camera;
 use bytemuck::{Pod, Zeroable};
@@ -20,23 +22,28 @@ struct Quad {
     color: [u8; 4],
     // Each word is a row of four coverage samples. Solid shapes use all ones.
     mask: [u32; 4],
+    kind: u32,
 }
 
 #[derive(Default)]
 pub struct Overlay {
     quads: Vec<Quad>,
+    pictures: Vec<(usize, Sprite)>,
 }
 
 impl Overlay {
     /// Start a new frame, retaining the allocation.
     pub fn clear(&mut self) {
         self.quads.clear();
+        self.pictures.clear();
     }
 
     /// Append a retained layer in painter's order, leaving it available
     /// for the next frame. Rebuild it when the physical size, scale or
     /// contents change. Glyph coverage is self-contained in the layer.
     pub fn draw_layer(&mut self, layer: &Self) {
+        let base = self.quads.len();
+        self.pictures.extend(layer.pictures.iter().map(|(i,s)| (base + i, s.clone())));
         self.quads.extend_from_slice(&layer.quads);
     }
 
@@ -53,6 +60,18 @@ impl Overlay {
                 color,
                 [u32::MAX; 4],
             );
+        }
+    }
+
+    /// A vertical ramp in display colour. Useful for shading a HUD panel
+    /// or fading its backing into the view at the edge.
+    pub fn gradient(&mut self, origin: Vec2, size: Vec2, top: [u8;4], bottom: [u8;4]) {
+        if size.x>0. && size.y>0. && (top[3]>0 || bottom[3]>0) {
+            self.quads.push(Quad {
+                origin: origin.into(),
+                across: [size.x,0.], down: [0.,size.y],
+                color: top, kind: 2, mask:[u32::from_le_bytes(bottom),0,0,0]
+            });
         }
     }
 
@@ -73,6 +92,7 @@ impl Overlay {
             down: down.into(),
             color,
             mask,
+            kind: 0,
         });
     }
 

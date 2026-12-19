@@ -116,8 +116,8 @@ float atlasSun(uint i) {
 }
 
 // Hidden units and those using exact rays have no interpolated lattice.
-// Keep both caster heights in the two unused lighting words. All four
-// shadow vertices previously traced each height in identical pairs.
+// Share a word for both ground projection heights as for distant views.
+// This frees the unused light grid for a conservative clear-sky test.
 void directProjection(uint index, vec3 center, uint id) {
     if (id<8u) {
         float scale = units[index].scale;
@@ -127,9 +127,9 @@ void directProjection(uint index, vec3 center, uint id) {
     }
     barrier();
     if (id==0u) {
-        sunlight[index] = floatBitsToUint(atlasSun(0u));
-        sunlight[priorSunIndex(index)] = floatBitsToUint(atlasSun(4u));
+        sunlight[priorSunIndex(index)] = packUnorm2x16(vec2(atlasSun(0u),atlasSun(4u)));
     }
+    barrier();
 }
 
 void distantSky(uint id) {
@@ -286,8 +286,7 @@ void main() {
     if (sunFootprint(center,cp.extent*units[index].scale) >= SUN_EXACT + SUN_GUARD) {
         if (directCaster())
             directProjection(index,center,id);
-        else if ((units[index].gradient&1u)!=0u)
-            classifySun(index,center,cp.extent*units[index].scale,id);
+        classifySun(index,center,cp.extent*units[index].scale,id);
         return;
     }
     vec2 extent = cp.extent*units[index].scale;

@@ -228,6 +228,24 @@ vec3 skyAmbient(vec3 n) {
                       : mix(pc.ambSide.rgb, pc.ambDown.rgb, -n.y);
 }
 
+// The visibility cache counts open sky as a share of the entire
+// cosine-weighted hemisphere. Even outdoors an upright face sees only
+// half sky. Its ambSide integral already contains the lower hemisphere.
+// Separate that before applying visibility, or an upright shaded face
+// loses the sky twice and borrows the ground's colour in its place.
+vec3 surfaceAmbient(vec3 n, float sky, bool finished) {
+    if (!finished)
+        return skyAmbient(n) * sky + pc.ambDown.rgb * (0.55 * (1.-sky));
+    vec3 horizon = max(vec3(0.), 2.*pc.ambSide.rgb - pc.ambDown.rgb);
+    vec3 upper = mix(horizon, pc.ambUp.rgb, max(0.,n.y));
+    // A second diffuse bounce in shade. The local walls scatter a
+    // mixture of the ground light and the light incident from above.
+    // Derive it from the same atmosphere, including twilight and night.
+    vec3 shelter = pc.ambDown.rgb*0.246 + pc.ambUp.rgb*0.107;
+    vec3 lower = mix(shelter,pc.ambDown.rgb*0.59,smoothstep(0.,0.5,sky));
+    return upper * sky + lower * (1.-sky);
+}
+
 vec3 tonemap(vec3 col) {
     col *= pc.sunColor.w;
     // ACES-fit filmic curve

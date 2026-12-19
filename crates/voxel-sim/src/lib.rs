@@ -46,6 +46,7 @@
 
 pub use voxel_ecs::{app, ecs};
 
+pub mod animation;
 pub mod character;
 pub mod data;
 pub mod fluid;
@@ -60,6 +61,8 @@ pub mod runner;
 pub mod shape;
 pub mod sheet;
 pub mod soft;
+pub mod spatial;
+pub mod sweep;
 pub mod voxels;
 
 /// Edge of a voxel, metres.

@@ -13,6 +13,7 @@ impl Model {
     pub fn into_components(mut self) -> Result<Self> {
         ensure!(self.sections.is_empty(), "already a component library");
         ensure!(self.live_parts == 0, "reserve poses on the silhouette");
+        ensure!(self.lens == 0,"foreground fade requires an independent model");
         let parts = self.part_count();
         let mut groups = vec![[0..0, 0..0]; parts];
         // The stamps of a joint need not be contiguous. Partition each
@@ -43,10 +44,13 @@ impl Model {
             }
         }
         self.indices = indices;
+        self.retained = 0;
+        self.bounds = groups.iter().map(|s| visibility::Bound::for_part(&self,s)).collect();
         self.sections = groups;
         // Placements supply their own transforms. Retain one track to
         // keep the pose descriptor valid and the next offset aligned
         // exactly as it is for a one-part animated model.
+        self.tracks = 1;
         self.joints.truncate(SAMPLES);
         self.joints.shrink_to_fit();
         // Keep materials and palettes at offset zero.
@@ -104,11 +108,13 @@ impl Model {
             shift(fine, old);
         }
         self.sections.append(&mut other.sections);
+        self.bounds.append(&mut other.bounds);
 
         // Keep the original reference centre. The silhouette still
         // supplies the cull bounds for each assembled instance.
         let delta = (other.center_y - self.center_y).abs();
         self.width = self.width.max(other.width);
+        self.span = self.span.max(other.span);
         self.height = self.height.max(other.height + 2. * delta);
         self.radius = self.radius.max(other.radius + delta);
         if let (Some(a), Some(b)) = (&mut self.fine, other.fine) {
@@ -123,6 +129,8 @@ impl Model {
 /// Address of packed xyz samples in the model's Views buffer.
 #[derive(Clone, Copy)]
 pub(crate) struct SunPoints {
+    /// Welded indices address the original vertices using position alone.
+    pub shadow:u32,
     pub first: u32,
     pub count: u32,
 }
@@ -145,16 +153,19 @@ impl Model {
         let mut sections = Vec::with_capacity(self.sections.len());
         let mut ranks = vec![u32::MAX; self.vertices.len()];
         let mut known = HashMap::new();
+        let mut shadow = Vec::new();
         for spans in &self.sections {
             known.clear();
             let first = (bytes / 4 + samples.len()) as u32;
+            let start=shadow.len() as u32;
             for &i in &self.indices[spans[1].start as usize..spans[1].end as usize] {
                 let point = self.vertices[i as usize].position.map(f32::to_bits);
                 let next = known.len() as u32;
-                let rank = *known.entry(point).or_insert_with(|| {
+                let (rank, representative) = *known.entry(point).or_insert_with(|| {
                     samples.extend(point);
-                    next
+                    (next,i)
                 });
+                shadow.push(representative);
                 let slot = &mut ranks[i as usize];
                 if *slot != u32::MAX && *slot != rank {
                     return Default::default();
@@ -162,6 +173,7 @@ impl Model {
                 *slot = rank;
             }
             sections.push(SunPoints {
+                shadow:start,
                 first,
                 count: known.len() as u32,
             });
@@ -169,10 +181,64 @@ impl Model {
         if self.bytes() + 4 * (samples.len() + ranks.len()) > limit {
             return Default::default();
         }
+        // A shadow consumes only the deformed position. Seams keep
+        // the same winding and exact vertices but can now hit the
+        // post-transform cache. No reordering across placements.
+        if self.bytes()+4*(samples.len()+ranks.len()+shadow.len())<=limit {
+            let base=(self.indices.len()+samples.len()) as u32;
+            for s in &mut sections{s.shadow+=base;}
+            samples.append(&mut shadow);
+        }else{
+            for (s,part) in sections.iter_mut().zip(&self.sections){s.shadow=part[1].start;}
+        }
         // Walk backwards from the end of Views by vertex index. The paint
         // offsets stay fixed and no extra draw parameter is needed.
         samples.extend(ranks.into_iter().rev());
         (samples, sections)
+    }
+
+    /// Static table for an articulated model. Equal bind positions on
+    /// different joints must stay distinct. The reverse map is indexed
+    /// by gl_VertexIndex like the component table above.
+    pub(crate) fn mesh_corners(&self, limit:usize) -> (Vec<u32>, Option<SunPoints>) {
+        use std::collections::HashMap;
+        if !self.sections.is_empty() || !self.painted || !self.has_refinement()
+            || self.bytes()+4*self.vertices.len()>limit {
+            return Default::default();
+        }
+        let [_,images,vertices,indices]=self.buffers();
+        let first_vertex = (images.len()/4) as u32;
+        let first = first_vertex + ((vertices.len()+indices.len())/4) as u32;
+        let mut ranks = Vec::with_capacity(self.vertices.len());
+        let mut table = Vec::new();
+        let mut known = HashMap::new();
+        for (i,v) in self.vertices.iter().enumerate() {
+            let key = (v.position.map(f32::to_bits),(v.face>>16)&255);
+            let rank = known.entry(key).or_insert_with(|| {
+                let rank = table.len() as u32;
+                table.push(first_vertex + 4*i as u32);
+                rank
+            });
+            ranks.push(*rank);
+        }
+        let count = table.len() as u32;
+        let waves = count.div_ceil(32);
+        let fine = self.fine_start() as usize;
+        let aligned = (waves*32) as usize;
+        if waves == 0 || waves>65535 ||
+            self.bytes()+4*(aligned+self.indices.len()-fine+ranks.len())>limit {
+            return Default::default();
+        }
+        table.resize(aligned,u32::MAX);
+        // A shadow vertex reads only joint and position. Weld seams
+        // on this pass without changing the colour indices or winding.
+        let shadow = self.indices.len() as u32 + aligned as u32;
+        for &index in &self.indices[fine..] {
+            let word = table[ranks[index as usize] as usize];
+            table.push((word-first_vertex)/4);
+        }
+        table.extend(ranks.into_iter().rev());
+        (table, Some(SunPoints{shadow,first,count}))
     }
 }
 
@@ -250,6 +316,97 @@ impl Crossbar {
     }
 }
 
+/// A cross section that can twist independently around the local Y
+/// axis. Stretch along X first, then yaw and translate in XZ. Three
+/// sections share one profile, including their normal transforms.
+#[derive(Clone, Copy, Debug)]
+pub struct Ring {
+    pub height: f32,
+    pub stretch: f32,
+    /// Radians in the open interval (-pi/2, pi/2).
+    pub yaw: f32,
+    pub offset: Vec2,
+}
+
+impl Ring {
+    pub fn map(self, xz:Vec2) -> Vec2 {
+        let (s,c)=self.yaw.sin_cos();
+        self.offset+Vec2::new(c,-s)*(self.stretch*xz.x)+Vec2::new(s,c)*xz.y
+    }
+
+    /// Interpolate the *positions* of one point on consecutive rings.
+    /// The end sections continue unchanged past their heights.
+    pub fn apply(profile:[Self;3],p:Vec3)->Vec3 {
+        let i=usize::from(p.y>=profile[1].height);
+        let (a,b)=(profile[i],profile[i+1]);
+        let t=((p.y-a.height)/(b.height-a.height)).clamp(0.,1.);
+        let xz=Vec2::new(p.x,p.z);
+        let m=a.map(xz).lerp(b.map(xz),t);
+        Vec3::new(m.x,p.y,m.y)
+    }
+
+    fn profile(rings:[Self;3])->[[f32;4];4] {
+        let [a,b,c]=rings;
+        assert!(a.height < b.height && b.height < c.height &&
+            rings.iter().all(|k|k.height.is_finite() && k.stretch.is_finite() && k.stretch>0.
+                && k.yaw.abs()<std::f32::consts::FRAC_PI_2 && k.offset.is_finite()),
+            "invalid rings");
+        // Z < Y < W. The other axis-aligned profile uses Y < Z < W.
+        let row = |k:Self| [k.stretch,k.yaw.sin(),k.offset.x,k.offset.y];
+        [[0.,b.height,a.height,c.height],row(a),row(b),row(c)]
+    }
+}
+
+/// Move the free edge of a component in its local XY plane and
+/// progressively widen it across Z about the centre seam. The
+/// four corners at `low.y` can move independently. Bilinear interpolation
+/// across XZ lets one side move while the other stays put. The change
+/// goes to zero at `high.y`. Points outside the rectangle use its edge
+/// values in XZ and continue the slope below it in Y.
+///
+/// The corner order is (-X,-Z), (+X,-Z), (-X,+Z), (+X,+Z). Keep
+/// the fold clear of the fixed edge and avoid crossing opposing corners.
+#[derive(Clone, Copy, Debug)]
+pub struct Fold {
+    pub low: Vec3,
+    pub high: Vec3,
+    pub offsets: [Vec2; 4],
+    /// Width at low.y relative to the original. One leaves Z unchanged.
+    pub spread: f32,
+}
+
+impl Fold {
+    /// Evaluate the deformation used by the draw, shadow and probe passes.
+    pub fn apply(self, p: Vec3) -> Vec3 {
+        let t = (p - self.low) / (self.high - self.low);
+        let [a,b,c,d] = self.offsets;
+        let x = t.x.clamp(0.,1.);
+        let shift = a.lerp(b,x).lerp(c.lerp(d,x),t.z.clamp(0.,1.));
+        let widen = (p.z - (self.low.z + self.high.z) * 0.5) * (self.spread - 1.);
+        p + shift.extend(widen) * (1. - t.y).max(0.)
+    }
+
+    fn profile(self) -> [[f32; 4]; 4] {
+        let extent = self.high - self.low;
+        assert!(
+            extent.is_finite() && extent.min_element() > 0.
+                && self.spread.is_finite() && self.spread > 0.
+                && self.offsets.iter().all(|d| d.is_finite() && d.y < extent.y),
+            "invalid fold"
+        );
+        // Z > W identifies a two-level shape. A bend always has a
+        // positive reciprocal height in Y. Store the width ratio
+        // negated to distinguish a fold without another pose slot.
+        let [a,b,c,d] = self.offsets;
+        [
+            [0., -self.spread, self.high.y, self.low.y],
+            [self.low.x,self.low.z,extent.x.recip(),extent.z.recip()],
+            [a.x,a.y,b.x,b.y],
+            [c.x,c.y,d.x,d.y],
+        ]
+    }
+}
+
 /// Skin the bottom of a component to a second pose in the original
 /// grid frame. Below `lower` the full change is applied, above `upper`
 /// none is applied. Heights are in metres from the grid's low corner.
@@ -302,6 +459,7 @@ impl Bend {
 /// transforms nor draw work. A component may be reused e.g. on both
 /// shoulders, or with two different hands.
 pub struct Assembly<'a> {
+    parts: visibility::PieceView<'a>,
     draws: &'a mut [Parts],
     profiles: &'a mut Vec<[[f32; 4]; 4]>,
     palettes: u16,
@@ -309,10 +467,23 @@ pub struct Assembly<'a> {
     instance: u32,
     level: usize,
     probe: bool,
+    shadow_only: bool,
     left: usize,
 }
 
 impl Assembly<'_> {
+    /// Omit the following pieces from this camera while retaining
+    /// their real transforms in the close shadow map. For example, a
+    /// camera mounted in a helmet sees its shadow on the hands. This
+    /// applies to the live assembly only. Submit the subject before
+    /// optional details to ensure its pose reservation is available.
+    pub fn shadow_only(&mut self, place: impl FnOnce(&mut Self)) {
+        let saved = self.shadow_only;
+        self.shadow_only = true;
+        place(self);
+        self.shadow_only = saved;
+    }
+
     #[inline]
     pub fn place(&mut self, part: usize, transform: PartTransform) {
         self.push(part, transform, None)
@@ -348,25 +519,37 @@ impl Assembly<'_> {
         });
     }
 
+    fn place_shaped(&mut self,part:usize,transform:PartTransform,profile:[[f32;4];4]) {
+        assert!(self.left>=2,"too many components on one actor");
+        self.left-=1;
+        let index=self.profiles.len() as u32;
+        self.profiles.push(profile);
+        self.push(part,transform,Some(index));
+    }
+
     /// Blend two poses through the component without separating the
     /// mesh. Like [Self::shape], this consumes two reservation slots.
     pub fn bend(&mut self, part: usize, transform: PartTransform, bend: Bend) {
-        assert!(self.left >= 2, "too many components on one actor");
-        self.left -= 1;
-        let index = self.profiles.len() as u32;
-        self.profiles.push(bend.profile());
-        self.push(part, transform, Some(index));
+        self.place_shaped(part,transform,bend.profile());
+    }
+
+    /// Twist three sections of one part, using the same two slots
+    /// as [Self::shape].
+    pub fn twist(&mut self, part:usize,transform:PartTransform,rings:[Ring;3]) {
+        self.place_shaped(part, transform, Ring::profile(rings));
+    }
+
+    /// Place a component with an independently moving edge. Like
+    /// [Self::sweep], this consumes two slots.
+    pub fn fold(&mut self, part: usize, transform: PartTransform, fold: Fold) {
+        self.place_shaped(part,transform,fold.profile());
     }
 
     /// Sweep the part through three tilted cross sections before
     /// applying the rigid placement. Uses two slots like [Self::shape].
     /// Include a row of knots at the middle crossbar.
     pub fn sweep(&mut self, part: usize, transform: PartTransform, bars: [Crossbar; 3]) {
-        assert!(self.left >= 2, "too many components on one actor");
-        self.left -= 1;
-        let index = self.profiles.len() as u32;
-        self.profiles.push(Crossbar::profile(bars));
-        self.push(part, transform, Some(index));
+        self.place_shaped(part,transform,Crossbar::profile(bars));
     }
 
     /// Interpolate three ordered cross sections along local Y. The
@@ -396,7 +579,17 @@ impl Assembly<'_> {
     fn push(&mut self, part: usize, transform: PartTransform, profile: Option<u32>) {
         assert!(self.left != 0, "too many components on one actor");
         self.left -= 1;
+        let warped = profile.map(|i|&self.profiles[i as usize]);
+        let Some((bin,layer)) = self.parts.bin(part,transform,warped,self.level==1) else {return;};
+        let (bin,layer) = if self.shadow_only {
+            // A colour-only part lies outside the shadow volume.
+            if !matches!(bin, 1..=3) { return; }
+            (2, 0)
+        } else {
+            (bin, layer)
+        };
         self.draws[part][self.level].push(Choice {
+            bin,layer,
             source: self.source,
             instance: self.instance,
             probe: self.probe,
@@ -413,9 +606,25 @@ pub(crate) struct Choice {
     pub transform: PartTransform,
     pub profile: Option<u32>,
     pub probe: bool,
+    pub bin: u8,
+    pub layer: u8,
 }
 pub(crate) type Parts = [Vec<Choice>; 2];
 pub(crate) type Sections = [Range<u32>; 2];
+
+/// Exact sampled counterpart of a live rig. An application can fit
+/// its joints towards the shared clip, then dissolve any residual
+/// differences (individual proportions, cloth simulation, accessories)
+/// on complementary samples. Both sides use the same lighting.
+#[derive(Clone, Copy)]
+pub struct RigBlend {
+    /// World origin of the sampled mesh, including any root motion.
+    pub at: DVec3,
+    pub motion: Blend,
+    pub transition: Option<Transition>,
+    /// Fraction of the surface covered by the sampled pose, in [0, 1].
+    pub weight: f32,
+}
 
 impl Collector<'_> {
     /// Submit a figure with a selection of live components. Reserve
@@ -454,6 +663,26 @@ impl Collector<'_> {
         limit: usize,
         place: impl FnOnce(&mut Assembly<'_>),
     ) -> bool {
+        self.assemble_blended(silhouette, library, unit, gradient, palette, scale, limit, None, place)
+    }
+
+    /// As [Self::assemble_scaled], but supply the exact animation to
+    /// continue even if no live slots are free. Fade at close range,
+    /// before the mesh itself changes into its distant image. A partial
+    /// transition needs an extra instance but no additional pose slots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_blended(
+        &mut self,
+        silhouette: usize,
+        library: usize,
+        unit: Instance,
+        gradient: Vec2,
+        palette: u16,
+        scale: f32,
+        limit: usize,
+        sampled: Option<RigBlend>,
+        place: impl FnOnce(&mut Assembly<'_>),
+    ) -> bool {
         let m = &self.models[silhouette];
         let book = &self.models[library];
         assert!(!book.sections.is_empty(), "expected a component library");
@@ -467,30 +696,61 @@ impl Collector<'_> {
             return false;
         };
         let share = self.mesh_share(m, depth, scale);
-        if share == 0 || limit > self.live_parts - self.frame.posed_parts() {
+        let mut fallback;
+        let mut sample_depth = depth;
+        let mut tiles = 0;
+        if let Some(sample) = sampled {
+            let image = (f32::from_bits(draw.motion) * 16.).round() as u32 & 15;
+            fallback = draw.with_tracks(sample.motion, m.tracks, image);
+            fallback.position = (sample.at - self.eye).as_vec3().into();
+            sample_depth += (sample.at - unit.at).as_vec3a().dot(self.forward);
+            tiles = (sample.weight.clamp(0., 1.) * 16.).round() as u32;
+            if let Some(change) = sample.transition {
+                fallback.transition(self.frame, m.tracks, sample.motion, change);
+            }
+        } else {
+            fallback = m.view_pose(draw);
+        }
+        if share == 0 || limit > self.live_parts - self.frame.posed_parts()
+            || tiles == 16 || (sampled.is_some() && share < 16)
+        {
             self.queue(
                 silhouette,
-                draw,
-                depth,
+                fallback,
+                sample_depth,
                 radius,
+                true,
                 None::<fn(&mut [PartTransform])>,
             );
             return false;
         }
-        let draw = draw.shared(share, false);
+        let draw = if tiles == 0 { draw.shared(share, false) } else { draw.shared(tiles, true) };
         let near = book
             .fine
             .as_ref()
-            .is_some_and(|l| !fine_off() && depth - radius < l.error_m * detail_px() * self.detail * scale * fine_reach());
+            .is_some_and(|l| !fine_off() && (sampled.is_some()
+                || depth - radius < l.error_m * detail_px() * self.detail * scale * fine_reach()));
         let figures = &mut self.frame.batches[silhouette].assembled;
         let instance = figures.len() as u32;
         // The silhouette receives light on behalf of the entire assembly.
         // Project the same live shadow as its selected pieces.
         let mut root = draw;
-        root.gradient |= u32::from(near);
+        // Only the sampled instance casts during the residual blend.
+        root.gradient |= u32::from(near && tiles == 0);
         figures.push(root);
+        let heading = Vec2::new((root.direction as i16) as f32, ((root.direction >> 16) as i16) as f32) / 32767.;
+        let parts = visibility::PieceView {
+            bounds: &book.bounds,
+            view: self.animation_view(),
+            window: self.window,
+            origin: Vec3A::from_array(root.position),
+            heading,
+            scale,
+            fade: self.frame.may_fade(&root),
+        };
         let batch = &mut self.frame.batches[library];
         let mut writer = Assembly {
+            parts,
             draws: &mut batch.pieces,
             profiles: &mut self.frame.profiles,
             palettes: book.palettes(),
@@ -501,6 +761,7 @@ impl Collector<'_> {
             // 440 * 0.96 px. This only chooses where to evaluate a ray.
             // The transition and the direct fallback stay in the shader.
             probe: near && m.painted && depth * 410. < m.half_size().y * 64. * self.detail * scale,
+            shadow_only: false,
             left: limit,
         };
         place(&mut writer);
@@ -509,9 +770,10 @@ impl Collector<'_> {
             self.frame.batches[silhouette].assembled.pop();
             self.queue(
                 silhouette,
-                draw,
-                depth,
+                fallback,
+                sample_depth,
                 radius,
+                true,
                 None::<fn(&mut [PartTransform])>,
             );
             return false;
@@ -519,7 +781,16 @@ impl Collector<'_> {
         self.frame.attached += placed;
         // Changing over to its distant view, a figure is drawn by both:
         // the silhouette's view takes the samples its pieces leave.
-        if share < 16 {
+        if tiles > 0 {
+            let mut other = fallback.shared(tiles, false);
+            let batch = &mut self.frame.batches[silhouette];
+            if m.fine.is_some() && !fine_off() {
+                other.gradient |= 1;
+                batch.refined.push(other);
+            } else {
+                batch.geometry.push(other);
+            }
+        } else if share < 16 {
             self.frame.batches[silhouette]
                 .distant
                 .push(draw.shared(share, true));
@@ -531,6 +802,58 @@ impl Collector<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn twist_interpolates_about_a_common_pivot() {
+        let pivot=Vec2::new(0.25,0.131);
+        let rings=[-0.87,-0.45,0.07].map(|h|{
+            let mut ring=Ring{height:h,stretch:1.-0.6*h,yaw:h*0.2,offset:Vec2::ZERO};
+            ring.offset=pivot-ring.map(pivot);
+            ring
+        });
+        let [header,a,b,c]=Ring::profile(rings);
+        assert!(header[2]<header[1] && header[1]<header[3]);
+        for x in [0.,0.25,0.77] {
+            for y in [-0.94,-0.87,-0.62,-0.45,-0.27,0.07,0.43] {
+                let p=Vec3::new(x,y,pivot.y);
+                let v=Ring::apply(rings,p);
+                let (a,b,lo,hi)=if y>=header[1] {(b,c,header[1],header[3])} else {(a,b,header[2],header[1])};
+                let map=|[stretch,s,tx,tz]:[f32;4]| {
+                    let c=(1.-s*s).sqrt();
+                    Vec3::new(c*stretch*x+s*p.z+tx,y,-s*stretch*x+c*p.z+tz)
+                };
+                assert!(v.abs_diff_eq(map(a).lerp(map(b),((y-lo)/(hi-lo)).clamp(0.,1.)),1e-6));
+                if x==pivot.x {assert!(v.abs_diff_eq(p,1e-6));}
+            }
+        }
+    }
+
+    #[test]
+    fn independent_corners_share_the_fixed_edge_and_one_record() {
+        use glam::vec3;
+        for spread in [1., 1.46, 0.78] {
+        let fold = Fold {
+            spread,
+            low: vec3(0.13,0.01,0.02), high: vec3(0.37,0.26,0.15),
+            offsets: [Vec2::new(0.,0.02),Vec2::new(0.08,0.09),Vec2::new(-0.06,0.01),Vec2::ZERO],
+        };
+        let [row,rect,front,back] = fold.profile();
+        assert!(row[2] > row[3] && row[1]<0.);
+        for x in [-0.1,0.13,0.24,0.37,0.44] {
+            for y in [0.,0.01,0.09,0.26,0.55] {
+                for z in [0.,0.02,0.126,0.15,0.3] {
+                    let p=vec3(x,y,z);
+                    let sample=|a:[f32;4]| Vec2::new(a[0],a[1]).lerp(Vec2::new(a[2],a[3]),((p.x-rect[0])*rect[2]).clamp(0.,1.));
+                    let line=sample(front).lerp(sample(back),((p.z-rect[1])*rect[3]).clamp(0.,1.));
+                    let width=(z-rect[1]-0.5/rect[3])*(-row[1]-1.);
+                    let pos=p+line.extend(width)*((row[2]-y)/(row[2]-row[3])).max(0.);
+                    assert!(fold.apply(p).abs_diff_eq(pos,1e-6));
+                    if y>=fold.high.y { assert_eq!(pos,p); }
+                }
+            }
+        }
+        }
+    }
 
     #[test]
     fn tilted_sections_share_one_edge_and_use_one_profile() {
@@ -723,6 +1046,12 @@ mod tests {
         assert_eq!(spans.len(), 2);
         for (part, p) in model.sections.iter().zip(spans) {
             assert_eq!(p.count, 8);
+            let start=p.shadow as usize-indices.len();
+            let welded=&extra[start..start+part[1].len()];
+            assert_eq!(welded.iter().copied().collect::<std::collections::HashSet<_>>().len(),8);
+            for (&j,&i) in welded.iter().zip(&indices[part[1].start as usize..part[1].end as usize]){
+                assert_eq!(vertices[j as usize][..3],vertices[i as usize][..3]);
+            }
             for &i in &indices[part[1].start as usize..part[1].end as usize] {
                 let rank = extra[extra.len() - 1 - i as usize];
                 assert!(rank < p.count);
@@ -803,6 +1132,36 @@ mod tests {
             assert_eq!(frame.posed_parts(), 2);
             assert_eq!(frame.geometry_triangles(&models), expected + 12);
         }
+        // Exhausting slots doesn't restart an action or return to its
+        // standing pose. Both members of a pair cover the same pixels.
+        let mut c = frame.begin(&models, camera, [1600, 1000])?;
+        let near = Pose {
+            rotation: Quat::IDENTITY,
+            translation: Vec3::splat(-0.25),
+        };
+        assert!(c.assemble(0, 1, unit(1.), Vec2::ZERO, 1, 2, |p| {
+            p.shadow_only(|p| p.place(3, near.into()));
+            p.place(7, near.into());
+        }));
+        let parts = &frame.batches[1].pieces;
+        assert_eq!(parts[3][1][0].bin, 2);
+        assert_eq!(parts[7][1][0].bin, 1);
+        let mut c = frame.begin(&models, camera, [1600, 1000])?;
+        let sample = RigBlend {
+            at: DVec3::X * 1.25, motion: Blend::single(4.25), transition: None, weight: 0.375,
+        };
+        let bone = Pose { rotation: Quat::IDENTITY, translation: Vec3::ZERO };
+        assert!(c.assemble_blended(0, 1, unit(1.), Vec2::ZERO, 1, 1., 2, Some(sample),
+            |p| { p.place(3, bone.into()); p.place(7, bone.into()); }));
+        assert!(!c.assemble_blended(0, 1, unit(1.), Vec2::ZERO, 1, 1., 2, Some(sample), |_| panic!()));
+        let batch = &frame.batches[0];
+        let assembled = &batch.assembled[0];
+        let [mixed, full] = &batch.geometry[..] else { panic!() };
+        assert_eq!(mixed.motion, full.motion);
+        assert_eq!(mixed.position, [1.25, 0., 0.]);
+        assert_eq!(assembled.gradient & (TIER_SHARE|TIER_SECOND), (6<<16)|TIER_SECOND);
+        assert_eq!(mixed.gradient & (TIER_SHARE|TIER_SECOND), 6<<16);
+        assert!(frame.may_fade(mixed) && frame.may_fade(assembled) && !frame.may_fade(full));
         // Two recoloured pieces share one slot. Empty callbacks consume
         // no slots, in particular when an attachment is invisible.
         models[0].reserve_poses(3, 0.)?;

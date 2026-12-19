@@ -183,6 +183,21 @@ impl Traffic {
         iterations: usize,
         space: &[Vec2],
     ) {
+        self.resolve_contacts(steps, iterations, space, |_, _, _| {});
+    }
+
+    /// As [Self::resolve_with_clearance], also report each first-pass
+    /// contact *after* attempts to steer clear. The vector points away
+    /// from the second participant, with length equal to their closing
+    /// distance along the contact normal in this step. Solver repairs
+    /// of an existing overlap at rest do not produce impacts.
+    pub fn resolve_contacts(
+        &mut self,
+        steps: &mut [Step],
+        iterations: usize,
+        space: &[Vec2],
+        mut touch: impl FnMut(usize, usize, Vec2),
+    ) {
         if steps.is_empty() {
             return;
         }
@@ -300,6 +315,16 @@ impl Traffic {
                 } else {
                     a.forward.perp() * range
                 };
+                if pass == 0 {
+                    let separation = a.at - b.at;
+                    let normal = d.try_normalize().or_else(|| separation.try_normalize());
+                    if let Some(n) = normal {
+                        let closing = (separation - d).dot(n);
+                        if closing > 0. {
+                            touch(i as usize, j as usize, n * closing);
+                        }
+                    }
+                }
                 settled &= push.length_squared() < 0.000004;
                 // In the same file, let the follower brake. Splitting
                 // the correction pushes a queue forward into a blockage
@@ -331,6 +356,29 @@ impl Traffic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn contact_reports_relative_motion_once_in_world_space() {
+        let mut steps = [walk(0., 1.), walk(0.72, -1.)];
+        for s in &mut steps {
+            s.low.y = 0.;
+            s.high.y = 0.;
+        }
+        let mut contacts = Vec::new();
+        let mut traffic = Traffic::default();
+        traffic.resolve_contacts(&mut steps, 6, &[], |i, j, impulse| {
+            assert!(impulse.dot(steps_at(i) - steps_at(j)) > 0.);
+            contacts.push(impulse.length());
+        });
+        fn steps_at(i: usize) -> Vec2 {
+            Vec2::X * (i as f32 * 0.72)
+        }
+        assert_eq!(contacts.len(), 1);
+        assert!((contacts[0] - 0.278).abs() < 1e-5);
+        steps[1].at.x = 0.4;
+        for s in &mut steps { s.travel = Vec2::ZERO; }
+        traffic.resolve_contacts(&mut steps, 6, &[], |_, _, _| panic!("stationary pair"));
+    }
+
     #[test]
     fn limits_the_wrong_way_round_meet_in_the_middle() {
         // Two walkers abreast, close enough to push each other. One

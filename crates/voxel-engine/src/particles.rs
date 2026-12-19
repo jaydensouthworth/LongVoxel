@@ -594,8 +594,8 @@ impl ParticleRenderer {
         }
     }
 
-    /// Start an independent timeline with the current pipelines. Used only
-    /// at playtest boundaries, after prior draws have retired.
+    /// Start an independent scene or playtest with the current pipelines.
+    /// Retire prior draws before clearing their state and effect indices.
     pub fn restart(&mut self, gpu: &Gpu) -> Result<()> {
         unsafe { gpu.device.device_wait_idle()?; }
         gpu.one_shot(|d, cb| unsafe {

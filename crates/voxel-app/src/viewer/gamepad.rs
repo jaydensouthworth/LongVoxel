@@ -1,7 +1,7 @@
 //! Physical gamepad controls share the project's action bindings with keys and mouse buttons.
 use serde::Deserialize;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
 pub enum PadControl {
     South,
@@ -29,6 +29,10 @@ pub enum PadControl {
     RightStickRight,
     RightStickUp,
     RightStickDown,
+}
+
+impl PadControl {
+    pub(crate) const COUNT: usize = PadControl::RightStickDown as usize + 1;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

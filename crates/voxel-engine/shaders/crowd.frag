@@ -24,13 +24,7 @@ void main() {
     // Opposite samples at half opacity. All parts of an obscuring
     // figure use the same coverage without punching holes in the image.
     int both = int(coverage+.5);
-    int level = both & 7;
-    // Changing over to its distant view, a mesh is drawn on its share
-    // of the samples and the view on the rest (crowd_far.frag, by the
-    // same count). Sixteenths: quarters of a pixel's four samples, and
-    // quarters again over each two by two pixels.
-    level = min(level,tierSamples(both>>3));
-    gl_SampleMask[0] = (0xfb910 >> (level*4)) & 15;
+    gl_SampleMask[0] = coveredSamples(both);
 #endif
     // A figure is made of voxels and is lit as the world's voxels
     // are, face by face, for as long as a face can be seen. Lit as

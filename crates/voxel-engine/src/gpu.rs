@@ -24,6 +24,8 @@ pub struct Gpu {
     /// Optional inline triangle queries. Voxel traversal uses the same
     /// compute shaders on every adapter.
     pub(crate) triangle_queries: Option<ash::khr::acceleration_structure::Device>,
+    /// Optional accelerated path for dense skinned surfaces.
+    pub(crate) clusters: Option<ash::ext::mesh_shader::Device>,
     pub entry: ash::Entry,
     pub instance: ash::Instance,
     pub pdev: vk::PhysicalDevice,
@@ -32,6 +34,7 @@ pub struct Gpu {
     pub qfi: u32,
     pub props: vk::PhysicalDeviceProperties,
     pub cmd_pool: vk::CommandPool,
+    pub wave: Option<(vk::Queue, vk::CommandPool)>,
     pipelines: pipeline_cache::Cache,
     pub(crate) mesh_programs: crate::bodies::MeshPrograms,
     buffers: ManuallyDrop<Buffers>,
@@ -177,6 +180,25 @@ impl Gpu {
                 dev_exts.push(ash::khr::fragment_shading_rate::NAME.as_ptr());
             }
 
+            let mut mesh_on = vk::PhysicalDeviceMeshShaderFeaturesEXT::default().mesh_shader(true);
+            let clusters = if supports(ash::ext::mesh_shader::NAME) && std::env::var_os("LV_NO_MESH_SHADERS").is_none() {
+                let mut feature = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+                let mut group = vk::PhysicalDeviceSubgroupProperties::default();
+                let mut mesh = vk::PhysicalDeviceMeshShaderPropertiesEXT::default();
+                instance.get_physical_device_features2(pdev,
+                    &mut vk::PhysicalDeviceFeatures2::default().push_next(&mut feature));
+                instance.get_physical_device_properties2(pdev,
+                    &mut vk::PhysicalDeviceProperties2::default().push_next(&mut group).push_next(&mut mesh));
+                feature.mesh_shader!=0 && group.subgroup_size==32 &&
+                    group.supported_stages.contains(vk::ShaderStageFlags::MESH_EXT) &&
+                    group.supported_operations.contains(vk::SubgroupFeatureFlags::BALLOT|vk::SubgroupFeatureFlags::VOTE) &&
+                    mesh.max_mesh_work_group_count[0]>=65535 && mesh.max_mesh_work_group_count[1]>=65535 &&
+                    mesh.max_mesh_work_group_total_count>=4194304 && mesh.max_mesh_output_vertices>=64 &&
+                    mesh.max_mesh_output_primitives>=64 && mesh.max_mesh_output_components>=36 &&
+                    mesh.max_mesh_work_group_invocations>=32 && mesh.max_mesh_work_group_size[0]>=32 &&
+                    mesh.max_mesh_shared_memory_size>=1024 && mesh.max_mesh_output_memory_size>=12288
+            }else{false};
+            if clusters {dev_exts.push(ash::ext::mesh_shader::NAME.as_ptr());}
             let mut feats12 = vk::PhysicalDeviceVulkan12Features::default()
                 .buffer_device_address(true)
                 .timeline_semaphore(true)
@@ -192,16 +214,25 @@ impl Gpu {
                 // (what `discard` in a fragment shader compiles to)
                 .shader_demote_to_helper_invocation(true)
                 .maintenance4(true);
+            let support = instance.get_physical_device_features(pdev);
             let feats = vk::PhysicalDeviceFeatures::default()
+                .geometry_shader(support.geometry_shader!=0)
+                .multi_draw_indirect(support.multi_draw_indirect!=0)
                 .shader_int64(true)
                 .shader_int16(true)
                 // (r16f storage images: the per-pixel stamps)
                 .shader_storage_image_extended_formats(true);
 
             let prios = [1.0f32];
-            let qinfos = [vk::DeviceQueueCreateInfo::default()
+            let mut qinfos = vec![vk::DeviceQueueCreateInfo::default()
                 .queue_family_index(qfi)
                 .queue_priorities(&prios)];
+            let side = qfams.iter().position(|q|q.queue_flags.contains(vk::QueueFlags::COMPUTE)
+                && !q.queue_flags.contains(vk::QueueFlags::GRAPHICS) && q.timestamp_valid_bits>0)
+                .filter(|_| std::env::var_os("LV_WAVE").is_some()).map(|q|q as u32);
+            if let Some(q)=side {
+                qinfos.push(vk::DeviceQueueCreateInfo::default().queue_family_index(q).queue_priorities(&prios));
+            }
             let mut device_info = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qinfos)
                 .enabled_extension_names(&dev_exts)
@@ -210,6 +241,9 @@ impl Gpu {
                 .push_next(&mut feats13);
             if coarse_shading {
                 device_info = device_info.push_next(&mut rate_on);
+            }
+            if clusters {
+                device_info = device_info.push_next(&mut mesh_on);
             }
             if query_supported {
                 device_info = device_info.push_next(&mut accel_on).push_next(&mut query_on);
@@ -224,6 +258,13 @@ impl Gpu {
                 None,
             )?;
 
+            let wave=if let Some(q)=side {
+                let qi=device.get_device_queue(q,0);
+                let pool=device.create_command_pool(&vk::CommandPoolCreateInfo::default()
+                    .queue_family_index(q).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER),None)?;
+                log::info!("dedicated trace queue {q}");
+                Some((qi,pool))
+            }else{None};
             let allocator = Allocator::new(&AllocatorCreateDesc {
                 instance: instance.clone(),
                 device: device.clone(),
@@ -241,12 +282,14 @@ impl Gpu {
                 mesh_programs: Default::default(),
                 has_budget,
                 validation_enabled: !layers.is_empty(),
+                clusters:clusters.then(||ash::ext::mesh_shader::Device::new(&instance,&device)),
                 triangle_queries: query_supported.then(|| ash::khr::acceleration_structure::Device::new(&instance, &device)),
                 coarse_shading,
                 entry,
                 instance,
                 pdev,
-                buffers: ManuallyDrop::new(Buffers::new(&device, allocator)),
+                buffers: ManuallyDrop::new(Buffers::new(&device, allocator, side.map(|x|[qfi,x]))),
+                wave,
                 device,
                 queue,
                 qfi,
@@ -349,7 +392,9 @@ impl Gpu {
             "invalid dimensions for image {name:?}: {width} × {height} × {depth} (device limit {limit})");
         let result = (|| unsafe {
             let image = self.device.create_image(
-                &vk::ImageCreateInfo::default()
+                &(if let Some(families)=&self.buffers.families {
+                    vk::ImageCreateInfo::default().sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families)
+                } else { vk::ImageCreateInfo::default() })
                     .image_type(image_type)
                     .format(format)
                     .extent(extent)
@@ -687,6 +732,7 @@ impl Drop for Gpu {
             let _ = self.device.device_wait_idle();
             self.mesh_programs.destroy(&self.device);
             self.pipelines.destroy(&self.device, &self.props);
+            if let Some((_,pool)) =self.wave { self.device.destroy_command_pool(pool,None); }
             self.device.destroy_command_pool(self.cmd_pool, None);
             // Join before either the allocator or the logical device goes away.
             drop(self.world_jobs.take());

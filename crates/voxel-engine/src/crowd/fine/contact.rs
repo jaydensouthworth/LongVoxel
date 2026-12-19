@@ -186,6 +186,7 @@ mod tests {
         let mut fine = FineSurface {
             parts: 2,
             replaced: [false; MAX_PARTS],
+            stamps: Vec::new(),
             vertices: Vec::new(),
             indices: Vec::new(),
         };

@@ -88,7 +88,7 @@ layout(binding = 17, r32f) uniform writeonly image2D tNearOut;
 layout(binding = 18, r32f) uniform readonly image2D tNearPrev;
 // last frame's held near depths, carried to where their content is now
 // (see hold.comp)
-layout(binding = 22, r32ui) uniform readonly uimage2D tHold;
+layout(binding = 22, r32ui) uniform uimage2D tHold;
 // pixels to trace out of turn next frame (see holes.comp)
 layout(std430, binding = 20) buffer HolesOut {
     uint holeCountOut;
@@ -368,6 +368,51 @@ float swayMotion(vec3 ro, vec3 dir, float t) {
 
 ivec2 within(ivec2 p, ivec2 hi, ivec2 period) {
     return p + period * (ivec2(lessThan(p, ivec2(0))) - ivec2(greaterThan(p, hi)));
+}
+
+// Motion reprojects nearest depths into tHold. In a fixed view the
+// reprojection is skipped; instead keep a tiny two-layer history at the
+// same address. Each ray says whether it hit the front surface (8 bits).
+// For the foreground keep its colour *without* the distant background
+// (RGB666). Six bits encode the depth behind the edge in logarithmic bins.
+// A freshly revealed surface starts its own sequence. Never reuse a word
+// written by the moving depth pass or another camera.
+void edgeSample(ivec2 p, vec3 cur, float seen, float front, float previous, bool valid) {
+    uint saved = valid ? imageLoad(tHold, p).r : 0u;
+    float limit = front * 1.10 + 1.5;
+    bool changed = previous > limit || front > previous * 1.10 + 1.5;
+    bool nearHit = seen <= limit;
+    uint mask = (saved >> 18u) & 255u;
+    if (changed) mask = 0u;
+    if (!nearHit && mask == 0u) {
+        imageStore(tHold, p, uvec4(0u));
+        return;
+    }
+    uint farCode = saved >> 26u;
+    if (!nearHit || changed) {
+        // At a grazing angle a continuous floor can span both layers.
+        // Its most recent far sample can alternate between the two
+        // sides of an actor on every jitter cycle. Only admit geometry
+        // in front of the closest confirmed background, just as tNear
+        // retains the closest foreground. A moving view, an invalidated
+        // surface or a newly established front starts a fresh interval.
+        float behind = changed ? max(previous,front) : seen;
+        uint code = uint(clamp(log2(max(behind * (2. * VOXEL_M),1.)) * 5., 1., 63.));
+        farCode = changed || farCode == 0u ? code : min(farCode,code);
+    }
+    uint rgb = saved & 0x3ffffu;
+    if (nearHit) {
+        vec3 colour = cur;
+        if (mask != 0u && mask != 255u) {
+            vec3 c = vec3((uvec3(rgb) >> uvec3(0,6,12)) & 63u) * (1./63.);
+            colour = mix(c, cur, 1. / float(1 + bitCount(mask & 127u)));
+        }
+        uvec3 c = uvec3(clamp(colour, 0., 1.) * 63. + .5);
+        rgb = c.x | (c.y<<6u) | (c.z<<12u);
+    }
+    mask = saved == 0u ? 255u : ((mask<<1u) & 255u) | uint(nearHit);
+    if (mask == 255u) farCode = 0u;
+    imageStore(tHold, p, uvec4(rgb | (mask<<18u) | (farCode<<26u)));
 }
 
 // An exponential mean stays phase dependent even after it converges.
@@ -913,6 +958,15 @@ void main() {
     } else {
         keep = tEst; // nothing known: the neighbours' nearest, unconfirmed
         keepAge = NEAR_EXPIRED;
+    }
+    if ((pc.localLights.w & 16u) != 0u) {
+        bool ready = (pc.localLights.w & 32u) != 0u;
+        if (pattern) {
+            edgeSample(ip, imageLoad(rayColor, gbufCell(pix)).rgb, seen, keep, held,
+                       ready && !discardHeld && age < NEAR_HOLD);
+        } else if (!ready || discardHeld) {
+            imageStore(tHold, ip, uvec4(0u));
+        }
     }
     imageStore(tNearOut, ip,
                vec4(uintBitsToFloat((floatBitsToUint(max(keep, 0.0)) & ~NEAR_AGE_MASK) | keepAge)));

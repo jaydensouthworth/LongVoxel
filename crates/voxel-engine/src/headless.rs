@@ -13,6 +13,44 @@ use anyhow::{Context as _, Result};
 use ash::vk;
 use gpu_allocator::MemoryLocation;
 
+
+// Temporary conformance adapter: the same two queues as a windowed frame.
+fn check_wave(gpu:&Gpu,record:impl FnOnce(&ash::Device,vk::CommandBuffer,vk::CommandBuffer,vk::CommandBuffer,vk::CommandBuffer))->Result<()> {
+    let Some((queue,pool))=gpu.wave else{return gpu.one_shot(|d,cb|record(d,cb,cb,cb,cb));};
+    let d=&gpu.device;
+    unsafe {
+        let add=|pool|->Result<vk::CommandBuffer>{
+            let cb=d.allocate_command_buffers(&vk::CommandBufferAllocateInfo::default().command_pool(pool)
+                .level(vk::CommandBufferLevel::PRIMARY).command_buffer_count(1))?[0];
+            d.begin_command_buffer(cb,&vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
+            Ok(cb)
+        };
+        let warm=add(gpu.cmd_pool)?;
+        let scene=add(pool)?;
+        let vis=add(gpu.cmd_pool)?;
+        let sem=||d.create_semaphore(&vk::SemaphoreCreateInfo::default(),None);
+        let ready=sem()?;
+        let done=sem()?;
+        gpu.one_shot(|d,post|{
+            record(d,warm,scene,vis,post);
+            for cb in [warm,scene,vis]{d.end_command_buffer(cb).unwrap();}
+            let sema=|s|vk::SemaphoreSubmitInfo::default().semaphore(s).stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS);
+            let issue=|q,b,src:&[vk::SemaphoreSubmitInfo],dst:&[vk::SemaphoreSubmitInfo]|{
+                d.queue_submit2(q,&[vk::SubmitInfo2::default().command_buffer_infos(&[vk::CommandBufferSubmitInfo::default().command_buffer(b)])
+                    .wait_semaphore_infos(src).signal_semaphore_infos(dst)], vk::Fence::null()).unwrap();
+            };
+            issue(gpu.queue,warm,&[],&[sema(ready)]);
+            issue(queue,scene,&[sema(ready)],&[sema(done)]);
+            issue(gpu.queue,vis,&[],&[]);
+            d.queue_submit2(gpu.queue,&[vk::SubmitInfo2::default().wait_semaphore_infos(&[sema(done)])],vk::Fence::null()).unwrap();
+        })?;
+        d.free_command_buffers(gpu.cmd_pool,&[warm,vis]);
+        d.free_command_buffers(pool,&[scene]);
+        for s in [ready,done]{d.destroy_semaphore(s,None);}
+    }
+    Ok(())
+}
+
 pub struct HeadlessRenderer {
     pub inner: TraceRenderer,
     readback: Buffer,
@@ -357,14 +395,20 @@ impl HeadlessRenderer {
         let sheet = &self.sheet;
         let inner = &mut self.inner;
         let mut recorded: Result<usize> = Ok(0);
-        gpu.one_shot(|d, cb| {
+        check_wave(gpu,|d, cb,scene,vis,post| {
             gas.record_sends(d, cb, gas_parity);
             sheet.record_sends(d, cb, gas_parity);
-            recorded = inner.record_scene(d, cb, setup, true, Some(bodies), |parity, set| {
+            bodies.set_mode(gas_parity, if gpu.wave.is_some(){2}else{0});
+            recorded = inner.record_paired(d, scene, setup, true, Some(bodies), Some((cb,post)), |parity, set| {
                 particles.record_sim(d, cb, set, parity, frame, &draws);
                 over.record_beside(d, cb, set, parity);
             });
             if let Ok(parity) = recorded {
+                if cb!=post {
+                    let extent=vk::Extent2D{width:inner.width,height:inner.height};
+                    bodies.launch_view(d,vis,inner.frame_set(parity),parity,vk::Rect2D::default().extent(extent));
+                }
+                let cb=post;
                 inner.timed_effects(d, cb, parity, true, |mark| {
                     let size = vk::Extent2D { width: inner.width, height: inner.height };
                     overlay(d, cb, inner.output().raw, size, present, &over, hud, detail, inner.frame_set(parity), parity, mark)

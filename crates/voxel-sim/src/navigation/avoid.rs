@@ -22,6 +22,8 @@
 //! are never relaxed. All coordinates are metres and metres a second in
 //! one flat frame.
 use glam::Vec2;
+mod openings;
+pub use openings::Openings;
 
 /// Velocities `v` with `direction.perp_dot(point - v) <= 0` are allowed:
 /// those to the left of the line through `point` along `direction`.

@@ -26,7 +26,7 @@
 //! submission that enters a few passes the place where the present after
 //! it then stalls: with rows of 16 semaphores, six times over in a draw,
 //! 18 stalls of 73 still fell in the present straight after (a walk in
-//! the city, 48 s, the same count in four runs), and with rows of 48,
+//! a market town, 48 s, the same count in four runs), and with rows of 48,
 //! 36 of 81. A submission that waits for 128 semaphores asks for more
 //! room than the present does: of 76 stalls it drew 75, each with the
 //! first one sent, and the last came before the beat was known.
@@ -56,7 +56,7 @@ pub(super) const ROOM_S: f32 = 0.0012;
 
 /// How many draws before the expected stall the decoys first begin.
 /// What else enters the ring brings a stall forward by up to thirty
-/// draws (a flight over the city, 2026-12-16: 139 to 171 draws from
+/// draws (a flight over a market town, 2026-12-16: 139 to 171 draws from
 /// one to the next, left alone, at six entries a frame).
 const EARLY: u32 = 24;
 

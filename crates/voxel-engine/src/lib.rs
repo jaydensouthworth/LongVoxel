@@ -69,9 +69,23 @@ pub mod shaders {
     pub const RESOLVE: &[u8] =
         include_bytes!(concat!(env!("OUT_DIR"), "/resolve.comp.spv"));
     pub const BODY_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/bodylight.comp.spv"));
+    pub const CROWD_KEYS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_keys.vert.spv"));
+    pub const CROWD_KEY_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_key.frag.spv"));
+    pub const CROWD_COMPACT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_compact.vert.spv"));
+    pub const CROWD_RECEIVERS:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/crowd_receivers.comp.spv"));
+    pub const CROWD_Z: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_z.comp.spv"));
+    pub const CROWD_TRIM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_trim.comp.spv"));
     pub const CROWD_DEPTH: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_depth.comp.spv"));
+    pub const CROWD_JOINTS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_joints.comp.spv"));
+    pub const CROWD_CORNERS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_corners.comp.spv"));
     pub const CROWD_SAMPLE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_sample.comp.spv"));
     pub const CROWD_LIGHT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_light.comp.spv"));
+    pub const CROWD_WINDOW: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_window.vert.spv"));
+    pub const CROWD_CLUSTER_FRAG:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/crowd_cluster.frag.spv"));
+    pub const CROWD_MASK:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/crowd_mask.mesh.spv"));
+    pub const CROWD_MASK_FRAG:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/crowd_mask.frag.spv"));
+    pub const CROWD_GATHER:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/crowd_gather.vert.spv"));
+    pub const CROWD_CLUSTER:&[u8]=include_bytes!(concat!(env!("OUT_DIR"),"/crowd.mesh.spv"));
     pub const CROWD_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd.vert.spv"));
     pub const CROWD_CAST: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_cast.vert.spv"));
     pub const CROWD_REFINED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_receive.vert.spv"));
@@ -80,10 +94,13 @@ pub mod shaders {
     pub const CROWD_OPAQUE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_opaque.frag.spv"));
     pub const CROWD_OPAQUE_RECEIVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_opaque_receive.frag.spv"));
     pub const CROWD_RESOLVE_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_resolve.vert.spv"));
+    pub const CROWD_RESOLVE_CACHED: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_cached.frag.spv"));
     pub const CROWD_RESOLVE_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_resolve.frag.spv"));
     pub const CROWD_FAR_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far.vert.spv"));
     pub const CROWD_FAR_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far.frag.spv"));
     pub const CROWD_FAR_COVERAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_far_coverage.frag.spv"));
+    pub const CROWD_UNDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_under.frag.spv"));
+    pub const CROWD_LIVE_UNDER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_live_under.frag.spv"));
     pub const CROWD_LIVE_GROUND: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_live_ground.frag.spv"));
     pub const CROWD_GROUND_VERT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_ground.vert.spv"));
     pub const CROWD_GROUND_FRAG: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/crowd_ground.frag.spv"));

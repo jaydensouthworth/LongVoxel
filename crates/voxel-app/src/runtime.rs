@@ -17,6 +17,9 @@ pub use winit::{
     keyboard::{KeyCode, ModifiersState},
 };
 
+mod pad;
+pub use crate::viewer::gamepad::PadControl;
+pub use pad::Gamepad;
 mod transition;
 pub(crate) use transition::{Accept, Prepare, Request};
 pub use transition::{ActorSet, Arrival, Destination, Loading};
@@ -49,6 +52,7 @@ pub struct Controls {
     keys: HashSet<KeyCode>,
     buttons: HashSet<MouseButton>,
     pub events: Vec<Input>,
+    pub pad: Gamepad,
     /// Coordinates relative to the overlay in physical pixels.
     pub pointer: Option<Vec2>,
     /// Raw mouse movement while captured.
@@ -68,6 +72,7 @@ impl Controls {
     fn finish(&mut self) {
         self.motion = Vec2::ZERO;
         self.events.clear();
+        self.pad.finish();
     }
 
     fn focus(&mut self, focused: bool) {
@@ -78,6 +83,7 @@ impl Controls {
             self.modifiers = ModifiersState::empty();
             self.pointer = None;
             self.finish();
+            self.pad.cancel();
         }
         self.events.push(Input::Focus(focused));
     }
@@ -234,6 +240,13 @@ pub struct Hud<'a> {
 
 pub trait Game: 'static {
     fn title(&self) -> &str;
+    /// Desired spare device bytes for overlapping an incoming scene
+    /// with the active one. Limits adaptive initial detail and optional
+    /// streaming growth without changing the live streaming target.
+    /// Games with a single persistent scene can use the default.
+    fn transition_headroom(&self) -> u64 {
+        0
+    }
     /// Called once, before building the first world.
     fn start(&mut self, _scene: &mut Scene) -> Result<Option<Actors>> {
         Ok(None)

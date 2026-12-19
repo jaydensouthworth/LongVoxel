@@ -42,7 +42,7 @@ vec3 reflectedMeshLight(MeshHit hit, vec3 relative) {
     }
     if (direct > 0. && (bodyBlocksRay(relative, pc.sun.xyz, 1e30, ~0u)
             || meshBlocks(relative, pc.sun.xyz, 1e30))) direct = 0.;
-    vec3 light = pc.sunColor.rgb * direct + skyAmbient(n) * sky + pc.ambDown.rgb * (0.55 * (1. - sky));
+    vec3 light = pc.sunColor.rgb * direct + surfaceAmbient(n,sky,false);
     if (bodyPointLights && pc.localLights.x > 0u)
         light += sampleBodyLocalLights(pos, n, false, relative, ~0u);
     return hit.colour * light;

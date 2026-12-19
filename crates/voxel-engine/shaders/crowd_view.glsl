@@ -86,12 +86,13 @@ void main() {
 #ifdef CROWD_SHADOW
     // The distant view of a figure whose mesh is drawn as well: the
     // mesh casts the figure's shadow.
-    if ((u.gradient & (1u<<20u)) != 0u) {
+    if ((u.gradient & ((1u<<20u)|1u)) == (1u<<20u)) {
         gl_Position = vec4(0.,0.,-1.,1.);
         return;
     }
     vec3 toward = pc.sun.xyz;
-    vec2 slope = unpackSnorm2x16(u.gradient & ~(1u | (31u<<16u)));
+    uint flags = (u.motion & 0xc0000000u)==0x40000000u ? 0x007f00ffu : 1u;
+    vec2 slope = unpackSnorm2x16(u.gradient & ~(flags | (31u<<16u)));
     vec3 normal = vec3(-slope.x, 1., -slope.y);
     floorPlane = vec4(normal, -dot(normal,u.position));
     skyOpen = 1.;
@@ -152,8 +153,7 @@ void main() {
         float size = sunFootprint(center,extent);
         if (directCaster() && pc.sun.y>0. && (!mesh || size >= SUN_EXACT+2.*SUN_GUARD)) {
             uint index = uint(gl_InstanceIndex);
-            uint word = vertexHeight==0. ? index : priorSunIndex(index);
-            visibility = uintBitsToFloat(sunlight[word]);
+            visibility = unpackUnorm2x16(sunlight[priorSunIndex(index)])[uint(vertexHeight)];
         } else if (mesh && size < SUN_EXACT) {
             float y = vertexHeight==0. ? -dy : dy;
             visibility = unitWindowSun(uint(gl_InstanceIndex),center + vec3(0.,y,0.),center,extent);
@@ -167,4 +167,13 @@ void main() {
 #endif
     }
     gl_Position = projectPoint(relative);
+#ifdef CROWD_SHADOW
+    // A ray through the centre plane reaches the near side of the
+    // receiver slab at fraction (d-0.2)/d of its forward depth. Bias
+    // the raster depth to that bound for conservative early rejection.
+    float eyeGap=abs(floorPlane.w);
+    float ratio=length(vec3(pc.params.x*pc.params.y,pc.params.x,1.));
+    gl_Position.z=eyeGap>.21+BODY_NEAR*ratio*length(normal)
+        ? BODY_NEAR*(eyeGap+.002)/(eyeGap-.206):gl_Position.w;
+#endif
 }

@@ -1,0 +1,37 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+layout(set=2,binding=0) uniform texture2DMS ids;
+layout(local_size_x=16,local_size_y=8) in;
+layout(push_constant) uniform View {vec2 target; vec2 origin;} cp;
+layout(std430,set=1,binding=3) buffer Flags {uint mask[];};
+
+void markFace(uint id) {
+    atomicOr(mask[id>>5u],1u<<(id&31u));
+}
+
+void main() {
+    ivec2 delta=ivec2(gl_GlobalInvocationID.xy);
+    bool valid=all(lessThan(delta,ivec2(cp.target)));
+    ivec2 p=ivec2(cp.origin)+min(delta,ivec2(cp.target)-1);
+    uvec4 s;
+    for(int i=0;i<4;i++) s[i]=packUnorm4x8(texelFetch(ids,p,i));
+
+    // A close facet often occupies many lanes. Let only earlier lanes
+    // absorb a duplicate. For each ID the lowest occupied lane must
+    // survive, independent of the mapping of lanes to pixels. Run all
+    // the shuffles even on a partial tile, where zero denotes no face.
+    uint lane=gl_SubgroupInvocationID;
+    uint a=valid?s.x:0u;
+    uint x=subgroupShuffleXor(a,1u);
+    uint y=subgroupShuffleXor(a,16u);
+    uint z=subgroupShuffleXor(a,2u);
+    uint w=subgroupShuffleXor(a,4u);
+    if (a!=0u && ((lane&1u)==0u || a!=x) && ((lane&16u)==0u || a!=y) &&
+                 ((lane&2u)==0u || a!=z) && ((lane&4u)==0u || a!=w)) markFace(a);
+    if (!valid) return;
+    if (s.y!=0u && s.y!=a) markFace(s.y);
+    if (s.z!=0u && s.z!=a && s.z!=s.y) markFace(s.z);
+    if (s.w!=0u && s.w!=a && s.w!=s.y && s.w!=s.z) markFace(s.w);
+}

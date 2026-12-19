@@ -85,7 +85,7 @@ impl Attachment {
                     .aspect_mask(self.aspect),
             );
         if start {
-            b.src_stage_mask(stage | S::FRAGMENT_SHADER)
+            b.src_stage_mask(stage | S::FRAGMENT_SHADER | S::COMPUTE_SHADER)
                 .src_access_mask(write | A::SHADER_SAMPLED_READ)
                 .old_layout(L::UNDEFINED)
                 .dst_stage_mask(stage)
@@ -95,7 +95,7 @@ impl Attachment {
             b.src_stage_mask(stage)
                 .src_access_mask(write)
                 .old_layout(self.layout)
-                .dst_stage_mask(S::FRAGMENT_SHADER)
+                .dst_stage_mask(S::FRAGMENT_SHADER | S::COMPUTE_SHADER)
                 .dst_access_mask(A::SHADER_SAMPLED_READ)
                 .new_layout(L::SHADER_READ_ONLY_OPTIMAL)
         }
@@ -114,15 +114,24 @@ impl Attachment {
 }
 
 pub(super) struct Layer {
+    // Cache of the first terrain-tested sample. Only large crowds can
+    // amortise a screen-sized dispatch over the taps in crease().
+    receivers: Option<Image>,
+    contact: vk::Pipeline,
     color: Image,
     depth: Image,
     pool: vk::DescriptorPool,
     set_layout: vk::DescriptorSetLayout,
-    set: vk::DescriptorSet,
+    pub(super) set: vk::DescriptorSet,
+    pub(super) underlay: vk::PipelineLayout,
     pub(super) layout: vk::PipelineLayout,
 }
 
 impl Layer {
+    fn scratch(gpu:&mut Gpu,extent:vk::Extent2D)->Result<Image>{
+        gpu.create_storage_image("crowd-early",extent.width,extent.height,
+            vk::Format::R32_SFLOAT,vk::ImageUsageFlags::STORAGE|vk::ImageUsageFlags::SAMPLED)
+    }
     fn images(gpu: &mut Gpu, extent: vk::Extent2D) -> Result<(Image, Image)> {
         let color = COLOUR.allocate(gpu, extent)?;
         match DEPTH.allocate(gpu, extent) {
@@ -134,7 +143,7 @@ impl Layer {
         }
     }
 
-    pub(super) fn new(gpu: &mut Gpu, target: &Image) -> Result<Option<Self>> {
+    pub(super) fn new(gpu: &mut Gpu, target: &Image, base: [vk::DescriptorSetLayout; 2], cache:bool) -> Result<Option<Self>> {
         if !COLOUR.supported(gpu) || !DEPTH.supported(gpu) {
             return Ok(None);
         }
@@ -146,34 +155,58 @@ impl Layer {
             },
         )?;
         let mut layer = Self {
+            receivers: None,
+            contact: vk::Pipeline::null(),
             color,
             depth,
             pool: vk::DescriptorPool::null(),
             set_layout: vk::DescriptorSetLayout::null(),
             set: vk::DescriptorSet::null(),
+            underlay: vk::PipelineLayout::null(),
             layout: vk::PipelineLayout::null(),
         };
-        if let Err(e) = layer.descriptors(&gpu.device) {
+        if let Err(e) = layer.descriptors(&gpu.device, base) {
             layer.destroy(gpu);
             return Err(e);
+        }
+        if cache {
+            let extent = vk::Extent2D { width: target.width, height: target.height };
+            // This cache is optional. Under memory pressure use the
+            // exact same tests directly in the normal resolve.
+            if let Ok(image)=Self::scratch(gpu,extent) {
+                layer.receivers = Some(image);
+                layer.contact=match super::BodyRenderer::compute(&gpu.compiler(),layer.layout,crate::shaders::CROWD_RECEIVERS,None){
+                    Ok(p)=>p,
+                    Err(e)=>{layer.destroy(gpu);return Err(e);}
+                };
+            }
         }
         layer.update(&gpu.device);
         Ok(Some(layer))
     }
 
-    fn descriptors(&mut self, d: &ash::Device) -> Result<()> {
+    fn descriptors(&mut self, d: &ash::Device, base: [vk::DescriptorSetLayout; 2]) -> Result<()> {
         let ty = vk::DescriptorType::SAMPLED_IMAGE;
-        let bindings = [0, 1].map(|i| {
+        let bindings = [0, 1, 2, 3].map(|i| {
             vk::DescriptorSetLayoutBinding::default()
                 .binding(i)
                 .descriptor_count(1)
-                .descriptor_type(ty)
-                .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+                .descriptor_type(if i==3{vk::DescriptorType::STORAGE_IMAGE}else{ty})
+                .stage_flags(vk::ShaderStageFlags::FRAGMENT | vk::ShaderStageFlags::COMPUTE)
         });
-        let size = [vk::DescriptorPoolSize::default().ty(ty).descriptor_count(2)];
+        let size = [vk::DescriptorPoolSize::default().ty(ty).descriptor_count(3),vk::DescriptorPoolSize::default().ty(vk::DescriptorType::STORAGE_IMAGE).descriptor_count(1)];
         unsafe {
             self.set_layout = d.create_descriptor_set_layout(
                 &vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings),
+                None,
+            )?;
+            // Keep sets zero and one compatible with a normal body pass.
+            // Ground projections can then read the finished coverage layer.
+            self.underlay = d.create_pipeline_layout(
+                &vk::PipelineLayoutCreateInfo::default()
+                    .set_layouts(&[base[0], base[1], self.set_layout])
+                    .push_constant_ranges(&[vk::PushConstantRange::default()
+                        .stage_flags(super::STAGES).size(128)]),
                 None,
             )?;
             let layouts = [self.set_layout];
@@ -181,7 +214,7 @@ impl Layer {
                 &vk::PipelineLayoutCreateInfo::default()
                     .set_layouts(&layouts)
                     .push_constant_ranges(&[vk::PushConstantRange {
-                        stage_flags: vk::ShaderStageFlags::FRAGMENT,
+                        stage_flags: vk::ShaderStageFlags::FRAGMENT|vk::ShaderStageFlags::COMPUTE,
                         offset: 0,
                         size: 20,
                     }]),
@@ -203,24 +236,42 @@ impl Layer {
     }
 
     fn update(&self, d: &ash::Device) {
-        let images = [self.color.view, self.depth.view].map(|view| {
+        let cached=self.receivers.as_ref().map_or(vk::ImageView::null(),|img|img.view);
+        let mut images = [self.color.view, self.depth.view,cached,cached].map(|view| {
             vk::DescriptorImageInfo::default()
                 .image_view(view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
         });
-        let writes = [0, 1].map(|i| {
+        images[3].image_layout=vk::ImageLayout::GENERAL;
+        let writes = [0, 1,2,3].map(|i| {
             vk::WriteDescriptorSet::default()
                 .dst_set(self.set)
                 .dst_binding(i as u32)
-                .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                .descriptor_type(if i==3{vk::DescriptorType::STORAGE_IMAGE}else{vk::DescriptorType::SAMPLED_IMAGE})
                 .image_info(&images[i..=i])
         });
         unsafe {
-            d.update_descriptor_sets(&writes, &[]);
+            let n=if self.receivers.is_some(){4}else{2};
+            d.update_descriptor_sets(&writes[..n], &[]);
         }
     }
 
     pub(super) fn resize(&mut self, gpu: &mut Gpu, extent: vk::Extent2D) -> Result<()> {
+        if self.receivers.is_some() {
+            // The main layer may temporarily keep its old extent if
+            // growth fails. Its old viewport must still fit the cache.
+            let desired=vk::Extent2D{
+                width: extent.width.max(self.color.width),
+                height: extent.height.max(self.color.height),
+            };
+            if self.receivers.as_ref().is_some_and(|cache|
+                cache.width < desired.width || cache.height < desired.height) {
+                let cache=Self::scratch(gpu,desired)?;
+                let old=self.receivers.replace(cache).unwrap();
+                self.update(&gpu.device);
+                gpu.destroy_image(old);
+            }
+        }
         // During growth the new colour target can also serve the old
         // viewport. Release the old colour before allocating 4x depth.
         if extent.width >= self.color.width && extent.height >= self.color.height {
@@ -257,7 +308,16 @@ impl Layer {
     }
 
     pub(super) fn begin(&self, d: &ash::Device, cb: vk::CommandBuffer, area: vk::Rect2D) {
-        self.transition(d, cb, true);
+        self.start(d,cb,area,false);
+    }
+
+    pub(super) fn start(&self,d:&ash::Device,cb:vk::CommandBuffer,area:vk::Rect2D,keep:bool) {
+        let mut depth=DEPTH.clear(&self.depth);
+        if keep{
+            let barriers=[COLOUR.barrier(&self.color,true),DEPTH.barrier(&self.depth,true).old_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
+            unsafe{d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&barriers));}
+            depth=depth.load_op(vk::AttachmentLoadOp::LOAD);
+        }else{self.transition(d, cb, true);}
         unsafe {
             d.cmd_begin_rendering(
                 cb,
@@ -265,7 +325,7 @@ impl Layer {
                     .render_area(area)
                     .layer_count(1)
                     .color_attachments(&[COLOUR.clear(&self.color)])
-                    .depth_attachment(&DEPTH.clear(&self.depth)),
+                    .depth_attachment(&depth),
             );
             d.cmd_set_viewport(
                 cb,
@@ -290,6 +350,31 @@ impl Layer {
         self.transition(d, cb, false);
     }
 
+    pub(super) fn has_cache(&self) -> bool {self.receivers.is_some()}
+
+    pub(super) fn prepare_depth(&self,d:&ash::Device,cb:vk::CommandBuffer,area:[f32;4]){
+        use vk::{AccessFlags2 as A,ImageLayout as L,PipelineStageFlags2 as S};
+        let Some(receivers)=&self.receivers else{return;};
+        let range=vk::ImageSubresourceRange::default().aspect_mask(vk::ImageAspectFlags::COLOR)
+          .level_count(1).layer_count(1);
+        let b=vk::ImageMemoryBarrier2::default().image(receivers.raw).subresource_range(range);
+        let start=b.src_stage_mask(S::COMPUTE_SHADER|S::FRAGMENT_SHADER)
+           .src_access_mask(A::SHADER_SAMPLED_READ|A::SHADER_STORAGE_WRITE)
+           .old_layout(L::UNDEFINED).new_layout(L::GENERAL)
+           .dst_stage_mask(S::COMPUTE_SHADER).dst_access_mask(A::SHADER_STORAGE_WRITE);
+        let stop=b.src_stage_mask(S::COMPUTE_SHADER).src_access_mask(A::SHADER_STORAGE_WRITE)
+           .old_layout(L::GENERAL).new_layout(L::SHADER_READ_ONLY_OPTIMAL)
+           .dst_stage_mask(S::FRAGMENT_SHADER).dst_access_mask(A::SHADER_SAMPLED_READ);
+        let cp=vk::PipelineBindPoint::COMPUTE;
+        unsafe{
+            d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&[start]));
+            d.cmd_bind_pipeline(cb,cp,self.contact);
+            d.cmd_bind_descriptor_sets(cb,cp,self.layout,0,&[self.set],&[]);
+            d.cmd_push_constants(cb,self.layout,vk::ShaderStageFlags::FRAGMENT|vk::ShaderStageFlags::COMPUTE,0,bytemuck::bytes_of(&area));
+            d.cmd_dispatch(cb,(area[0]as u32).div_ceil(16),(area[1]as u32).div_ceil(8),1);
+            d.cmd_pipeline_barrier2(cb,&vk::DependencyInfo::default().image_memory_barriers(&[stop]));
+        }
+    }
     pub(super) fn overlay(
         &self,
         d: &ash::Device,
@@ -307,7 +392,7 @@ impl Layer {
             d.cmd_push_constants(
                 cb,
                 self.layout,
-                vk::ShaderStageFlags::FRAGMENT,
+                vk::ShaderStageFlags::FRAGMENT|vk::ShaderStageFlags::COMPUTE,
                 0,
                 bytemuck::bytes_of(&window),
             );
@@ -318,10 +403,13 @@ impl Layer {
     pub(super) fn destroy(self, gpu: &mut Gpu) {
         unsafe {
             gpu.device.destroy_descriptor_pool(self.pool, None);
+            gpu.device.destroy_pipeline_layout(self.underlay, None);
             gpu.device.destroy_pipeline_layout(self.layout, None);
             gpu.device
                 .destroy_descriptor_set_layout(self.set_layout, None);
         }
+        unsafe{gpu.device.destroy_pipeline(self.contact,None);}
+        if let Some(img)=self.receivers{gpu.destroy_image(img);}
         gpu.destroy_image(self.color);
         gpu.destroy_image(self.depth);
     }

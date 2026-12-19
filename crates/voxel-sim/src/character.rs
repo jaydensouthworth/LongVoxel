@@ -5,6 +5,9 @@ use crate::VOXEL_M;
 use anyhow::{ensure, Result};
 use glam::{DVec2, DVec3};
 
+mod ledge;
+pub use ledge::Ledge;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SweepHit {
     /// Fraction of this displacement completed at contact (including 0 or 1).
@@ -189,7 +192,8 @@ impl StepCamera {
                 && up.abs() + probe_half_m <= body.half_m.y,
             "camera probe must fit inside the character at rest"
         );
-        let floor = body.grounded.then_some(eye.y);
+        // Changing stance moves the eye without changing the tread.
+        let floor = body.grounded.then_some(body.centre_m.y - body.half_m.y);
         let mut stepped = 0.;
         if let (Some(now), Some(last)) = (floor, self.last_floor) {
             if (now - last).abs() <= body.max_step_m + 1e-7 {
@@ -567,7 +571,27 @@ impl Character {
     }
 
     pub fn eye(&self) -> DVec3 {
-        self.centre_m + DVec3::Y * 0.75
+        self.centre_m + DVec3::Y * (self.half_m.y - 0.125).max(0.)
+    }
+
+    /// Change the clearance required by a standing or crouching body.
+    /// The feet stay still. A failed expansion leaves the old box and
+    /// its contacts intact, so walking out from under a beam still works.
+    pub fn try_height(&mut self, world: &mut WorldVoxels, height_m: f64) -> Result<bool> {
+        ensure!(height_m.is_finite() && height_m > 0., "invalid body height");
+        let half = 0.5 * height_m;
+        let shift = half - self.half_m.y;
+        if shift > 0. {
+            let up = DVec3::Y * (2. * shift);
+            if sweep_box(world, self.centre_m, self.half_m, up)?
+                .is_some_and(|hit| hit.inside || hit.fraction < 1.)
+            {
+                return Ok(false);
+            }
+        }
+        self.centre_m.y += shift;
+        self.half_m.y = half;
+        Ok(true)
     }
 
     /// Whether the walker is part of the way round something, or
@@ -1091,6 +1115,132 @@ mod tests {
         phase[2] = Phase::Liquid;
         phase[3] = Phase::Nothing;
         (edited.clone(), WorldVoxels::new(edited, phase))
+    }
+
+    #[test]
+    fn diagonal_climb_rechecks_the_path_and_landing() -> Result<()> {
+        let (edit,mut w)=world();
+        edit.edit(|e| {
+            for x in 10..36 {
+                for z in -20..20 {
+                    for y in 0..16 {e.set([x,y,z],1);}
+                }
+            }
+        });
+        let mut c=Character::from_eye(DVec3::new(0.,1.625,0.));
+        c.grounded=true;
+        for angle in [-0.79,0.,0.58,0.78] {
+            let l=c.ledge(&mut w,DVec2::from_angle(angle),1.,2.,0.215)?.unwrap();
+            assert!(l.forward.distance(DVec3::X)<1e-6);
+            assert!(l.lip().distance(DVec3::new(0.625,1.,0.))<1e-6);
+            let mut other=c;
+            assert!(l.transfer(&mut w,&mut other,l.distance,l.rise)?);
+            assert!(other.grounded);
+        }
+        let path=c.ledge(&mut w,DVec2::X,1.1,2.,0.215)?.unwrap();
+        assert!(path.transfer(&mut w,&mut c,0.2,0.4)?);
+        let before=c.centre_m;
+        // A shutter closes over the far side of the landing.
+        edit.edit(|e|e.set([14,31,1],1));
+        w.clear();
+        assert!(!path.transfer(&mut w,&mut c,path.distance,path.rise)?);
+        assert_eq!(c.centre_m,before);
+        assert!(!c.grounded);
+        edit.edit(|e| {
+            e.set([14,31,1],0);
+            for x in 10..36 {
+                for z in -20..20 {e.set([x,15,z],0);}
+            }
+        });
+        w.clear();
+        assert!(!path.transfer(&mut w,&mut c,path.distance,path.rise)?);
+        assert!(!c.grounded);
+        Ok(())
+    }
+
+    #[test]
+    fn ledge_requires_a_clear_body_and_a_supported_landing() -> Result<()> {
+        let unit=f64::from(VOXEL_M);
+        for sign in [-1i64,1] {
+            let x=sign*2_621_440;
+            for (top,deep,wide,roof,ok) in [
+                (4,30,12,90,false), (8,30,12,90,true), (16,28,12,90,true),
+                (32,28,12,60,true), (32,28,12,59,false), (33,28,12,90,false),
+                (19,3,12,90,false), (19,28,2,90,false),
+            ] {
+                let (edit,mut w)=world();
+                edit.edit(|e| {
+                    for a in -6..42 {
+                        for z in -12..12 {
+                            let p=x+if sign==1 {a}else{-a-1};
+                            e.set([p,-1,z],1);
+                            if (11..11+deep).contains(&a) && (-wide..wide).contains(&z){
+                                for y in 0..top {e.set([p,y,z],1);}
+                            }
+                            if roof<90 { e.set([p,roof,z],1); }
+                        }
+                    }
+                });
+                let mut c=Character::from_eye(DVec3::new(x as f64*unit,1.625,0.));
+                let dir=DVec2::X*sign as f64;
+                assert!(c.ledge(&mut w,dir,1.,2.,0.175)?.is_none());
+                c.grounded=true;
+                assert!(c.ledge(&mut w,dir,0.65,2.,0.175)?.is_none());
+                let result=c.ledge(&mut w,dir,1.,2.,0.175)?;
+                assert_eq!(result.is_some(),ok,"{top} {deep} {wide} {roof} {sign}");
+                if let Some(l)=result {
+                    assert!((l.edge-11.*unit).abs()<1e-8 && (l.rise-top as f64*unit).abs()<1e-8);
+                    let mut previous=c.centre_m;
+                    for j in 1..=40 {
+                        let t=j as f64/40.;
+                        let d=l.approach*t + (l.distance-l.approach)*((t-0.6)*2.5).max(0.);
+                        let p=l.position(d,l.rise*t/0.6)+DVec3::Y*c.half_m.y;
+                        let touch=sweep_box(&mut w,previous,c.half_m,p-previous)?;
+                        assert!(touch.is_none_or(|h|!h.inside && h.fraction==1.),"embedded along path at {t} {p} {touch:?}");
+                        previous=p;
+                    }
+                    assert!(previous.distance(l.landing()+DVec3::Y*c.half_m.y)<1e-8);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn changing_height_under_a_low_lintel_preserves_footing_and_camera() -> Result<()> {
+        let (edit, mut w) = world();
+        edit.edit(|e| {
+            for x in -5..5 {
+                for z in -6..43 {
+                    e.set([x, -1, z], 1);
+                    if z < 14 {
+                        e.set([x, 24, z], 1);
+                    }
+                }
+            }
+        });
+        let mut c = Character::from_eye(DVec3::Y * 1.625 + DVec3::Z * 1.5);
+        c.grounded = true;
+        let mut camera = StepCamera::default();
+        for i in 0..=16 {
+            let height = 1.75 - (i as f64 / 64.);
+            assert!(c.try_height(&mut w, height)?);
+            assert_eq!(c.centre_m.y - c.half_m.y, 0.);
+            assert_eq!(c.eye().y, height - 0.125);
+            assert_eq!(camera.follow(&mut w, &c, 0.116, 0.085, 1./120.)?, c.eye());
+        }
+        for _ in 0..16 {
+            c.step(&mut w, -DVec3::Z * 1.5, false, -9.81, 1./24.)?;
+        }
+        assert!((c.centre_m.z - 0.5).abs() < 1e-7 && c.grounded);
+        assert!(!c.try_height(&mut w, 1.75)?);
+        assert_eq!(c.half_m.y, 0.75);
+        for _ in 0..16 {
+            c.step(&mut w, DVec3::Z * 1.5, false, -9.81, 1./24.)?;
+        }
+        assert!(c.try_height(&mut w, 1.75)?);
+        assert_eq!(c.centre_m.y - c.half_m.y, 0.);
+        Ok(())
     }
 
     /// Down a flight of stairs at a walk, a run and a sprint: how much

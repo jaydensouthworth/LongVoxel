@@ -63,7 +63,7 @@ float lampFactor(uint mask, vec3 coord) {
 // facing still use the true surface at each fragment.
 vec3 unitLamps(vec3 p, vec3 n) {
     uint base = lampBase(actorIndex);
-    if (!haveLampLists() || sunlight[base] > LAMP_SLOTS)
+    if (cp.corners.z==0xffffffffu || !haveLampLists() || sunlight[base] > LAMP_SLOTS)
         return sampleLocalLights(p,n,n,1.,false,false);
     uint count = sunlight[base];
     vec3 result = vec3(0.);

@@ -249,6 +249,35 @@ impl App {
         self.begin_open(work)
     }
 
+    /// Use the same gate before allocation and at publication. An editor
+    /// document, a replaced actor library, a different material table or
+    /// any world-owned simulation/draw data needs a fresh set of layers.
+    pub(super) fn can_reuse_draws(
+        &self,
+        scene: &Scene,
+        library: &ActorSet,
+        animation: &crate::animation::AnimatedDraw,
+        simulated: bool,
+        prefabs: Option<&PrefabTable>,
+        material_pairs: bool,
+    ) -> bool {
+        let simple = |a: &crate::animation::AnimatedDraw| {
+            a.actors.models().next().is_none()
+                && a.meshes.assets().next().is_none()
+                && a.formations.units.models().is_empty()
+        };
+        self.cfg.client.as_ref().is_some_and(|client| match library {
+            ActorSet::Shared => client.actors.is_some(),
+            ActorSet::Scene => client.actors.is_none(),
+            ActorSet::Replace(_) => false,
+        }) && self.world.as_ref().is_some_and(|w| w.material_pairs == material_pairs)
+            && self.cfg.prefabs.as_ref().is_none_or(|t| t.dims.is_empty())
+            && prefabs.is_none_or(|t| t.dims.is_empty())
+            && self.live.as_ref().is_some_and(|l| !l.simulated() && simple(&l.animation))
+            && !simulated && simple(animation)
+            && self.scene.materials().gpu_bytes() == scene.materials().gpu_bytes()
+    }
+
     /// Called only after the new CPU preview and the last upload have
     /// succeeded. The old GPU world stays bound until this succeeds too.
     pub(super) fn publish_document(
@@ -309,36 +338,18 @@ impl App {
                 preview_cam.pos = eye;
             }
         }
+        let Some(rebuild::Pending::Starting { world, .. }) = self.rebuild.as_deref() else {
+            unreachable!()
+        };
+        let reuse = self.can_reuse_draws(
+            &scene, library, &live.animation, live.simulated(), prefabs.as_deref(), world.material_pairs,
+        );
         let gpu = self.gpu.as_mut().context("missing GPU")?;
         let swap = self.swap.as_mut().context("missing swapchain")?;
         let Some(rebuild::Pending::Starting { world, .. }) = self.rebuild.as_deref_mut() else {
             unreachable!()
         };
         let phase = std::time::Instant::now();
-        // Games commonly switch geography while keeping the same palette
-        // and character library. If neither world owns any other resident
-        // object/simulation data we can retain the draw resources too.
-        // Be conservative. A sheet, gas grid or emitter can reuse an ID
-        // and revision from another simulation without sharing its state.
-        let basic = |l: &Live| {
-            !l.simulated()
-                && l.render_models().is_empty()
-                && l.animation.meshes.assets().next().is_none()
-                && l.animation.formations.units.models().is_empty()
-        };
-        let reuse = self.cfg.client.is_some()
-            && (matches!(library, ActorSet::Shared) || (shared.is_none() && actors.is_none()))
-            && self
-                .world
-                .as_ref()
-                .is_some_and(|w| w.material_pairs == world.material_pairs)
-            && self.cfg.prefabs.as_ref().is_none_or(|t| t.dims.is_empty())
-            && prefabs.as_ref().is_none_or(|t| t.dims.is_empty())
-            && self.cfg.effects.particle_effects.is_empty()
-            && effects.particle_effects.is_empty()
-            && self.live.as_ref().is_some_and(basic)
-            && basic(&live)
-            && self.scene.materials().gpu_bytes() == scene.materials().gpu_bytes();
         let (lamp_version, lights) = scene.local_lights();
         unsafe {
             gpu.device.device_wait_idle()?;
@@ -346,6 +357,12 @@ impl App {
         let waited = phase.elapsed();
         if reuse {
             let renderer = self.renderer.as_mut().context("missing active renderer")?;
+            // Particle storage and pipelines are fixed. An effect index
+            // in a live particle, however, belongs to its old scene.
+            // Clear that timeline before replacing its effect table.
+            if !self.cfg.effects.particle_effects.is_empty() || !effects.particle_effects.is_empty() {
+                swap.particles.restart(gpu)?;
+            }
             // set_local_lights validates and allocates before publishing.
             // All subsequent bindings use resources already owned here.
             renderer.set_local_lights(gpu, lights)?;

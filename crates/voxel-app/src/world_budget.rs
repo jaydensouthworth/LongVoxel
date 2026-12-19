@@ -61,6 +61,44 @@ impl Budget {
         self
     }
 
+    /// A detailed *cached* root can occupy every byte before the
+    /// streamer even starts. Include the overlap in the decision to
+    /// use a quicker initial cut. This estimate is used for generation
+    /// only. Capacity is decided against a fresh heap reading later.
+    pub(crate) fn initial_cut(mut self, requested: u64) -> Self {
+        self.free -= requested.min(self.available() / 3);
+        self
+    }
+
+    /// A change in device pressure can invalidate the original plan.
+    /// Bound retries even for sources whose cost is mostly fixed.
+    pub(crate) fn retry_bias(self, world: &World, bias: f64) -> Option<f64> {
+        let need = bytes(resident(world));
+        let available = self.available();
+        if available == 0 || need <= available || !(1.0..16.0).contains(&bias) {
+            return None;
+        }
+        let factor = (need as f64 / available as f64).sqrt() * 1.3;
+        Some((bias * factor.max(1.6)).min(16.0))
+    }
+
+    /// Leave room for the next scene to overlap this one. Only reduce
+    /// speculative growth. Never displace resident geometry or take
+    /// the last third of a constrained streamer's growth allowance.
+    pub(crate) fn leave_for_next(self, world: &World, requested: u64) -> Self {
+        self.leave_growth(resident(world), requested)
+    }
+
+    fn leave_growth(mut self, initial: [u64; 2], requested: u64) -> Self {
+        let growth = self.available().saturating_sub(bytes(initial));
+        let slack = requested.min(growth - growth.div_ceil(3));
+        if slack > 0 {
+            self.free -= slack;
+            log::info!("leaving {:.2} GB of streaming growth free for scene changes", gb(slack));
+        }
+        self
+    }
+
     fn available(self) -> u64 {
         self.free.saturating_sub(self.renderer)
     }
@@ -89,9 +127,32 @@ pub(crate) fn compact(built: &mut Built) -> SharedMaterials {
     let original = built.world.material_count;
     let shared = SharedMaterials::compact(&mut built.world, &built.trees);
     if built.world.material_count < original {
-        built.room[1] *= built.world.material_count as f64 / original as f64;
+        built.room = shared_room(
+            built.room,
+            built.world.nodes.len() as u64,
+            original as u64,
+            built.world.material_count as u64,
+        );
     }
     shared
+}
+
+// Sharing compresses an already generated material pool. It cannot
+// compress the nodes and normals for a change of viewpoint. A detailed
+// cached root with many repeated leaves can consequently run out of
+// nodes sooner than its quick-start projection of the same scene.
+// Spend at most the saved bytes on additional mixed leaves, up to two
+// growth intervals (live and retiring). Never multiply an estimate of
+// geometry which has not been generated yet.
+fn shared_room(room: [f64; 2], nodes: u64, original: u64, resident: u64) -> [f64; 2] {
+    let saved = original.saturating_sub(resident);
+    let extra = (saved as f64 / (18 + LEAF_BYTES) as f64)
+        .min(nodes as f64 * (GROWTH - 1.0) * 2.);
+    let missing = (nodes as f64 + extra - room[0]).clamp(0., extra);
+    [
+        room[0] + missing,
+        room[1] * (resident as f64 / original.max(1) as f64) + missing * LEAF_BYTES as f64,
+    ]
 }
 
 /// Convert the uploaded normal words once, with room to grow up to
@@ -343,6 +404,37 @@ mod tests {
     }
 
     #[test]
+    fn shared_scene_reserves_only_incremental_draw_costs() {
+        // The first visit occupies 1.35 GB and asks for 4.32 GB.
+        // Without overlap space, 0.53 GB was left for a 0.48 GB map.
+        let startup = Budget { free: 5_180_000_000, renderer: 2_040_000_000, pixels: 0 };
+        let street = [52_000_000, 414_000_000];
+        let chart = [20_000_000, 120_000_000];
+        let reserved = 768 << 20;
+        let cached = [119_370_000, 828_200_000];
+        assert!(startup.check(cached).is_ok());
+        assert!(startup.initial_cut(reserved).check(cached).is_err());
+        assert!(startup.initial_cut(reserved).check(street).is_ok());
+        assert_eq!(startup.initial_cut(0).available(), startup.available());
+        let grant = startup.leave_growth(street, reserved);
+        let large = [146_000_000., 1_566_000_000.];
+        let caps = fit(street, large, Some(grant), true, u32::MAX).unwrap().map(u64::from);
+        assert!(bytes(caps) + reserved <= startup.available());
+        assert!(caps[0] > street[0] && caps[1] > street[1]);
+        let remaining = 530_000_000 + startup.available() - bytes(caps);
+        let fresh = Budget::new(remaining, 2560, 1440);
+        assert!(fresh.check(chart).is_err());
+        let reuse = Budget::replacement(remaining);
+        let next = fit(chart, large, Some(reuse), true, u32::MAX).unwrap();
+        assert!(bytes(next.map(u64::from)) <= reuse.available());
+        assert!(Budget::replacement(530_000_000).check(chart).is_err());
+        assert!(Budget::replacement(remaining - bytes(next.map(u64::from)) + bytes(caps)).check(street).is_ok());
+        let tight = Budget { free: bytes(street) + 3000, renderer: 0, pixels: 0 };
+        assert_eq!(tight.leave_growth(street, u64::MAX).available(), bytes(street) + 1000);
+        assert_eq!(tight.leave_growth(street, 0).available(), tight.available());
+    }
+
+    #[test]
     fn first_lamp_fits_after_launch_or_scene_replacement() {
         // A 1440p visit with the renderer, compositor and crowded street
         // in flight occupied 1.45 GB before binding its first lamp.
@@ -352,6 +444,22 @@ mod tests {
         assert!(b.available() + 1_450_000_000 + EMISSION_CACHE_BYTES <= free);
         assert!(Budget::replacement(free).available() + (192 << 20) + EMISSION_CACHE_BYTES <= free);
         assert_eq!(Budget::new(1, u32::MAX, u32::MAX).available(), 0);
+    }
+
+    #[test]
+    fn sharing_a_cached_root_keeps_enough_nodes_to_turn_around() {
+        let initial = [17_045_920, 19_800_000];
+        let raw = 234_956_759;
+        let room = [initial[0] as f64, raw as f64];
+        let projected = shared_room(room, initial[0], raw, initial[1]);
+        assert!(projected[0] > room[0]);
+        assert!(bytes(projected.map(|n| n as u64)) <= bytes([initial[0], raw]));
+        let caps = growth(initial, projected, 2 << 30);
+        // Measured peaks while turning at eye height, including the
+        // small pool of leaves waiting for their last draw to retire.
+        assert!(caps[0] >= 28_100_000 && caps[1] >= 185_000_000);
+        let quick = shared_room(room, 1_290_000, 14_700_000, 14_000_000);
+        assert_eq!(quick[0], room[0]);
     }
 
     #[test]

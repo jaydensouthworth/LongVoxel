@@ -1,0 +1,30 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+layout(local_size_x=64) in;
+#include "frame.glsl"
+#include "body_depth.glsl"
+#define STORE_TRACKS
+#include "crowd.glsl"
+#include "crowd_pose.glsl"
+#include "crowd_tracks.glsl"
+#include "crowd_density.glsl"
+
+// Adjacent invocations read the same two to eight rows of the atlas.
+void main() {
+    uint i=gl_GlobalInvocationID.x;
+    uint n=partCount();
+    if(i>=cp.list.y*n)return;
+    i+=cp.list.x*n;
+    uint actor=cp.rig.x+i/n;
+    Unit u=units[actor];
+    bool store=i<cp.rig.y*n;
+    bool stamp=cp.rig.w!=0u && (u.gradient & (1u<<20))==0u
+        && all(lessThan(abs(u.position),vec3(32,10,32)+cp.radius*u.scale));
+    if(!store && !stamp)return;
+    PartPose joint;
+    if ((u.motion&0x80000000u)==0u) {
+        joint=sampleTrack(i%n,u);
+        if(store)rigPose[cp.rig.z+i]=joint;
+    }
+    if(stamp)depositJoint(i%n,u,joint);
+}

@@ -508,6 +508,9 @@ pub struct TraceRenderer {
     /// Consecutive frames on exactly the same rays at the same trace
     /// rate. Streaming restarts depth refinement, not the sample pattern.
     fixed_frames: u32,
+    /// With a stationary view, the hold image is available to keep the
+    /// foreground of mixed pixels for raster composition (resolve.comp).
+    edge_history: bool,
     /// Frames since the camera was last inside transparent matter.
     dry_frames: u32,
     /// Frames recorded with the eye reported under water, and frames
@@ -687,6 +690,7 @@ impl TraceRenderer {
             // through the same set)
             let stages = vk::ShaderStageFlags::COMPUTE
                 | vk::ShaderStageFlags::VERTEX
+                | if gpu.clusters.is_some() {vk::ShaderStageFlags::MESH_EXT} else {vk::ShaderStageFlags::empty()}
                 | vk::ShaderStageFlags::FRAGMENT;
             let img_bindings = [0u32, 5, 6, 7, 8, 11, 14, 17, 18, 22, 24, 27, 34, 36, 37, 38];
             let buf_bindings = [1u32, 2, 3, 4, 9, 10, 13, 15, 16, 19, 20, 21, 23, 32, 33, 35, 39, 40, 41];
@@ -1001,6 +1005,7 @@ impl TraceRenderer {
                 mirror_hints: std::env::var_os("LV_NO_MIRROR_HINT").is_none(),
                 rest_frames: 0,
                 fixed_frames: 0,
+                edge_history: false,
                 dry_frames: DRY_WARMUP,
                 wet_frames: 0,
                 unstarted_frames: 0,
@@ -1962,6 +1967,15 @@ impl TraceRenderer {
         bodies: Option<&crate::bodies::BodyRenderer>,
         beside_trace: impl FnOnce(usize, vk::DescriptorSet),
     ) -> Result<usize> {
+        self.record_paired(d,cb,setup,timed,bodies,None,beside_trace)
+    }
+
+    pub fn record_paired(
+        &mut self, d: &ash::Device, cb: vk::CommandBuffer, setup: &FrameSetup, timed: bool,
+        bodies: Option<&crate::bodies::BodyRenderer>,
+        pair: Option<(vk::CommandBuffer,vk::CommandBuffer)>,
+        beside_trace: impl FnOnce(usize, vk::DescriptorSet),
+    ) -> Result<usize> {
         // Seed every pixel on an explicit cut, then resume the requested trace rate.
         let full;
         let setup = if self.initialized && self.last.is_none() {
@@ -2014,13 +2028,17 @@ impl TraceRenderer {
         self.reconstruction.write(&mut fp);
         self.sun_grid.write(&mut fp, eye, setup.time_s);
         refine::starts(&mut self.additions, self.frame_index, self.fixed_frames, eye, &mut fp);
+        let edges = self.fixed_frames > 0 && bodies.is_some_and(|b| b.has_crowd(parity));
         fp.local_lights[3] = u32::from(
             self.has_point_lights() && bodies.is_some_and(|b| b.reaches_lamps(parity, eye, &self.local_tree))
         ) | (u32::from(self.has_point_lights() && self.binned[parity]) << 1)
             | (u32::from(self.indirect_materials != 0 && self.emission_cache.is_some()) << 2)
             | (u32::from(matches!(self.sun_changed, Some((at, true)) if self.frame_index - at < 8)) << 3)
+            | (u32::from(edges) << 4)
+            | (u32::from(edges && self.edge_history) << 5)
             | (self.bounce_drift.age(self.frame_index) << 8)
             | (self.lamp_clock.age(self.frame_index) << 16);
+        self.edge_history = edges;
         let off = parity * UBO_SLOT as usize;
         let bytes = bytemuck::bytes_of(&fp);
         self.frame_ubo
@@ -2031,11 +2049,16 @@ impl TraceRenderer {
         unsafe {
             let qp = self.query_pools[parity];
             if timed {
-                d.cmd_reset_query_pool(cb, qp, 0, TIMESTAMPS + 1);
+                d.cmd_reset_query_pool(pair.map_or(cb,|v|v.0), qp, 0, TIMESTAMPS + 1);
             }
             let stamp = |i: u32| {
                 if timed {
-                    d.cmd_write_timestamp2(cb, vk::PipelineStageFlags2::ALL_COMMANDS, qp, i);
+                    let record=match (pair,i) {
+                        (Some((before,_)),8)=>before,
+                        (Some((_,after)),7)=>after,
+                        _=>cb,
+                    };
+                    d.cmd_write_timestamp2(record, vk::PipelineStageFlags2::ALL_COMMANDS, qp, i);
                 }
             };
             stamp(8);

@@ -9,8 +9,8 @@ const float SUN_EXACT = 1.04;
 // each side of that switch to tolerate rounding between shader stages.
 const float SUN_GUARD = 0.001;
 
-// Detailed actors outside the lattice need its slots only for their
-// projections. Save both caster heights as floats, one per sun word.
+// Detailed actors with room beyond the lattice can also store the two
+// ground projection samples.
 bool directCaster() {
     return hasPaint() && haveLampLists();
 }
@@ -22,6 +22,17 @@ float sunFootprint(vec3 center, vec2 extent) {
 
 vec3 sunExtent(vec2 extent) {
     return vec3(extent.x*0.58,extent.y*0.87,extent.x*0.58);
+}
+
+// Exactly the same cell mapping for vertex and compute evaluation.
+// The light pass replaces its sun lattice by this proof only once
+// the actor has completely crossed into exact ray evaluation.
+bool provenClear(uint mask, vec3 relative, vec3 center, vec2 extent) {
+    vec3 local = (relative-center)/max(sunExtent(extent),vec3(.001))*.5+.5;
+    if (!all(lessThanEqual(abs(local-.5),vec3(.5)))) return false;
+    uvec3 cell = min(uvec3(local*vec3(2.,8.,2.)),uvec3(1u,7u,1u));
+    uint k = cell.x + 2u*cell.z + 4u*cell.y;
+    return (mask & (1u << k))!=0u;
 }
 
 float sunVisibility(vec3 relative, vec3 d) {
